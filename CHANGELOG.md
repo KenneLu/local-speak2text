@@ -3,7 +3,7 @@
 All notable changes to local-speak2text are documented here.
 The tagging convention matches the versions in this file.
 
-## Unreleased
+## 1.4.15
 - **在线更新原地落点与运行时安全加固**：更新目标改为当前运行目录 `RUN_DIR`，日志接入主日志通道；补充打包态（`sys.frozen`）守卫、弹窗防重入锁与「稍后更新」待执行脚本校验；`src/app_params.py` 声明 `AUTOSTART_TARGET = "runtime"` 对齐原地运行自启模式。
 - **模板共享能力接入与启动清扫**：配置原子写接入 `template.config_kit.save_json_config`，重复启动移交接入 `template.tray_kit` 公共函数；启动期接入 `temp_kit.sweep(log=log)` 与 `sweep_stale_update_dirs(extra_dirs=[UPDATE_DIR])` 回收过期临时目录与更新暂存。
 - **语音流水线、会话隔离与热键健壮性修复**：修复麦克风失败分支导入错误并确保全部退出路径关闭音频流；修复取消会话时识别线程与采样缓冲未回收及推理异常卡死；`Controller` 跨线程状态加锁并为 `ui_q` 会话事件附带单调递增 `session_id`，丢弃取消后快起新会话时的迟到旧事件；修复事件轮询泵未捕获异常停止调度问题并增加剪贴板短重试；低级键盘钩子改用 64 位安全 `LRESULT`、完整 Win32 签名与预建消息队列，将音频设备启停移出钩子回调线程异步执行。
