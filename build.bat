@@ -127,7 +127,7 @@ rem ---------------------------------------------------------------------------
 rem GATE 1: compile every module
 rem ---------------------------------------------------------------------------
 echo [TEST] compile check ...
-"%PY%" -m py_compile src/main.py src/pipeline.py src/icons.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/update_helper/update_helper.py
+"%PY%" -m py_compile src/main.py src/pipeline.py src/icons.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/update_helper/update_helper.py
 if errorlevel 1 (
   echo [ERROR] compile check failed.
   if not defined NOPAUSE pause
@@ -298,6 +298,8 @@ if errorlevel 8 (
 )
 if exist README.md copy /y README.md "%RELEASE_DIR%" >nul
 if exist README.zh-CN.md copy /y README.zh-CN.md "%RELEASE_DIR%" >nul
+if exist CHANGELOG.md copy /y CHANGELOG.md "%RELEASE_DIR%" >nul
+if exist LICENSE copy /y LICENSE "%RELEASE_DIR%" >nul
 
 rem Packaged config: model_dir sits NEXT TO the exe (the natural layout for an
 rem unpacked zip; the 2GB models folder is never shipped inside the package).

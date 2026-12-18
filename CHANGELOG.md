@@ -4,10 +4,12 @@ All notable changes to local-speak2text are documented here.
 The tagging convention matches the versions in this file.
 
 ## Unreleased
-- **在线更新原地落点与运行时安全加固**：更新目标改为当前运行目录 `RUN_DIR`，日志接入主日志通道；补充打包态（`sys.frozen`）守卫、弹窗防重入锁与「稍后更新」待执行脚本校验。
-- **语音流水线与热键健壮性修复**：修复麦克风失败分支导入错误并释放音频流句柄；修复取消会话时识别线程与采样缓冲未回收及推理异常卡死；修复事件轮询泵未捕获异常停止调度问题并增加剪贴板短重试；低级键盘钩子改用 64 位安全 `LRESULT` 与完整 Win32 参数声明，将音频设备启停移出钩子回调线程异步执行。
-- **隐私脱敏与原子配置写**：`perf_log` 改走标准 `logging` 通道且默认仅记录耗时与字数（仅在 `LST_DEBUG=1` 时记录识别文本）；`save_config_dict` 改为带锁原子写盘并保留未知键；日志初始化同步感知模板 `LAST_INIT_ERROR`。
-- **构建脚本、CI 与测试隔离修复**：修正 `build.bat` 与 CI 中 `asr-modules` 路径拼写错误，补齐 Tk 运行时交付检查与纯 ASCII 注释，去除硬编码 Python 路径；CI 改为 glob 全跑测试集；`tests/test_autostart_migrate.py` 改用内存注册表替身并新增运行时健壮性回归测试。
+- **在线更新原地落点与运行时安全加固**：更新目标改为当前运行目录 `RUN_DIR`，日志接入主日志通道；补充打包态（`sys.frozen`）守卫、弹窗防重入锁与「稍后更新」待执行脚本校验；`src/app_params.py` 声明 `AUTOSTART_TARGET = "runtime"` 对齐原地运行自启模式。
+- **模板共享能力接入与启动清扫**：配置原子写接入 `template.config_kit.save_json_config`，重复启动移交接入 `template.tray_kit` 公共函数；启动期接入 `temp_kit.sweep(log=log)` 与 `sweep_stale_update_dirs(extra_dirs=[UPDATE_DIR])` 回收过期临时目录与更新暂存。
+- **语音流水线、会话隔离与热键健壮性修复**：修复麦克风失败分支导入错误并确保全部退出路径关闭音频流；修复取消会话时识别线程与采样缓冲未回收及推理异常卡死；`Controller` 跨线程状态加锁并为 `ui_q` 会话事件附带单调递增 `session_id`，丢弃取消后快起新会话时的迟到旧事件；修复事件轮询泵未捕获异常停止调度问题并增加剪贴板短重试；低级键盘钩子改用 64 位安全 `LRESULT`、完整 Win32 签名与预建消息队列，将音频设备启停移出钩子回调线程异步执行。
+- **模型目录派生、性能检测与易用性优化**：`_copy_model_prompt` 与 `_start_benchmark` 优先派生自当前生效 `Path(pipeline.MODEL_DIR).parent`；`run_benchmark` 校验测试音频为 16000Hz 单声道 16-bit PCM 并隔离单模型加载/推理异常；`src/wasapi_probe.py` 补齐 `if __name__ == "__main__":` 守卫；`Tray.set_recording` 保留带模型名的托盘标题并在切换模型后刷新；清理双语词表中零引用的遗留键。
+- **隐私脱敏与日志初始化**：`perf_log` 改走标准 `logging` 通道且默认仅记录耗时与字数（仅在 `LST_DEBUG=1` 时记录识别文本）；日志初始化同步感知模板 `LAST_INIT_ERROR`。
+- **构建脚本、CI 与测试隔离修复**：修正 `build.bat` 与 CI 中 `asr-modules` 路径拼写错误，`build.bat` 随包交付 `CHANGELOG.md` 与 `LICENSE`，补齐 Tk 运行时交付检查与纯 ASCII 注释，去除硬编码 Python 路径；CI 改为 glob 全跑测试集；`tests/test_autostart_migrate.py` 改用内存注册表替身并扩充运行时健壮性回归测试。
 
 ## 1.4.14
 - **事件路由修复与临时目录治理**：修复 `Controller._handle` 中退出、性能检测与提示词分支错位的问题；接入 `temp_kit 1.1.0`（崩溃日志迁移至 `logs/crash/` 并支持 `%TEMP%\local-speak2text\crash\` 兜底、日志目录迁移至 `logs/`）；`build.bat` 改为 glob 执行测试并接入临时目录泄漏检查。VERSION 1.4.13 -> 1.4.14。

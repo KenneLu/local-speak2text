@@ -491,6 +491,207 @@ finally:
     M.log_kit.make_logger = _saved_mk
     _log_impl.LAST_INIT_ERROR = _saved_kit_err
 
+# ---------- 7. 模板新能力接线：AUTOSTART_TARGET / temp_kit.sweep 保活主日志 / extra_dirs ----------
+import app_params as AP  # noqa: E402
+from template import autostart as AS, temp_kit as TK  # noqa: E402
+from template.paths import LOG_PATH as _LOG_PATH  # noqa: E402
+
+check("app_params pins AUTOSTART_TARGET to runtime",
+      getattr(AP, "AUTOSTART_TARGET", None) == "runtime")
+
+# temp_kit.sweep 清旧临时目录后，位于 LOG_DIR 的主日志必须仍能正常写入
+_sweep_scratch = Path(_TMP) / "isolated-scratch"
+_sweep_scratch.mkdir(parents=True, exist_ok=True)
+_saved_scratch_env = os.environ.get("LOCAL_SPEAK2TEXT_SCRATCH_DIR")
+os.environ["LOCAL_SPEAK2TEXT_SCRATCH_DIR"] = str(_sweep_scratch)
+try:
+    _app_temp_root = TK.temp_root()
+    _app_temp_root.mkdir(parents=True, exist_ok=True)
+    _stale_dir = _app_temp_root / "stale-20250101-000000-abc123"
+    _stale_dir.mkdir(parents=True, exist_ok=True)
+    (_stale_dir / "old.txt").write_text("stale", encoding="utf-8")
+    _old_ts = time.time() - (TK.MAX_AGE_SEC + 7200)
+    os.utime(_stale_dir / "old.txt", (_old_ts, _old_ts))
+    os.utime(_stale_dir, (_old_ts, _old_ts))
+
+    M.log("before-temp-sweep-probe")
+    _swept_n = TK.sweep(log=M.log)
+    M.log("after-temp-sweep-probe")
+    _log_body = _LOG_PATH.read_text(encoding="utf-8", errors="replace") if _LOG_PATH.is_file() else ""
+    check("temp_kit.sweep removes stale temp dir and keeps main log writable",
+          _swept_n >= 1 and not _stale_dir.exists()
+          and "before-temp-sweep-probe" in _log_body
+          and "after-temp-sweep-probe" in _log_body,
+          "swept=%d stale_exists=%r log_ok=%r" % (
+              _swept_n, _stale_dir.exists(), "after-temp-sweep-probe" in _log_body))
+finally:
+    if _saved_scratch_env is None:
+        os.environ.pop("LOCAL_SPEAK2TEXT_SCRATCH_DIR", None)
+    else:
+        os.environ["LOCAL_SPEAK2TEXT_SCRATCH_DIR"] = _saved_scratch_env
+
+# update_helper.sweep_stale_update_dirs(extra_dirs=[UPDATE_DIR]) 清理自定义更新暂存目录
+_custom_upd = Path(_TMP) / "custom-update-stage"
+_custom_upd.mkdir(parents=True, exist_ok=True)
+TK.mark_staging(_custom_upd)
+_stale_marker = _custom_upd / TK.STAGING_MARKER
+_old_upd_ts = time.time() - 7200.0
+os.utime(_stale_marker, (_old_upd_ts, _old_upd_ts))
+os.utime(_custom_upd, (_old_upd_ts, _old_upd_ts))
+_saved_td = __import__("tempfile").tempdir
+_empty_td = Path(_TMP) / "empty-temp-for-upd"
+_empty_td.mkdir(parents=True, exist_ok=True)
+__import__("tempfile").tempdir = str(_empty_td)
+try:
+    _upd_removed = M.sweep_stale_update_dirs(max_age=3600.0, extra_dirs=[_custom_upd])
+    check("sweep_stale_update_dirs cleans stale custom UPDATE_DIR via extra_dirs",
+          _upd_removed == 1 and not _custom_upd.exists(),
+          "removed=%d exists=%r" % (_upd_removed, _custom_upd.exists()))
+finally:
+    __import__("tempfile").tempdir = _saved_td
+
+
+# ---------- 8. 会话号防串扰：取消后快起新会话丢弃旧会话迟到事件 ----------
+_ov8 = _StubOverlay()
+_c8 = M.Controller(_ov8, _IdleEngine())
+_c8.start("cont", use_audio=False)
+_sid1 = _c8._session_id
+_c8.finish(cancel=True)
+_c8.start("cont", use_audio=False)
+_sid2 = _c8._session_id
+_c8.ui_q.put(("session", _sid1, ("live", 1, "stale-live")))
+_c8.ui_q.put(("session", _sid1, ("commit", 1, "stale-commit")))
+_c8.ui_q.put(("session", _sid1, ("error", "stale-error")))
+_c8.ui_q.put(("session", _sid1, ("finish", True)))
+_c8.ui_q.put(("session", _sid2, ("commit", 1, "fresh-text")))
+_c8.poll()
+check("session_id drops stale events from cancelled session without harming new session",
+      _sid2 > _sid1 and _c8.active is True and _c8.committed == "fresh-text"
+      and "stale" not in _c8.committed and "stale" not in _c8.live,
+      "sid=%d->%d active=%r committed=%r live=%r" % (_sid1, _sid2, _c8.active, _c8.committed, _c8.live))
+_c8.finish(cancel=True)
+_c8.poll()
+
+# 并发窗口：旧会话 finish 收尾执行期间新会话已启动，旧会话复位不得抹毁新会话 active/pipe
+_c8.start("cont", use_audio=False)
+_sid_old = _c8._session_id
+_c8.finish(cancel=True)
+_c8.on_finish = lambda _txt: _c8.start("cont", use_audio=False)
+_c8.poll()
+_sid_new = _c8._session_id
+check("stale finish reset does not clobber concurrently started new session state or pipe",
+      _sid_new > _sid_old and _c8.active is True and _c8.pipe is not None,
+      "sid=%d->%d active=%r pipe=%r" % (_sid_old, _sid_new, _c8.active, _c8.pipe))
+
+# 旧会话取消后尚未收尾时新按键已置 _pending_mode，旧会话收尾/错误不得将其抹空
+_c8.finish(cancel=True)
+_c8._pending_mode = "hold"
+_c8.poll()
+_pm_after_finish = _c8._pending_mode
+_c8.ui_q.put(("session", _sid_new, ("error", "late-err")))
+_c8.poll()
+_pm_after_error = _c8._pending_mode
+_c8._pending_mode = None
+check("session finish and error reset preserve queued new session _pending_mode",
+      _pm_after_finish == "hold" and _pm_after_error == "hold",
+      "after_finish=%r after_error=%r" % (_pm_after_finish, _pm_after_error))
+
+_c8.stop_worker()
+
+
+# ---------- 9. 模型目录派生 + run_benchmark 采样率校验与单模型损坏容错 ----------
+_custom_models_root = Path(_TMP) / "custom-asr-root"
+_custom_model_sub = _custom_models_root / "sensevoice-small-int8"
+_custom_model_sub.mkdir(parents=True, exist_ok=True)
+_orig_model_dir = P.MODEL_DIR
+try:
+    P.MODEL_DIR = str(_custom_model_sub)
+    check("_active_models_dir prefers Path(pipeline.MODEL_DIR).parent when it exists",
+          Path(_c8._active_models_dir()) == _custom_models_root, _c8._active_models_dir())
+    P.MODEL_DIR = str(Path(_TMP) / "missing-parent" / "sensevoice-small-int8")
+    check("_active_models_dir falls back to RUN_DIR/asr-modules when parent missing",
+          Path(_c8._active_models_dir()) == Path(M.RUN_DIR) / "asr-modules", _c8._active_models_dir())
+finally:
+    P.MODEL_DIR = _orig_model_dir
+
+import wave as _wave  # noqa: E402
+
+def _write_wav(path, framerate, channels=1, sampwidth=2, nframes=1600):
+    with _wave.open(str(path), "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sampwidth)
+        wf.setframerate(framerate)
+        wf.writeframes(b"\x00\x00" * (nframes * channels))
+
+# 44100Hz 音频必须被明确拒绝，不再算错 RTF
+_bad_wav_dir = Path(_TMP) / "bench-bad-rate"
+_bad_wav_dir.mkdir(parents=True, exist_ok=True)
+_write_wav(_bad_wav_dir / "test_zh.wav", framerate=44100)
+_res_bad_rate = P.run_benchmark(str(_bad_wav_dir))
+check("run_benchmark rejects non-16kHz wav with clear error",
+      "error" in _res_bad_rate and "16000" in _res_bad_rate["error"], repr(_res_bad_rate))
+
+# 单模型损坏抛错时记录失败并继续测试其余模型
+_mix_dir = Path(_TMP) / "bench-mixed-models"
+_mix_dir.mkdir(parents=True, exist_ok=True)
+_write_wav(_mix_dir / "test_zh.wav", framerate=16000, nframes=3200)
+for _mname in ("01-broken", "02-healthy"):
+    _md = _mix_dir / _mname
+    _md.mkdir(parents=True, exist_ok=True)
+    (_md / "model.int8.onnx").write_bytes(b"stub")
+    (_md / "tokens.txt").write_text("a\n", encoding="utf-8")
+
+_orig_engine_cls = P.AsrEngine
+try:
+    class _StubBenchEngine:
+        def __init__(self, model_dir=None, **_kw):
+            if "01-broken" in str(model_dir):
+                raise RuntimeError("corrupt onnx model")
+            self.model_type = "sense_voice"
+
+        def recognize(self, _samples):
+            return "测试通过"
+
+    P.AsrEngine = _StubBenchEngine
+    _res_mix = P.run_benchmark(str(_mix_dir))
+    _by_name = {r["name"]: r for r in _res_mix.get("results", [])}
+    check("run_benchmark records broken model failure and continues testing remaining models",
+          "error" not in _res_mix
+          and len(_by_name) == 2
+          and _by_name["01-broken"]["ok"] is False
+          and "corrupt onnx" in _by_name["01-broken"].get("error", "")
+          and _by_name["02-healthy"]["ok"] is True
+          and _res_mix.get("reco") == "02-healthy",
+          repr(_res_mix))
+finally:
+    P.AsrEngine = _orig_engine_cls
+
+
+# ---------- 10. wasapi_probe 安全导入 + Tray 标题保留模型名 ----------
+import importlib  # noqa: E402
+_wp = importlib.import_module("wasapi_probe")
+check("wasapi_probe imports cleanly without running top-level probe",
+      callable(getattr(_wp, "main", None)))
+
+_tray_stub = object.__new__(M.Tray)
+_tray_stub.icon = types.SimpleNamespace(title="")
+_tray_stub.status_text = ""
+_tray_stub._idle_title = ""
+_orig_set_state = M.tray_icons.set_state
+try:
+    M.tray_icons.set_state = lambda _s: True
+    _ready_title = M.i18n.t("tray_ready") % (M.APP_NAME, "sense_voice")
+    _tray_stub.set_title(_ready_title)
+    _tray_stub.set_recording(True)
+    _rec_title = _tray_stub.icon.title
+    _tray_stub.set_recording(False)
+    check("Tray.set_recording restores startup/model title instead of clobbering it",
+          _rec_title == (M.i18n.t("tray_recording") % M.APP_NAME)
+          and _tray_stub.icon.title == _ready_title,
+          "rec=%r idle=%r want=%r" % (_rec_title, _tray_stub.icon.title, _ready_title))
+finally:
+    M.tray_icons.set_state = _orig_set_state
+
 _ctrl.stop_worker()
 _c5.stop_worker()
 

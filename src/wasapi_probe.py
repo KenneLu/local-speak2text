@@ -36,7 +36,6 @@ class WAVEFORMATEXTENSIBLE(ctypes.Structure):
 
 ole32 = ctypes.windll.ole32
 ole32.CoInitialize.argtypes = [c_void_p]
-ole32.CoInitialize(None)
 ole32.CLSIDFromString.argtypes = [ctypes.c_wchar_p, POINTER(GUID)]
 ole32.CoCreateInstance.argtypes = [
     POINTER(GUID), c_void_p, wintypes.DWORD, POINTER(GUID), POINTER(c_void_p)
@@ -137,52 +136,62 @@ def make_fmt(rate, channels, bits):
     return wfe
 
 
-ppv = c_void_p()
-hr = ole32.CoCreateInstance(byref(clsid(CLSID_MMDeviceEnumerator)), None, 1, byref(clsid(IID_IMMDeviceEnumerator)), byref(ppv))
-hrcheck(hr, "CoCreateInstance")
-enum = cast(ppv, POINTER(IMMDeviceEnumerator))
-
-dev = POINTER(IMMDevice)()
-hr = enum.contents.lpVtbl.contents.GetDefaultAudioEndpoint(enum, 1, 0, byref(dev))
-hrcheck(hr, "GetDefaultAudioEndpoint")
-
-state = wintypes.DWORD()
-dev.contents.lpVtbl.contents.GetState(dev, byref(state))
-print("device state:", state.value, "(1=active, 2=disabled, 3=notpresent, 4=unplugged)")
-
-ac = c_void_p()
-hr = dev.contents.lpVtbl.contents.Activate(dev, byref(clsid(IID_IAudioClient)), 0, None, byref(ac))
-hrcheck(hr, "Activate IAudioClient")
-audio_client = cast(ac, POINTER(IAudioClient))
-
-fmt = POINTER(WAVEFORMATEX)()
-hr = audio_client.contents.lpVtbl.contents.GetMixFormat(audio_client, byref(fmt))
-hrcheck(hr, "GetMixFormat")
-print("mix format:", fmt.contents.nSamplesPerSec, "Hz,", fmt.contents.nChannels, "ch,", fmt.contents.wBitsPerSample, "bit")
-
-
-def try_init(label, share_mode, hns, pfmt):
-    global audio_client
-    hr = audio_client.contents.lpVtbl.contents.Initialize(
-        audio_client, share_mode, 0, hns, 0, pfmt, None
+def main():
+    """在独立运行时执行 Windows WASAPI 麦克风探测，避免被 import 时触碰音频设备。"""
+    ole32.CoInitialize(None)
+    ppv = c_void_p()
+    hr = ole32.CoCreateInstance(
+        byref(clsid(CLSID_MMDeviceEnumerator)), None, 1,
+        byref(clsid(IID_IMMDeviceEnumerator)), byref(ppv),
     )
-    if hr == 0:
-        print("WASAPI Initialize OK:", label)
-        audio_client.contents.lpVtbl.contents.Release(audio_client)
-        ac2 = c_void_p()
-        hr = dev.contents.lpVtbl.contents.Activate(dev, byref(clsid(IID_IAudioClient)), 0, None, byref(ac2))
-        hrcheck(hr, "Activate again")
-        audio_client = cast(ac2, POINTER(IAudioClient))
-    else:
-        print("WASAPI Initialize failed:", label, "hr=0x%08X" % (hr & 0xFFFFFFFF))
+    hrcheck(hr, "CoCreateInstance")
+    enum = cast(ppv, POINTER(IMMDeviceEnumerator))
+
+    dev = POINTER(IMMDevice)()
+    hr = enum.contents.lpVtbl.contents.GetDefaultAudioEndpoint(enum, 1, 0, byref(dev))
+    hrcheck(hr, "GetDefaultAudioEndpoint")
+
+    state = wintypes.DWORD()
+    dev.contents.lpVtbl.contents.GetState(dev, byref(state))
+    print("device state:", state.value, "(1=active, 2=disabled, 3=notpresent, 4=unplugged)")
+
+    ac = c_void_p()
+    hr = dev.contents.lpVtbl.contents.Activate(dev, byref(clsid(IID_IAudioClient)), 0, None, byref(ac))
+    hrcheck(hr, "Activate IAudioClient")
+    audio_client = cast(ac, POINTER(IAudioClient))
+
+    fmt = POINTER(WAVEFORMATEX)()
+    hr = audio_client.contents.lpVtbl.contents.GetMixFormat(audio_client, byref(fmt))
+    hrcheck(hr, "GetMixFormat")
+    print("mix format:", fmt.contents.nSamplesPerSec, "Hz,", fmt.contents.nChannels, "ch,", fmt.contents.wBitsPerSample, "bit")
+
+    def try_init(label, share_mode, hns, pfmt):
+        nonlocal audio_client
+        hr_local = audio_client.contents.lpVtbl.contents.Initialize(
+            audio_client, share_mode, 0, hns, 0, pfmt, None
+        )
+        if hr_local == 0:
+            print("WASAPI Initialize OK:", label)
+            audio_client.contents.lpVtbl.contents.Release(audio_client)
+            ac2 = c_void_p()
+            hr_local = dev.contents.lpVtbl.contents.Activate(
+                dev, byref(clsid(IID_IAudioClient)), 0, None, byref(ac2)
+            )
+            hrcheck(hr_local, "Activate again")
+            audio_client = cast(ac2, POINTER(IAudioClient))
+        else:
+            print("WASAPI Initialize failed:", label, "hr=0x%08X" % (hr_local & 0xFFFFFFFF))
+
+    wfe = make_fmt(48000, 2, 32)
+    fmt_ptr = cast(byref(wfe), POINTER(WAVEFORMATEX))
+    try_init("shared 0.1s manual", 0, 1_000_000, fmt_ptr)
+    try_init("exclusive 0.1s manual", 1, 1_000_000, fmt_ptr)
+    try_init("shared default manual", 0, 0, fmt_ptr)
+
+    audio_client.contents.lpVtbl.contents.Release(audio_client)
+    dev.contents.lpVtbl.contents.Release(dev)
+    enum.contents.lpVtbl.contents.Release(enum)
 
 
-wfe = make_fmt(48000, 2, 32)
-fmt_ptr = cast(byref(wfe), POINTER(WAVEFORMATEX))
-try_init("shared 0.1s manual", 0, 1_000_000, fmt_ptr)
-try_init("exclusive 0.1s manual", 1, 1_000_000, fmt_ptr)
-try_init("shared default manual", 0, 0, fmt_ptr)
-
-audio_client.contents.lpVtbl.contents.Release(audio_client)
-dev.contents.lpVtbl.contents.Release(dev)
-enum.contents.lpVtbl.contents.Release(enum)
+if __name__ == "__main__":
+    main()

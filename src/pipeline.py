@@ -287,17 +287,32 @@ def run_benchmark(models_dir, progress=lambda kind, name: None):
     """性能检测核心（无 UI）：对 asr-modules 下每个模型测加载/短句/长音频。
 
     progress(kind, name)  kind ∈ {"load", "decode"}
-    返回 {"audio_sec", "results": [...], "reco": 名或""}；无音频时 {"error": "no_audio"}。
+    返回 {"audio_sec", "results": [...], "reco": 名或""}；无音频或音频格式不符时返回 {"error": ...}。
+    单模型加载或推理失败时记录该模型失败并继续检测其余模型。
     """
     import wave
 
     audio_path = find_bench_audio(models_dir)
     if not audio_path:
         return {"error": "no_audio"}
-    with wave.open(audio_path, "rb") as w:
-        assert w.getnchannels() == 1 and w.getsampwidth() == 2
-        data = w.readframes(w.getnframes())
+    try:
+        with wave.open(audio_path, "rb") as w:
+            nchannels = w.getnchannels()
+            sampwidth = w.getsampwidth()
+            framerate = w.getframerate()
+            data = w.readframes(w.getnframes())
+    except Exception as exc:
+        return {"error": "invalid wav (%s): %s" % (os.path.basename(audio_path), exc)}
+    if framerate != SAMPLE_RATE or nchannels != 1 or sampwidth != 2:
+        return {
+            "error": (
+                "unsupported wav format (%s): expected %dHz mono 16-bit PCM, "
+                "got %dHz %dch %d-bit"
+            ) % (os.path.basename(audio_path), SAMPLE_RATE, framerate, nchannels, sampwidth * 8)
+        }
     seg = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+    if len(seg) == 0:
+        return {"error": "empty wav audio: %s" % os.path.basename(audio_path)}
     audio_sec = len(seg) / SAMPLE_RATE
     long_audio = np.concatenate([seg] * 3) if audio_sec < 10 else seg
     long_sec = len(long_audio) / SAMPLE_RATE
@@ -305,10 +320,11 @@ def run_benchmark(models_dir, progress=lambda kind, name: None):
     results = []
     for name, d, mtype in iter_model_dirs(models_dir):
         progress("load", name)
+        eng = None
         t0 = time.perf_counter()
-        eng = AsrEngine(model_dir=d)
-        load_s = time.perf_counter() - t0
         try:
+            eng = AsrEngine(model_dir=d)
+            load_s = time.perf_counter() - t0
             progress("decode", name)
             eng.recognize(seg)  # 预热
             t0 = time.perf_counter()
@@ -323,8 +339,15 @@ def run_benchmark(models_dir, progress=lambda kind, name: None):
                 "rtf_long": round(dt_long / long_sec, 3),
                 "chars": len(txt_short), "ok": bool(txt_short.strip()),
             })
+        except Exception as exc:
+            perf_log("benchmark model %s failed: %s" % (name, exc))
+            results.append({
+                "name": name, "type": mtype, "load_s": round(time.perf_counter() - t0, 1),
+                "rtf_short": 0.0, "rtf_long": 0.0,
+                "chars": 0, "ok": False, "error": str(exc),
+            })
         finally:
-            del eng
+            eng = None
     usable = [r for r in results if r["ok"] and r["rtf_long"] < 1.0]
     reco = min(usable, key=lambda r: r["rtf_long"])["name"] if usable else ""
     return {"audio_sec": round(audio_sec, 1), "long_sec": round(long_sec, 1),
@@ -469,15 +492,23 @@ class DictationSession:
 class Pipeline:
     """VAD 线程 + 识别线程。识别调用全部串行，保证同一片段内顺序。"""
 
-    def __init__(self, engine, sink):
+    def __init__(self, engine, sink, session_id=None):
         self.engine = engine
         self.sink = sink
+        self.session_id = session_id
         self.session = None
         self.audio = None
         self._audio_lock = threading.Lock()
         self.vad_thread = None
         self.recog_thread = None
         self.recog_q = queue.PriorityQueue()
+
+    def _emit(self, *event):
+        """发送流水线事件；附带 session_id 时外包会话标识，便于接收侧丢弃旧会话迟到事件。"""
+        if self.session_id is not None:
+            self.sink.put(("session", self.session_id, event))
+        else:
+            self.sink.put(event)
 
     def _close_audio(self):
         """安全停止并关闭音频流，避免重复调用或释放句柄泄漏。"""
@@ -500,7 +531,7 @@ class Pipeline:
             if s.finish_sent:
                 return False
             s.finish_sent = True
-        self.sink.put(("finish", bool(cancel_flag)))
+        self._emit("finish", bool(cancel_flag))
         return True
 
     def _drain_recog_queue(self):
@@ -519,7 +550,7 @@ class Pipeline:
             audio = open_mic_stream(self._on_audio)
             if audio is None:
                 from template.i18n import t
-                self.sink.put(("error", t("err_mic_open")))
+                self._emit("error", t("err_mic_open"))
                 self.session = None
                 return False
             with self._audio_lock:
@@ -529,7 +560,7 @@ class Pipeline:
             except Exception as e:
                 from template.i18n import t
                 self._close_audio()
-                self.sink.put(("error", t("err_mic_start", e=e)))
+                self._emit("error", t("err_mic_start", e=e))
                 self.session = None
                 return False
         self.vad_thread = threading.Thread(target=self._vad_loop, daemon=True)
@@ -544,10 +575,12 @@ class Pipeline:
             self.session.add(samples)
 
     def finish(self, cancel=False):
-        """结束会话。cancel=True 表示丢弃结果（Esc）。"""
+        """结束会话并确保关闭音频流。cancel=True 表示丢弃结果（Esc）。"""
         s = self.session
         if s is None:
+            self._close_audio()
             return
+        need_close_only = False
         with s.lock:
             if cancel:
                 s.cancel = True
@@ -555,9 +588,12 @@ class Pipeline:
                 s.done = True
             else:
                 if s.finishing:
-                    return
-                s.finishing = True
+                    need_close_only = True
+                else:
+                    s.finishing = True
         self._close_audio()
+        if need_close_only:
+            return
         if cancel:
             self._drain_recog_queue()
             # 高优退出哨兵：立即唤醒识别线程退出并释放采样缓冲
@@ -617,7 +653,7 @@ class Pipeline:
                     s.trailing = 0.0
                     s.last_partial = now
                     s.partial_pending = False
-                    self.sink.put(("live", s.seg_id, ""))
+                    self._emit("live", s.seg_id, "")
             else:
                 s.lead_start = None
                 s.speech_frames = 0
@@ -727,16 +763,17 @@ class Pipeline:
                     self._close_audio()
                     self._drain_recog_queue()
                     if not already_sent:
-                        self.sink.put(("error", str(exc)))
+                        self._emit("error", str(exc))
                     break
                 if s.cancel:
                     continue
                 if kind == "partial":
-                    self.sink.put(("live", seg_id, text))
+                    self._emit("live", seg_id, text)
                 else:
                     s.last_final_seg = max(s.last_final_seg, seg_id)
-                    self.sink.put(("commit", seg_id, text))
+                    self._emit("commit", seg_id, text)
         finally:
+            self._close_audio()
             with s.lock:
                 s.buf.clear()
                 s.total = 0

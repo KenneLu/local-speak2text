@@ -26,7 +26,7 @@ from tkinter import filedialog, font as tkfont, messagebox
 
 import pystray
 
-from template import i18n, log_kit, temp_kit, tray_kit, update_ui   # noqa: E402
+from template import config_kit, i18n, log_kit, temp_kit, tray_kit, update_ui   # noqa: E402
 # Wave 2：参数卡拆分——标准键仍从 template.appconfig 取（kit 用工具卡覆盖，单一事实源
 # 是 src/app_params.py 文件）；专有键 COLOR_IDLE/COLOR_RECORDING 由工具卡持有，直接取。
 from template.appconfig import APP_ID, APP_NAME, ICON_DRAW, VERSION   # noqa: E402
@@ -208,39 +208,12 @@ MUTEX_NAME = r"Local\%s-single-instance" % APP_ID
 # 用来断言"派生名 == 这个名字"。
 
 
-# ---------- 重复启动移交（show.request） ----------
-# 第二实例不再弹模态框（用户把它当"报错"）：在用户数据根写一个 show.request 后**静默
-# 退出 0**；常驻实例的 1 秒拍循环消费它 → 删文件 + 托盘气泡「已在运行」。
-# 落点与模板 quit.request 同约定（用户数据根）。模板 tray_kit 目前只有 quit 请求件，
-# 没有 show 请求件，故路径与消费者由本工具自持（不改模板借条）。
-SHOW_REQUEST_PATH = USER_DATA_DIR / "show.request"
-_TRAY_ICON = None   # 常驻实例的托盘（consume_show_request 弹气泡用；main() 里赋值）
+# ---------- 重复启动移交（show.request，复用模板 tray_kit） ----------
+SHOW_REQUEST_PATH = tray_kit.make_show_request_path(USER_DATA_DIR)
+_TRAY_ICON = None   # 常驻实例的托盘（消费 show.request 弹气泡用；main() 里赋值）
 
 
-def request_show_notification():
-    """第二实例：写 show.request 请常驻实例报个到；返回是否写成功。
-
-    写失败只落日志并返回 False——一个提示不能再制造第二个错误（少一次气泡，不拦退出）。
-    """
-    try:
-        SHOW_REQUEST_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SHOW_REQUEST_PATH.write_text(time.strftime("%Y-%m-%dT%H:%M:%S\n"), encoding="utf-8")
-        log("duplicate launch: asked the resident instance to notify (%s)" % SHOW_REQUEST_PATH)
-        return True
-    except Exception as exc:
-        log("duplicate launch: cannot write %s: %s" % (SHOW_REQUEST_PATH, exc))
-        return False
-
-
-def consume_show_request():
-    """常驻实例侧：消费一次 show.request → 删文件并弹托盘气泡；返回是否真的消费了。"""
-    try:
-        if not SHOW_REQUEST_PATH.exists():
-            return False
-        SHOW_REQUEST_PATH.unlink()
-    except OSError as exc:      # 另一实例正在写/删同一文件：下一拍再看，不刷屏、不抛
-        log("show request unreadable: %s" % exc)
-        return False
+def _notify_already_running():
     log("duplicate launch requested a notification; notifying")
     icon = _TRAY_ICON
     if icon is not None:
@@ -248,80 +221,48 @@ def consume_show_request():
             icon.notify(i18n.t("notify_already_running", APP_NAME), APP_NAME)
         except Exception as exc:
             log("already-running notify failed: %s" % exc)
-    return True
+
+
+def request_show_notification():
+    """第二实例：经 tray_kit 写入 show.request 请常驻实例提示，失败仅记日志。"""
+    ok = tray_kit.request_show_existing(
+        SHOW_REQUEST_PATH.parent,
+        payload=time.strftime("%Y-%m-%dT%H:%M:%S\n"),
+        log=log,
+    )
+    if ok:
+        log("duplicate launch: asked the resident instance to notify (%s)" % SHOW_REQUEST_PATH)
+    return ok
+
+
+def consume_show_request():
+    """常驻实例侧：经 tray_kit 消费一次 show.request 并弹托盘提示。"""
+    return tray_kit.consume_show_request(SHOW_REQUEST_PATH, _notify_already_running, log=log)
 
 
 def clear_stale_show_request():
-    """启动时清掉上一轮残留的 show.request，避免消费出一个误导性的气泡。
-
-    残留来源：第二实例写完请求后、常驻实例在 1 秒拍消费之前就退出了。调用点必须在
-    **已持有单实例锁之后**——那一刻磁盘上的旧请求不可能属于任何活着的实例。
-    """
-    try:
-        SHOW_REQUEST_PATH.unlink(missing_ok=True)
-    except OSError as exc:
-        log("stale show request unreadable: %s" % exc)
+    """启动获得单实例锁后经 tray_kit 清理陈旧 show.request。"""
+    return tray_kit.clear_stale_show_request(SHOW_REQUEST_PATH.parent, log=log)
 
 
 def show_watch_loop(stop_event, beat=1.0):
-    """1 秒拍消费重复启动请求（与模板 quit_watch_loop 并行，互不阻塞）。
-
-    `--quit` 的优先级不变：退出请求由 quit_watch_loop 独立处理（另一个文件、另一条
-    路径），show 请求既不会挡住退出，也不会被退出路径吞掉。
-    """
-    while not stop_event.wait(beat):
-        try:
-            consume_show_request()
-        except Exception as exc:
-            log("show watch loop failed: %s" % exc)
+    """经 tray_kit 按节拍轮询消费重复启动移交请求（与 quit_watch_loop 并行）。"""
+    tray_kit.show_watch_loop(
+        stop_event, SHOW_REQUEST_PATH, _notify_already_running, log=log, beat=beat,
+    )
 
 
-# ---------- 配置 ----------
-
-_CONFIG_LOCK = threading.RLock()
+# ---------- 配置（config_kit 线程安全原子读写） ----------
 
 
 def load_config_dict():
-    with _CONFIG_LOCK:
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+    return config_kit.load_json_config(CONFIG_PATH)
 
 
 def save_config_dict(cfg):
-    """带锁原子写配置：先保留磁盘上既有未知键，再通过同目录临时文件替换落盘。"""
-    with _CONFIG_LOCK:
-        path = Path(CONFIG_PATH)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        merged = {}
-        try:
-            if path.is_file():
-                with open(path, "r", encoding="utf-8-sig") as f:
-                    existing = json.load(f)
-                if isinstance(existing, dict):
-                    merged.update(existing)
-        except Exception:
-            pass
-        if isinstance(cfg, dict):
-            merged.update(cfg)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(merged, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_name, str(path))
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+    """经模板 config_kit 原子写配置，自动保留磁盘已有未知键。"""
+    data = dict(cfg) if isinstance(cfg, dict) else {}
+    config_kit.save_json_config(CONFIG_PATH, data, merge_existing=True)
 
 
 def update_repo():
@@ -336,7 +277,7 @@ def update_repo():
     return str(load_config_dict().get("update_repo", "") or "").strip()
 
 
-# ---------- 开机自启（autostart；target="stable" = 指向稳定安装位） ----------
+# ---------- 开机自启（autostart；AUTOSTART_TARGET = "runtime" 指向当前运行目录） ----------
 
 # ---------- 托盘图标 ----------
 
@@ -361,6 +302,7 @@ class Tray:
         # 更新状态**不在这里存副本**：唯一写入点是 update_helper 的 _PUBLISHED，
         # 菜单可用性一律现取 `update_ready()`（消灭"两处状态"）。
         self.status_text = i18n.t("tray_loading") % APP_NAME  # 菜单第①段信息行
+        self._idle_title = self.status_text
         self._stop = threading.Event()
         self._ready = threading.Event()   # 托盘窗口真的立起来了（pystray setup 回调置位）
         #签名变了才重建菜单，菜单开着时推迟——根治右键菜单突然失焦
@@ -480,6 +422,7 @@ class Tray:
 
     def set_title(self, text):
         self.status_text = text  # 同步到菜单第①段信息行
+        self._idle_title = text
         try:
             self.icon.title = text
         except Exception:
@@ -488,8 +431,9 @@ class Tray:
     def set_recording(self, recording):
         try:
             tray_icons.set_state("recording" if recording else "idle")
+            idle_title = getattr(self, "_idle_title", None) or (i18n.t("tray_idle") % APP_NAME)
             self.icon.title = (
-                i18n.t("tray_recording") % APP_NAME if recording else i18n.t("tray_idle") % APP_NAME
+                i18n.t("tray_recording") % APP_NAME if recording else idle_title
             )
         except Exception:
             pass
@@ -516,6 +460,8 @@ class Tray:
             save_config_dict({"language": new_lang})
         except Exception as exc:
             log("save language failed: %s" % exc)
+        if self.controller is not None and self.controller.engine is not None:
+            self.set_title(i18n.t("tray_ready") % (APP_NAME, self.controller.engine.model_type))
         self.notify(i18n.t("notify_lang_switched"))
         self.refresh()
 
@@ -726,6 +672,7 @@ class Controller:
         self._bench_win = None
         self._state_lock = threading.RLock()
         self._pending_mode = None
+        self._session_id = 0
         self._action_q = queue.Queue()
         self._action_stop = threading.Event()
         self._action_thread = None
@@ -833,11 +780,13 @@ class Controller:
         with self._state_lock:
             if self.active or self.engine is None:
                 return
-            pipe = Pipeline(self.engine, self.ui_q)
+            self._session_id += 1
+            sid = self._session_id
+            pipe = Pipeline(self.engine, self.ui_q, session_id=sid)
         if not pipe.start(mode, use_audio=use_audio):
             return
         with self._state_lock:
-            if self.active:
+            if self.active or self._session_id != sid:
                 pipe.finish(cancel=True)
                 return
             self.pipe = pipe
@@ -848,20 +797,29 @@ class Controller:
             self.live = ""
             self.last_seg = 0
         self._set_recording(True)
-        self.ui_q.put(("show_ui", mode))
+        self.ui_q.put(("session", sid, ("show_ui", mode)))
         if mode == "hold":
-            self.monitor_thread = threading.Thread(target=self._monitor_hold_release, daemon=True)
+            self.monitor_thread = threading.Thread(
+                target=self._monitor_hold_release, args=(sid,), daemon=True
+            )
             self.monitor_thread.start()
 
-    def _monitor_hold_release(self):
+    def _is_hold_session_running(self, sid):
+        with self._state_lock:
+            return (
+                self.active and self.hold and not self.finishing
+                and self._session_id == sid
+            )
+
+    def _monitor_hold_release(self, sid):
         deadline = time.time() + 2.0
-        while self.active and self.hold and not self.finishing:
+        while self._is_hold_session_running(sid):
             if user32.GetAsyncKeyState(VK_RCONTROL) & 0x8000:
                 break
             if time.time() > deadline:
                 return
             time.sleep(0.01)
-        while self.active and self.hold and not self.finishing:
+        while self._is_hold_session_running(sid):
             pressed = user32.GetAsyncKeyState(VK_RCONTROL) & 0x8000
             if not pressed:
                 self._post_action("finish", False)
@@ -873,19 +831,36 @@ class Controller:
             if not self.active or self.pipe is None:
                 return
             pipe = self.pipe
-            if not cancel:
+            sid = self._session_id
+            if cancel:
+                self.active = False
+                self.hold = False
+                self.finishing = False
+                self.pipe = None
+            else:
                 if self.finishing:
                     return
                 self.finishing = True
         if cancel:
             pipe.finish(cancel=True)
         else:
-            self.ui_q.put(("status", i18n.t("status_recognizing")))
+            self.ui_q.put(("session", sid, ("status", i18n.t("status_recognizing"))))
             pipe.finish(cancel=False)
 
     # ---------- 事件处理 ----------
 
-    def _reset_session_ui(self):
+    def _reset_session_ui(self, expected_sid=None):
+        """收尾复位当前会话状态与浮窗；若新会话已切换则跳过，避免误清活跃会话。"""
+        with self._state_lock:
+            if expected_sid is not None and self._session_id != expected_sid:
+                return False
+            self.active = False
+            self.hold = False
+            self.finishing = False
+            self.committed = ""
+            self.live = ""
+            self.last_seg = 0
+            self.pipe = None
         try:
             self.overlay.hide()
         except Exception:
@@ -894,15 +869,7 @@ class Controller:
             self._set_recording(False)
         except Exception:
             pass
-        with self._state_lock:
-            self.active = False
-            self.hold = False
-            self.finishing = False
-            self._pending_mode = None
-            self.committed = ""
-            self.live = ""
-            self.last_seg = 0
-            self.pipe = None
+        return True
 
     def poll(self):
         try:
@@ -911,9 +878,15 @@ class Controller:
                 try:
                     self._handle(ev)
                 except Exception as exc:
-                    log("ui event handler failed (%r): %s" % (ev[0] if ev else None, exc))
-                    if ev and ev[0] in ("finish", "error"):
-                        self._reset_session_ui()
+                    if ev and ev[0] == "session" and len(ev) >= 3 and ev[2]:
+                        ev_sid = ev[1]
+                        inner_kind = ev[2][0]
+                    else:
+                        ev_sid = None
+                        inner_kind = ev[0] if ev else None
+                    log("ui event handler failed (%r): %s" % (inner_kind, exc))
+                    if inner_kind in ("finish", "error"):
+                        self._reset_session_ui(expected_sid=ev_sid)
         except queue.Empty:
             pass
         finally:
@@ -925,6 +898,17 @@ class Controller:
 
     def _handle(self, ev):
         kind = ev[0]
+        ev_sid = None
+        if kind == "session":
+            _, sid, inner = ev
+            with self._state_lock:
+                cur_sid = self._session_id
+            if sid != cur_sid:
+                dprint(f"[ui] drop stale session event {inner[0]} sid={sid} cur={cur_sid}")
+                return
+            ev_sid = sid
+            ev = inner
+            kind = ev[0]
         dprint(f"[ui] event {kind}")
         if kind == "show_ui":
             mode = ev[1]
@@ -949,16 +933,25 @@ class Controller:
                 self.live = ""
                 self.overlay.set_text(self.committed, "")
         elif kind == "error":
-            self.overlay.set_status(i18n.t("status_error_prefix") + ev[1])
-            self.overlay.set_text("", "")
-            self.overlay.root.after(2500, self.overlay.hide)
-            self._set_recording(False)
             with self._state_lock:
+                if ev_sid is not None and self._session_id != ev_sid:
+                    return
+                err_sid = ev_sid if ev_sid is not None else self._session_id
                 self.active = False
                 self.hold = False
                 self.finishing = False
-                self._pending_mode = None
                 self.pipe = None
+            self.overlay.set_status(i18n.t("status_error_prefix") + ev[1])
+            self.overlay.set_text("", "")
+
+            def _hide_if_same():
+                with self._state_lock:
+                    same = self._session_id == err_sid and not self.active
+                if same:
+                    self.overlay.hide()
+
+            self.overlay.root.after(2500, _hide_if_same)
+            self._set_recording(False)
         elif kind == "finish":
             cancel = ev[1]
             text = "" if cancel else (self.committed + self.live)
@@ -970,7 +963,7 @@ class Controller:
                     self.on_finish = None
                     cb(text)
             finally:
-                self._reset_session_ui()
+                self._reset_session_ui(expected_sid=ev_sid)
         elif kind == "choose_model":
             self._choose_model_dir()
         elif kind == "rebuild_tray":
@@ -1069,9 +1062,18 @@ class Controller:
         btn = tk.Button(top, text=i18n.t("help_close"), command=top.destroy, width=12)
         btn.pack(pady=(0, 10))
 
+    def _active_models_dir(self):
+        """优先派生自当前生效模型目录的父目录，不存在时回退 RUN_DIR / asr-modules。"""
+        current = getattr(pipeline, "MODEL_DIR", "")
+        if current:
+            parent = Path(current).parent
+            if parent.is_dir():
+                return str(parent)
+        return str(Path(RUN_DIR) / "asr-modules")
+
     def _copy_model_prompt(self):
         body = i18n.t("copy_prompt_body").replace(
-            "<MODELS_DIR>", os.path.join(RUN_DIR, "asr-modules"))
+            "<MODELS_DIR>", self._active_models_dir())
         try:
             import pyperclip
             pyperclip.copy(body)
@@ -1094,13 +1096,14 @@ class Controller:
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         win.geometry("+%d+%d" % ((sw - 420) // 2, max(40, (sh - 180) // 3)))
         self._bench_win = win
+        models_dir = self._active_models_dir()
 
         def progress_cb(kind, name):
             self.ui_q.put(("benchmark_progress", kind, name))
 
         def worker():
             try:
-                result = run_benchmark(os.path.join(RUN_DIR, "asr-modules"), progress_cb)
+                result = run_benchmark(models_dir, progress_cb)
             except Exception as e:
                 result = {"error": str(e)}
             self.ui_q.put(("benchmark_done", result))
@@ -1281,6 +1284,9 @@ class Controller:
         self.engine = new_engine
         if not self.hook_started:
             self.hook_started = self.hook.start()
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.set_title(i18n.t("tray_ready") % (APP_NAME, new_engine.model_type))
         if self.notify:
             # 同上：通知里印的必须是刚生效的那个目录（`load_config()` 已在上面跑过）
             self.notify(i18n.t("notify_model_updated") % (pipeline.MODEL_DIR, new_engine.model_type))
@@ -1432,12 +1438,12 @@ def main():
     # 守卫放行之后、`Overlay()`/`Tray()` 之前，而不是紧贴 `Overlay()`：这样更新兜底与自启
     # 自愈这两步也落在保护窗口内。失败放行 / dev 态跳过都在被调函数里，这里不判返回值。
     hold_exe_delete_guard(log=log)
-    # 被中断的更新会在 %TEMP% 留下整包（暂存目录）与替换脚本（文件）——启动时先回收
-    # **一小时前**的（正在进行的不碰）。模板 README 采纳步骤 4：扫残留要在读失败通知之前。
-    # 本仓旧实现的"启动兜底 process_pending_update"已随切模板删除（有意）。
-    swept = sweep_stale_update_dirs()
+    temp_swept = temp_kit.sweep(log=log)
+    if temp_swept:
+        log("swept %d stale temp dir(s)" % temp_swept)
+    swept = sweep_stale_update_dirs(extra_dirs=[UPDATE_DIR])
     if swept:
-        log("swept %d stale update artifact(s) from %%TEMP%%" % swept)
+        log("swept %d stale update artifact(s)" % swept)
     migrate_autostart(log=log)
     log("startup %s v%s (pid %s)" % (APP_NAME, VERSION, os.getpid()))
     # 判据·启动自证 启动自证：把**解析后**的数据根 / 配置路径

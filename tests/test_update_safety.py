@@ -362,6 +362,7 @@ def _reached_terminal(log_text):
     last = lines[-1]
     return (last.rstrip().endswith("done")
             or "STAGE INVALID" in last
+            or "SNAPSHOT FAILED" in last
             or "restored - starting previous version" in last
             or "RESTORE FAILED" in last
             or "aborted:" in last)
@@ -472,8 +473,8 @@ def _bat_failure(root):
     _observe_started(p["install"] / "started-old.txt", "previous version")
 
 
-def _bat_failure_no_restore(root):
-    """回铺也失败（快照不可用）→ 必须走到 :install_dead 且**什么都不启动**。"""
+def _bat_snapshot_failed(root):
+    """快照失败（SNAPSHOT 不可用）→ 必须走 :snapshot_failed 在 /purge 前中止，安装目录不动。"""
     p = _stage(root, bad_snapshot=True, lock_staged=True)
     locked = p["stage"] / "locked.bin"
     h = _lock_exclusive(locked)
@@ -481,16 +482,19 @@ def _bat_failure_no_restore(root):
         elapsed, timed_out = _run_bat(root, p)
     finally:
         _unlock(h)
-    _check_no_hang("bat no-restore", elapsed, timed_out)
-    check("bat no-restore: nothing started (side-effect: no marker)",
-          not _wait_for(p["install"] / "started-old.txt", 3.0)
-          and not (p["install"] / "started-new.txt").exists())
+    _check_no_hang("bat snapshot-failed", elapsed, timed_out)
+    check("bat snapshot-failed: new version NOT started",
+          not _wait_for(p["install"] / "started-new.txt", 3.0))
+    check("bat snapshot-failed: install dir untouched (old payload preserved)",
+          (p["install"] / "data-old.txt").exists()
+          and not (p["install"] / "data-new.txt").exists()
+          and (p["install"] / "probe.vbs").exists())
     log_text = p["log"].read_text(encoding="utf-8", errors="replace")
-    check("bat no-restore: really reached :install_dead", "RESTORE FAILED" in log_text,
+    check("bat snapshot-failed: really reached :snapshot_failed before purge",
+          "SNAPSHOT FAILED rc=" in log_text,
           log_text[-140:].replace("\n", " | "))
-    check("bat no-restore: failure marker written", p["failed"].exists())
-    check("bat no-restore: target still holds a real exe (stand-in invariant)",
-          (p["install"] / "probe.vbs").exists())
+    check("bat snapshot-failed: failure marker written", p["failed"].exists())
+    _observe_started(p["install"] / "started-old.txt", "previous version (snapshot failed)")
 
 
 def _bat_empty_stage(root):
@@ -559,7 +563,7 @@ _root_b = Path(scratch_dir("l-s2t-bat-"))
 try:
     _bat_success(_root_b)
     _bat_failure(_root_b)
-    _bat_failure_no_restore(_root_b)
+    _bat_snapshot_failed(_root_b)
     _bat_empty_stage(_root_b)
 finally:
     _clean(_root_b)
@@ -584,7 +588,9 @@ try:
     finally:
         U.subprocess.Popen = _real_popen
     flags = seen.get("kwargs", {}).get("creationflags", 0)
-    check("launch: Popen used (list argv, no shell)", seen.get("args", [None])[0] == "cmd.exe",
+    cmd0 = str(seen.get("args", [""])[0] or "")
+    check("launch: Popen used (list argv, no shell)",
+          os.path.basename(cmd0).lower() == "cmd.exe",
           repr(seen.get("args")))
     check("launch: CREATE_NO_WINDOW set",
           bool(flags & getattr(subprocess, "CREATE_NO_WINDOW", 0)))
@@ -636,19 +642,19 @@ try:
     #   :stage_invalid -> 同一行 `if exist "{newexe}" start "" "{newexe}"`
     #   :install_failed-> 前几行有 `if not exist "{newexe}" goto install_dead`
     # 所以判"块内是否有守卫"，不判行距——行距会被中间的 rmdir/move/echo 打散。
-    _LABELS = (":gone", ":stage_invalid", ":install_failed", ":install_dead", ":giveup")
+    _LABELS = (":gone", ":snapshot_failed", ":stage_invalid", ":install_failed", ":install_dead", ":giveup")
 
     def _label_block(lab):
         s = _text.index(lab + "\n")
         ends = [e for e in (_text.find(o + "\n", s + 1) for o in _LABELS) if e != -1]
         return _text[s:min(ends)] if ends else _text[s:]
 
-    _want = {":gone": 1, ":stage_invalid": 1, ":install_failed": 1,
+    _want = {":gone": 1, ":snapshot_failed": 1, ":stage_invalid": 1, ":install_failed": 1,
              ":install_dead": 0, ":giveup": 0}
     _mismatch = ["%s start=%d want=%d" % (lab, _label_block(lab).count('start ""'), n)
                  for lab, n in _want.items()
                  if _label_block(lab).count('start ""') != n]
-    check("script: per-branch start count exactly as designed (template 3 starts + giveup)",
+    check("script: per-branch start count exactly as designed (template 4 starts + giveup)",
           not _mismatch, " | ".join(_mismatch))
 
     _goto_failed = 'if not exist "%s" goto install_failed' % _newexe
@@ -656,6 +662,8 @@ try:
     _inline_old = 'if exist "%s" start "" "%s"' % (_newexe, _newexe)
     check("script: :gone start is guarded (goto install_failed in the same block)",
           _goto_failed in _label_block(":gone"))
+    check("script: :snapshot_failed start is guarded inline",
+          _inline_old in _label_block(":snapshot_failed"))
     check("script: :stage_invalid start is guarded inline",
           _inline_old in _label_block(":stage_invalid"))
     check("script: :install_failed start is guarded (goto install_dead in the same block)",
@@ -740,7 +748,8 @@ _root_g = Path(_TMP_TEMP)
 _old = time.time() - 7200.0     # 2h 前 > max_age=3600
 _old_dir = _root_g / (APP_ID + "-update-olddir")
 _old_dir.mkdir()
-(_old_dir / "staged-payload.bin").write_bytes(b"x")
+_old_payload = _old_dir / "staged-payload.bin"
+_old_payload.write_bytes(b"x")
 _old_bat = _root_g / (APP_ID + "-update.bat")          # 中断的替换脚本（文件）
 _old_bat.write_text("@echo off\r\n", encoding="ascii")
 # 对照样本 1：同前缀但**新鲜**（正在进行的更新）——绝不能碰
@@ -751,8 +760,8 @@ _fresh_bat.write_text("@echo off\r\n", encoding="ascii")
 # 对照样本 2：非本应用前缀——绝不能碰
 _other = _root_g / "some-other-app-update-old"
 _other.mkdir()
-for _p in (_old_dir, _old_bat, _fresh_dir, _fresh_bat, _other):
-    _t = _old if _p in (_old_dir, _old_bat) else time.time()
+for _p in (_old_payload, _old_dir, _old_bat, _fresh_dir, _fresh_bat, _other):
+    _t = _old if _p in (_old_payload, _old_dir, _old_bat) else time.time()
     os.utime(_p, (_t, _t))
 
 _removed = U.sweep_stale_update_dirs(max_age=3600.0)
