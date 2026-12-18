@@ -32,7 +32,7 @@ from template import i18n, log_kit, temp_kit, tray_kit, update_ui   # noqa: E402
 from template.appconfig import APP_ID, APP_NAME, ICON_DRAW, VERSION   # noqa: E402
 from app_params import COLOR_IDLE, COLOR_RECORDING   # noqa: E402
 from template.autostart import is_autostart_enabled, migrate_autostart, set_autostart
-from template.paths import (INSTALL_DIR, LOG_DIR, RUN_DIR, UPDATE_DIR,
+from template.paths import (LOG_DIR, RUN_DIR, UPDATE_DIR,
                            USER_DATA_DIR, hold_exe_delete_guard)
 from template.update_helper import (check_update, download_and_prepare,
                                    launch_pending_cmd, pending_cmd,
@@ -98,7 +98,11 @@ def _log_handle():
     global _LOG_HANDLE, _LOG_INIT_ERROR
     if _LOG_HANDLE is None:
         try:
-            _LOG_HANDLE = log_kit.make_logger(LOG_DIR)
+            handle = log_kit.make_logger(LOG_DIR)
+            init_err = getattr(log_kit, "LAST_INIT_ERROR", "")
+            if init_err:
+                raise RuntimeError(init_err)
+            _LOG_HANDLE = handle
         except Exception as exc:
             _LOG_INIT_ERROR = exc
             try:
@@ -274,17 +278,50 @@ def show_watch_loop(stop_event, beat=1.0):
 
 # ---------- 配置 ----------
 
+_CONFIG_LOCK = threading.RLock()
+
+
 def load_config_dict():
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    with _CONFIG_LOCK:
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
 
 def save_config_dict(cfg):
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    """带锁原子写配置：先保留磁盘上既有未知键，再通过同目录临时文件替换落盘。"""
+    with _CONFIG_LOCK:
+        path = Path(CONFIG_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        merged = {}
+        try:
+            if path.is_file():
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    existing = json.load(f)
+                if isinstance(existing, dict):
+                    merged.update(existing)
+        except Exception:
+            pass
+        if isinstance(cfg, dict):
+            merged.update(cfg)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(merged, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, str(path))
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 def update_repo():
@@ -350,7 +387,7 @@ class Tray:
             pystray.MenuItem(
                 i18n.t("menu_update_now"),
                 self._apply_update,
-                enabled=lambda item: update_ready() is not None,
+                enabled=lambda item: update_ready() is not None and getattr(sys, "frozen", False),
             ),
             pystray.Menu.SEPARATOR,
             # ③ 默认入口（双击托盘）：使用指引
@@ -393,7 +430,7 @@ class Tray:
         """菜单上会"显示出来"的状态；只有它变了才值得重建。"""
         return (
             i18n.current_lang(),
-            update_ready() is not None,
+            update_ready() is not None and getattr(sys, "frozen", False),
             bool(load_config_dict().get("auto_gain", True)),
             is_autostart_enabled(),
         )
@@ -465,14 +502,20 @@ class Tray:
     def _toggle_gain(self, icon, item):
         cfg = load_config_dict()
         cfg["auto_gain"] = not bool(cfg.get("auto_gain", True))
-        save_config_dict(cfg)
+        try:
+            save_config_dict(cfg)
+        except Exception as exc:
+            log("save auto_gain failed: %s" % exc)
         set_auto_gain(cfg["auto_gain"])
         self.notify(i18n.t("notify_gain_on") if cfg["auto_gain"] else i18n.t("notify_gain_off"))
 
     def _toggle_language(self, icon, item):
         new_lang = "en" if i18n.current_lang() == "zh" else "zh"
         i18n.init(new_lang)
-        i18n.save_language_to_config(CONFIG_PATH, new_lang)
+        try:
+            save_config_dict({"language": new_lang})
+        except Exception as exc:
+            log("save language failed: %s" % exc)
         self.notify(i18n.t("notify_lang_switched"))
         self.refresh()
 
@@ -491,6 +534,8 @@ class Tray:
             VERSION, lang=i18n.current_lang(),
             on_result=lambda _result: self.controller.ui_q.put(("update_checked",)))
     def _apply_update(self, icon, item):
+        if not getattr(sys, "frozen", False):
+            return
         latest = update_ready()
         if not latest:
             return
@@ -679,35 +724,105 @@ class Controller:
         self.quit_apply_update = True   # 退出确认框勾选项的最终值（默认沿用既有行为）
         self._bench_running = False
         self._bench_win = None
+        self._state_lock = threading.RLock()
+        self._pending_mode = None
+        self._action_q = queue.Queue()
+        self._action_stop = threading.Event()
+        self._action_thread = None
+        self._update_lock = threading.Lock()
+        self._update_in_progress = False
         self.hook = KeyboardHook(on_down=self._on_down, on_up=self._on_up)
+
+    def _ensure_action_worker(self):
+        with self._state_lock:
+            if self._action_thread is not None and self._action_thread.is_alive():
+                return
+            self._action_stop.clear()
+            self._action_thread = threading.Thread(
+                target=self._action_loop, name="hotkey-action", daemon=True
+            )
+            self._action_thread.start()
+
+    def _post_action(self, kind, *args):
+        """把耗时的音频打开/停流动作投到工作线程，避免阻塞低级键盘钩子回调。"""
+        self._ensure_action_worker()
+        self._action_q.put((kind, args))
+
+    def _action_loop(self):
+        while not self._action_stop.is_set():
+            try:
+                item = self._action_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if item is None or self._action_stop.is_set():
+                break
+            kind, args = item
+            try:
+                if kind == "start":
+                    mode, use_audio = args
+                    self.start(mode, use_audio=use_audio)
+                elif kind == "finish":
+                    (cancel,) = args
+                    self.finish(cancel=cancel)
+            except Exception as exc:
+                log("hotkey action %s failed: %s" % (kind, exc))
+            finally:
+                if kind == "start":
+                    with self._state_lock:
+                        self._pending_mode = None
+
+    def stop_worker(self):
+        self._action_stop.set()
+        self._action_q.put(None)
+        with self._state_lock:
+            thread = self._action_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
 
     # ---------- 键盘钩子 ----------
 
     def _on_down(self, vk, injected):
         dprint(f"[hook] down vk={vk:#x}")
         if vk == VK_RCONTROL:
-            if not self.active:
-                self.start("hold")
+            with self._state_lock:
+                can_start = not self.active and self._pending_mode is None
+                if can_start:
+                    self._pending_mode = "hold"
+            if can_start:
+                self._post_action("start", "hold", True)
             return False
         if vk == VK_SPACE and (user32.GetAsyncKeyState(VK_LCONTROL) & 0x8000):
             now = time.time()
-            if now - self.last_toggle > 0.35:
-                self.last_toggle = now
-                if self.active and not self.hold and not self.finishing:
-                    self.finish(cancel=False)
-                elif not self.active:
-                    self.start("cont")
+            action = None
+            with self._state_lock:
+                if now - self.last_toggle > 0.35:
+                    self.last_toggle = now
+                    if self.active and not self.hold and not self.finishing:
+                        action = ("finish", False)
+                    elif not self.active and self._pending_mode is None:
+                        self._pending_mode = "cont"
+                        action = ("start", "cont", True)
+            if action is not None:
+                self._post_action(*action)
             return True
-        if vk == VK_ESCAPE and self.active:
-            self.finish(cancel=True)
-            return True
+        if vk == VK_ESCAPE:
+            with self._state_lock:
+                should_cancel = self.active or self._pending_mode is not None
+            if should_cancel:
+                self._post_action("finish", True)
+                return True
         return False
 
     def _on_up(self, vk, injected):
         dprint(f"[hook] up vk={vk:#x}")
         if vk == VK_RCONTROL:
-            if self.active and self.hold and not self.finishing:
-                self.finish(cancel=False)
+            with self._state_lock:
+                should_finish = (
+                    (self.active and self.hold and not self.finishing)
+                    or self._pending_mode == "hold"
+                )
+            if should_finish:
+                self._post_action("finish", False)
             return False
         return False
 
@@ -715,18 +830,23 @@ class Controller:
 
     def start(self, mode, use_audio=True):
         dprint(f"[ctrl] start mode={mode}")
-        if self.active or self.engine is None:
+        with self._state_lock:
+            if self.active or self.engine is None:
+                return
+            pipe = Pipeline(self.engine, self.ui_q)
+        if not pipe.start(mode, use_audio=use_audio):
             return
-        self.pipe = Pipeline(self.engine, self.ui_q)
-        if not self.pipe.start(mode, use_audio=use_audio):
-            self.pipe = None
-            return
-        self.active = True
-        self.hold = mode == "hold"
-        self.finishing = False
-        self.committed = ""
-        self.live = ""
-        self.last_seg = 0
+        with self._state_lock:
+            if self.active:
+                pipe.finish(cancel=True)
+                return
+            self.pipe = pipe
+            self.active = True
+            self.hold = mode == "hold"
+            self.finishing = False
+            self.committed = ""
+            self.live = ""
+            self.last_seg = 0
         self._set_recording(True)
         self.ui_q.put(("show_ui", mode))
         if mode == "hold":
@@ -744,31 +864,64 @@ class Controller:
         while self.active and self.hold and not self.finishing:
             pressed = user32.GetAsyncKeyState(VK_RCONTROL) & 0x8000
             if not pressed:
-                self.finish(cancel=False)
+                self._post_action("finish", False)
                 break
             time.sleep(0.01)
 
     def finish(self, cancel=False):
-        if not self.active or self.pipe is None:
-            return
+        with self._state_lock:
+            if not self.active or self.pipe is None:
+                return
+            pipe = self.pipe
+            if not cancel:
+                if self.finishing:
+                    return
+                self.finishing = True
         if cancel:
-            self.pipe.finish(cancel=True)
+            pipe.finish(cancel=True)
         else:
-            self.finishing = True
             self.ui_q.put(("status", i18n.t("status_recognizing")))
-            self.pipe.finish(cancel=False)
+            pipe.finish(cancel=False)
 
     # ---------- 事件处理 ----------
+
+    def _reset_session_ui(self):
+        try:
+            self.overlay.hide()
+        except Exception:
+            pass
+        try:
+            self._set_recording(False)
+        except Exception:
+            pass
+        with self._state_lock:
+            self.active = False
+            self.hold = False
+            self.finishing = False
+            self._pending_mode = None
+            self.committed = ""
+            self.live = ""
+            self.last_seg = 0
+            self.pipe = None
 
     def poll(self):
         try:
             while True:
                 ev = self.ui_q.get_nowait()
-                self._handle(ev)
+                try:
+                    self._handle(ev)
+                except Exception as exc:
+                    log("ui event handler failed (%r): %s" % (ev[0] if ev else None, exc))
+                    if ev and ev[0] in ("finish", "error"):
+                        self._reset_session_ui()
         except queue.Empty:
             pass
-        if not self.exit_requested:
-            self.overlay.root.after(40, self.poll)
+        finally:
+            if not self.exit_requested:
+                try:
+                    self.overlay.root.after(40, self.poll)
+                except Exception:
+                    pass
 
     def _handle(self, ev):
         kind = ev[0]
@@ -800,28 +953,24 @@ class Controller:
             self.overlay.set_text("", "")
             self.overlay.root.after(2500, self.overlay.hide)
             self._set_recording(False)
-            self.active = False
-            self.hold = False
-            self.finishing = False
-            self.pipe = None
+            with self._state_lock:
+                self.active = False
+                self.hold = False
+                self.finishing = False
+                self._pending_mode = None
+                self.pipe = None
         elif kind == "finish":
             cancel = ev[1]
             text = "" if cancel else (self.committed + self.live)
-            if text:
-                type_text(text)
-            if self.on_finish is not None:
-                cb = self.on_finish
-                self.on_finish = None
-                cb(text)
-            self.overlay.hide()
-            self._set_recording(False)
-            self.active = False
-            self.hold = False
-            self.finishing = False
-            self.committed = ""
-            self.live = ""
-            self.last_seg = 0
-            self.pipe = None
+            try:
+                if text:
+                    type_text(text)
+                if self.on_finish is not None:
+                    cb = self.on_finish
+                    self.on_finish = None
+                    cb(text)
+            finally:
+                self._reset_session_ui()
         elif kind == "choose_model":
             self._choose_model_dir()
         elif kind == "rebuild_tray":
@@ -859,32 +1008,50 @@ class Controller:
 
     def _run_update_dialog(self, latest):
         """统一更新弹窗（模板 update_ui）：进度 → 已完成 → 立即更新/稍后更新。"""
-        repo = update_repo()
-        if not repo:
-            self.notify(i18n.t("update_no_repo"))
+        if not getattr(sys, "frozen", False):
+            log("update skipped: non-frozen runtime")
             return
-
-        def download(progress):
-            download_and_prepare(latest, INSTALL_DIR, UPDATE_DIR, log=dprint,
-                                 repo=repo, progress=progress)
-            return pending_cmd()
-
+        with self._update_lock:
+            if self._update_in_progress:
+                log("update dialog already in progress; ignoring re-entry")
+                return
+            self._update_in_progress = True
         try:
-            decision = update_ui.run_download_dialog(
-                download, lang=i18n.current_lang(), app_name=APP_NAME,
-                parent=self.overlay.root, log=log, icon=_update_dialog_icon())
-        except Exception as exc:  # noqa: BLE001
-            log("update dialog failed: %s" % exc)
-            self.notify(i18n.t("update_download_fail") % exc)
-            return
-        if decision == "apply":
-            self.quit_apply_update = True
-            self.exit_requested = True
-            self.overlay.root.quit()
-        elif decision == "later":
-            self.quit_apply_update = True
-            log("update: user chose later; applies on next exit")
-            self.notify(i18n.t("update_ready_restart"))
+            repo = update_repo()
+            if not repo:
+                self.notify(i18n.t("update_no_repo"))
+                return
+
+            def download(progress):
+                download_and_prepare(latest, RUN_DIR, UPDATE_DIR, log=log,
+                                     repo=repo, progress=progress)
+                return pending_cmd()
+
+            try:
+                decision = update_ui.run_download_dialog(
+                    download, lang=i18n.current_lang(), app_name=APP_NAME,
+                    parent=self.overlay.root, log=log, icon=_update_dialog_icon())
+            except Exception as exc:  # noqa: BLE001
+                log("update dialog failed: %s" % exc)
+                self.notify(i18n.t("update_download_fail") % exc)
+                return
+            if decision == "apply":
+                if not pending_cmd():
+                    log("update: apply requested but no pending script exists")
+                    return
+                self.quit_apply_update = True
+                self.exit_requested = True
+                self.overlay.root.quit()
+            elif decision == "later":
+                if not pending_cmd():
+                    log("update: dialog closed without pending script")
+                    return
+                self.quit_apply_update = True
+                log("update: user chose later; applies on next exit")
+                self.notify(i18n.t("update_ready_restart"))
+        finally:
+            with self._update_lock:
+                self._update_in_progress = False
 
     def _show_help_dialog(self):
         top = tk.Toplevel(self.overlay.root)
@@ -1120,17 +1287,35 @@ class Controller:
 
 
 def type_text(text):
-    """剪贴板 + Ctrl+V 把文字键入当前窗口。"""
+    """剪贴板 + Ctrl+V 把文字键入当前窗口；剪贴板瞬时占用时短重试且不外抛。"""
     if not text:
-        return
+        return False
     import pyperclip
 
-    pyperclip.copy(text)
+    copied = False
+    last_exc = None
+    for attempt in range(3):
+        try:
+            pyperclip.copy(text)
+            copied = True
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.05)
+    if not copied:
+        log("clipboard copy failed after retries: %s" % last_exc)
+        return False
     time.sleep(0.06)
-    user32.keybd_event(VK_CONTROL, 0, 0, 0)
-    user32.keybd_event(VK_V, 0, 0, 0)
-    user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
-    user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+    try:
+        user32.keybd_event(VK_CONTROL, 0, 0, 0)
+        user32.keybd_event(VK_V, 0, 0, 0)
+        user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
+        user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+        return True
+    except Exception as exc:
+        log("paste keystroke injection failed: %s" % exc)
+        return False
 
 
 # ---------- 启动失败可读化 ----------
@@ -1357,6 +1542,8 @@ def main():
                 except Exception:
                     pass
         ctrl.hook.stop()
+        ctrl.stop_worker()
+        ctrl.finish(cancel=True)
         tray.stop()
 
 

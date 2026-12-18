@@ -3,6 +3,15 @@
 All notable changes to local-speak2text are documented here.
 The tagging convention matches the versions in this file.
 
+## Unreleased
+- **在线更新原地落点与运行时安全加固**：更新目标改为当前运行目录 `RUN_DIR`，日志接入主日志通道；补充打包态（`sys.frozen`）守卫、弹窗防重入锁与「稍后更新」待执行脚本校验。
+- **语音流水线与热键健壮性修复**：修复麦克风失败分支导入错误并释放音频流句柄；修复取消会话时识别线程与采样缓冲未回收及推理异常卡死；修复事件轮询泵未捕获异常停止调度问题并增加剪贴板短重试；低级键盘钩子改用 64 位安全 `LRESULT` 与完整 Win32 参数声明，将音频设备启停移出钩子回调线程异步执行。
+- **隐私脱敏与原子配置写**：`perf_log` 改走标准 `logging` 通道且默认仅记录耗时与字数（仅在 `LST_DEBUG=1` 时记录识别文本）；`save_config_dict` 改为带锁原子写盘并保留未知键；日志初始化同步感知模板 `LAST_INIT_ERROR`。
+- **构建脚本、CI 与测试隔离修复**：修正 `build.bat` 与 CI 中 `asr-modules` 路径拼写错误，补齐 Tk 运行时交付检查与纯 ASCII 注释，去除硬编码 Python 路径；CI 改为 glob 全跑测试集；`tests/test_autostart_migrate.py` 改用内存注册表替身并新增运行时健壮性回归测试。
+
+## 1.4.14
+- **事件路由修复与临时目录治理**：修复 `Controller._handle` 中退出、性能检测与提示词分支错位的问题；接入 `temp_kit 1.1.0`（崩溃日志迁移至 `logs/crash/` 并支持 `%TEMP%\local-speak2text\crash\` 兜底、日志目录迁移至 `logs/`）；`build.bat` 改为 glob 执行测试并接入临时目录泄漏检查。VERSION 1.4.13 -> 1.4.14。
+
 ## 1.4.13
 - **更新模板引用到 diy-tool-kit `55f627e`（update_ui 模态下载对话框约定 + ota_test 断言加固）**：`src/template` 借条从 `e779e30` 升到 `55f627e`（`v1.0.0-11-g55f627e`）。模板 `update_ui` 新增模态下载对话框约定——调用方不得加固定业务超时；`ota_test/run_local_ota_test.py` 补断言加固（防 `**kwargs` 绕过等）。VERSION 1.4.12 -> 1.4.13。
 

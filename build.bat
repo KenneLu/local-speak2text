@@ -24,11 +24,11 @@ for %%a in (%BUILD_ARGS%) do (
 )
 :args_done
 
-set PY=H:\Tools\Python\Python313\python.exe
-if not exist "%PY%" set PY=python
+set "PY=%PYTHON_EXE%"
+if not defined PY set "PY=python"
 "%PY%" -c "import sys" >nul 2>nul
 if errorlevel 1 (
-  echo [ERROR] Python not found. Set PY=... at the top of build.bat.
+  echo [ERROR] Python not found. Put python on PATH or set PYTHON_EXE.
   if not defined NOPAUSE pause
   exit /b 1
 )
@@ -75,7 +75,7 @@ rem from (2026-09-19 incident: release\...-1.4.1 was hollowed out while a tray
 rem instance was running inside it). The same guard must precede any manual rm.
 rem ---------------------------------------------------------------------------
 set "RUNNING_EXE="
-for /f "usebackq delims=" %%p in (`powershell -NoProfile -Command "(Get-Process -Name %APPNAME% -ErrorAction SilentlyContinue).Path | Select-Object -First 1"`) do set "RUNNING_EXE=%%p"
+for /f "usebackq delims=" %%p in (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command "(Get-Process -Name %APPNAME% -ErrorAction SilentlyContinue).Path | Select-Object -First 1"`) do set "RUNNING_EXE=%%p"
 set "RUNNING_DIR="
 if defined RUNNING_EXE for %%d in ("%RUNNING_EXE%") do set "RUNNING_DIR=%%~dpd"
 rem Normalize a trailing backslash WITHOUT the `"%~1"=="\"` idiom: cmd parses
@@ -172,36 +172,19 @@ rem ---------------------------------------------------------------------------
 set "LOCAL_SPEAK2TEXT_DATA_DIR=%CD%\build\test-data"
 
 rem ---------------------------------------------------------------------------
-rem GATE 2b..2j：**glob 逐个跑**（`tests\test_*.py`）——否证 5 收口：点名清单会漏掉
-rem   新增测试（实测 18 个文件、点名只 10 个）。各测试的回归背景见下：
-rem
-rem   2b single_instance / startup_path：单实例守卫 + 正常启动路径（headless）。
-rem     回归 1.2.0-1.4.0：非法 mutex 名 → CreateMutexW 失败 → 守卫误判「已在运行」，
-rem     exe 永远起不来；--smoke 绕过守卫，故这两条是唯一走真实启动路径的闸。
-rem   2c i18n_menu：语言切换必须重建托盘菜单（回归模板 i18n 把 LANG 拷进包命名空间，
-rem     通知切英文而菜单仍是中文）。
-rem   2d update_safety：更新链安全（真跑渲染出的 apply.bat：成功/失败注入 + sha256
-rem     fail-closed + pending 证据保留）。
-rem   2e quit_failopen：退出决策三态必须分开（链路不可用→放行退出但不应用更新；
-rem     用户取消→不退出；确认→退出并按勾选应用）。
-rem   2f engine_model_dir / 2g main_model_dir：模型目录必须在**调用/使用**时读，
-rem     不能是 import 期快照（回归 #46/#47：改配置不生效）。
-rem   2h poll_matcher：更新脚本的轮询匹配必须有**判别力**（回归裸名 find 的 PATH 顺序
-rem     依赖：Git-Bash PATH 下永远返回 1 → 等待循环从不等待）。
-rem   2i delete_guard_wired：exe-delete-guard 必须**早**接（顺序 guard < overlay < tray）。
-rem   2j startup_fallback：重复启动必须静默；托盘/窗口创建失败必须可读 + 崩溃日志 +
-rem     退出码 2；日志/烟雾/崩溃尾巴必须 fail-open。
+rem Test suite: run all tests\test_*.py under an isolated data root, wrapped
+rem by the temp-dir leak check (baseline saved before tests, verified after).
 rem ---------------------------------------------------------------------------
-rem 门禁自证（放最前）：自证内部会 gate_save 覆盖基线、且会建注入目录。
-rem 放测试前跑完并回滚——注入目录不污染基线，也不掩测试期的泄漏。
+rem Run the temp-gate self-check first so its injected probe directory is
+rem cleaned before saving the real test baseline.
 "%PY%" tests\temp_gate_selfcheck.py
 if errorlevel 1 (
   echo [ERROR] gate self-check failed.
   if not defined NOPAUSE pause
   exit /b 1
 )
-rem 临时目录泄漏门禁（temp_kit）：跑测试前后扫 %TEMP%\<APP_ID>\（收窄：只认工具目录本身），本次新增 = 0。
-rem 先跑完所有测试再跑门禁——**测试失败也要检查泄漏**（先记 TESTFAIL，门禁跑完再一起红）。
+rem Temp-dir leak check (temp_kit): verify %TEMP%\<APP_ID>\ gains 0 new entries.
+rem Always run the check even if a test fails so leaks are never masked.
 "%PY%" tests\temp_gate.py --save
 if errorlevel 1 (
   echo [ERROR] temp baseline failed.
@@ -320,7 +303,7 @@ rem Packaged config: model_dir sits NEXT TO the exe (the natural layout for an
 rem unpacked zip; the 2GB models folder is never shipped inside the package).
 rem Falls back to defaults when config.json is absent (fresh CI checkout).
 echo [CONFIG] writing packaged config.json ...
-"%PY%" -c "import json,os; cfg=json.load(open('config.json',encoding='utf-8-sig')) if os.path.exists('config.json') else {'auto_gain':True,'vad_floor':0.005,'segment_padding':0.15,'num_threads':8,'language':'auto','update_repo':'KenneLu/local-speak2text'}; cfg['model_dir']='asr-template/sensevoice-small-int8'; json.dump(cfg,open(r'%RELEASE_DIR%\config.json','w',encoding='utf-8'),ensure_ascii=False,indent=2)"
+"%PY%" -c "import json,os; cfg=json.load(open('config.json',encoding='utf-8-sig')) if os.path.exists('config.json') else {'auto_gain':True,'vad_floor':0.005,'segment_padding':0.15,'num_threads':8,'language':'auto','update_repo':'KenneLu/local-speak2text'}; cfg['model_dir']='asr-modules/sensevoice-small-int8'; json.dump(cfg,open(r'%RELEASE_DIR%\config.json','w',encoding='utf-8'),ensure_ascii=False,indent=2)"
 if errorlevel 1 (
   echo [ERROR] write config failed.
   if not defined NOPAUSE pause
@@ -328,7 +311,7 @@ if errorlevel 1 (
 )
 
 rem ---------------------------------------------------------------------------
-rem Deliverable checks: exe + runtime - guards against a silently empty package
+rem Deliverable checks: exe + runtime + Tk runtime + icon assets
 rem ---------------------------------------------------------------------------
 if not exist "%FROZEN_EXE%" (
   echo [ERROR] %APPNAME%.exe missing from the release.
@@ -337,6 +320,21 @@ if not exist "%FROZEN_EXE%" (
 )
 if not exist "%RELEASE_DIR%\_internal\base_library.zip" (
   echo [ERROR] _internal has no runtime - the package is incomplete.
+  if not defined NOPAUSE pause
+  exit /b 1
+)
+if not exist "%RELEASE_DIR%\_internal\_tkinter.pyd" (
+  echo [ERROR] Tk runtime missing: _internal\_tkinter.pyd.
+  if not defined NOPAUSE pause
+  exit /b 1
+)
+if not exist "%RELEASE_DIR%\_internal\tcl86t.dll" (
+  echo [ERROR] Tk runtime missing: _internal\tcl86t.dll.
+  if not defined NOPAUSE pause
+  exit /b 1
+)
+if not exist "%RELEASE_DIR%\_internal\_tcl_data" (
+  echo [ERROR] Tk runtime missing: _internal\_tcl_data.
   if not defined NOPAUSE pause
   exit /b 1
 )
@@ -349,11 +347,9 @@ if not exist "%RELEASE_DIR%\_internal\%APPNAME%-taskbar.ico" (
 rem ---------------------------------------------------------------------------
 rem Frozen check: the packaged exe must prove itself before shipping.
 rem LOCAL_SPEAK2TEXT_CONFIG pins the run to THIS package's shipped config
-rem (model_dir resolves via the upward fallback to the repo's asr-template/).
+rem (model_dir resolves via the upward fallback to the repo's asr-modules/).
 rem LOCAL_SPEAK2TEXT_DATA_DIR redirects the WHOLE data root into the release
-rem dir (instance isolation): without it the smoke writes its log into
-rem the user's live %LOCALAPPDATA%\local-speak2text\log, i.e. build tooling
-rem touches the running instance's files. Same as dsh/opencodex-helper.
+rem dir (instance isolation) so build checks never touch the user's AppData.
 rem ---------------------------------------------------------------------------
 set "PYTHONUTF8=1"
 set "LOCAL_SPEAK2TEXT_CONFIG=%CD%\%RELEASE_DIR%\config.json"
@@ -363,6 +359,7 @@ echo [TEST] smoke test ...
 set SMOKE_RC=%errorlevel%
 set "LOCAL_SPEAK2TEXT_CONFIG="
 set "LOCAL_SPEAK2TEXT_DATA_DIR="
+if exist "%RELEASE_DIR%\smoke.log" type "%RELEASE_DIR%\smoke.log"
 if exist "%RELEASE_DIR%\smoke.log" del /q "%RELEASE_DIR%\smoke.log"
 if exist "%RELEASE_DIR%\log" rmdir /s /q "%RELEASE_DIR%\log"
 if exist "%RELEASE_DIR%\smoke-data" rmdir /s /q "%RELEASE_DIR%\smoke-data"
@@ -372,13 +369,6 @@ if not "%SMOKE_RC%"=="0" (
   exit /b 1
 )
 echo smoke OK
-if errorlevel 1 (
-  echo [ERROR] smoke test failed. See %RELEASE_DIR%\log
-  if not defined NOPAUSE pause
-  exit /b 1
-)
-type "%RELEASE_DIR%\log\smoke.log" 2>nul
-type "%RELEASE_DIR%\smoke.log" 2>nul
 echo.
 echo [DONE] release: %FROZEN_EXE%
 if defined RUN_AFTER (

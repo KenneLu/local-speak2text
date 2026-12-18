@@ -34,7 +34,7 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 
 现成的 int8 包：[sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)。或者点托盘里的**复制添加模型方式（交给 AI 执行）**，把提示词交给 AI 助手代办——里面含各类型文件核对清单和下载地址。
 
-托盘里的**检测模型性能**会对 `models\` 下每个模型做真实识别测速，输出各模型 RTF、通俗结论和推荐。
+托盘里的**检测模型性能**会对 `asr-modules\` 下每个模型做真实识别测速，输出各模型 RTF、通俗结论和推荐。
 
 开发机实测（16.6 秒音频，纯 CPU）：
 
@@ -52,8 +52,8 @@ RTF（实时率）= 处理耗时 ÷ 音频时长。低于 1.0 表示跟得上说
 
 ```text
 config.json    设置（模型目录、语言、热键调优）
-log\           应用日志，每次识别追加一行性能记录（模型、音频秒数、解码耗时、RTF、文本）
-crash.log      万一崩溃，未捕获异常落在这里
+logs\          滚动运行日志与识别耗时指标（默认不记录口述全文）
+logs\crash\    崩溃日志（每次独立文件，保留最近 10 份；不可写时兜底至 %TEMP%\local-speak2text\crash\）
 ```
 
 常用配置：`language`（`zh` / `en` / `auto`）、`update_repo`（`用户名/仓库名`，填了才启用更新检查）、`num_threads`（ONNX 线程数——实测 16 线程 CPU 上 8 最快）、`model_dir`。测试/便携模式可用环境变量 `LOCAL_SPEAK2TEXT_CONFIG` 指定配置文件；`LOCAL_SPEAK2TEXT_DATA_DIR` 重定向整个数据根（测试/CI 必须用它，绝不能与常驻托盘实例共享任何落盘文件）。
@@ -67,8 +67,8 @@ crash.log      万一崩溃，未捕获异常落在这里
 - **提示"无法打开麦克风"**：麦克风被其他程序占用（远程桌面工具常这样）。关掉占用程序再试。
 - **文字没进去**：键入走"剪贴板 + Ctrl+V"；个别应用（游戏、管理员权限窗口）会拦截粘贴。
 - **重复启动**：第二次启动不会弹出报错框——它会静默地请常驻实例弹一个"已在运行"托盘气泡，然后自己退出。如果没看到气泡，请看任务栏右下角通知区域里已有的图标。
-- **提示"无法创建系统托盘图标" / 托盘没出现**：多半是从受限终端、沙箱或远程会话里启动的。这时不会甩一段英文 traceback，而是弹出可读说明（带可复制的详情），同一段详情写入 `crash.log`——在 `%LOCALAPPDATA%\local-speak2text\` 下；该目录不可写时依次落到程序目录和 `%TEMP%`；退出码为 2。请从 Windows 文件资源管理器双击 exe 启动；仍失败就重启资源管理器或电脑。
-- **闪退 / 其他启动失败**：看 `%LOCALAPPDATA%\local-speak2text\crash.log` 和 `log\`（受限环境见上一条的落点顺序）。
+- **提示「无法创建系统托盘图标」/ 托盘未出现**：通常是从受限终端、沙箱或远程会话启动导致的。程序会弹出可读说明（含可复制的详情），将详情写入 `%LOCALAPPDATA%\local-speak2text\logs\crash\`（数据目录不可写时兜底写入 `%TEMP%\local-speak2text\crash\`），并以退出码 2 结束。请从 Windows 文件资源管理器双击 exe 启动；若仍失败，请重启资源管理器或电脑。
+- **闪退 / 其他启动失败**：查看 `%LOCALAPPDATA%\local-speak2text\logs\crash\` 和 `%LOCALAPPDATA%\local-speak2text\logs\`。
 
 ## 开发
 

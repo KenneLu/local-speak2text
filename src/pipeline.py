@@ -7,8 +7,9 @@
     ("finish", 是否取消)       整个会话结束，所有文本已提交完
     ("error",  消息)          录音启动失败等错误
 """
-import os
 import json
+import logging
+import os
 import queue
 import sys
 import threading
@@ -18,6 +19,7 @@ from pathlib import Path
 import numpy as np
 import sherpa_onnx
 
+from template.appconfig import APP_ID
 from template.paths import APP_DIR, CONFIG_PATH as _USER_CONFIG_PATH, seed_config
 
 SAMPLE_RATE = 16000
@@ -56,8 +58,6 @@ MODEL_DIR_CONFIGURED = DEFAULT_MODEL_DIR   # 配置里写的（未回退前）�
 MODEL_DIR_SOURCE = "default"
 
 AUTO_GAIN = True
-SEGMENT_PADDING = 0.15
-VAD_FLOOR = 0.005
 NUM_THREADS_CFG = NUM_THREADS  # config.json 可覆盖
 
 
@@ -332,14 +332,12 @@ def run_benchmark(models_dir, progress=lambda kind, name: None):
 
 
 def perf_log(msg):
-    """轻量性能日志：追加到用户数据目录 local-speak2text.log，失败静默。"""
+    """性能日志：走标准 logging 通道与主日志共用轮转和锁，无可用处理器时静默。"""
     try:
-        from template.paths import LOG_DIR
-
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        with open(LOG_DIR / "local-speak2text.log", "a", encoding="utf-8") as f:
-            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
-    except OSError:
+        logger = logging.getLogger(APP_ID)
+        if logger.handlers:
+            logger.info(str(msg))
+    except Exception:
         pass
 
 
@@ -413,10 +411,17 @@ class AsrEngine:
         dt = time.perf_counter() - t0
         audio_sec = len(samples) / SAMPLE_RATE
         text = stream.result.text.strip()
-        perf_log(
-            "%s audio=%.2fs decode=%.3fs rtf=%.3f chars=%d text=%s"
-            % (self.model_type, audio_sec, dt, dt / audio_sec if audio_sec else 0.0, len(text), text)
-        )
+        rtf = dt / audio_sec if audio_sec else 0.0
+        if os.environ.get("LST_DEBUG", "") == "1":
+            perf_log(
+                "%s audio=%.2fs decode=%.3fs rtf=%.3f chars=%d text=%s"
+                % (self.model_type, audio_sec, dt, rtf, len(text), text)
+            )
+        else:
+            perf_log(
+                "%s audio=%.2fs decode=%.3fs rtf=%.3f chars=%d"
+                % (self.model_type, audio_sec, dt, rtf, len(text))
+            )
         return text
 
 
@@ -443,6 +448,7 @@ class DictationSession:
 
         self.finishing = False
         self.finish_posted = False
+        self.finish_sent = False
         self.cancel = False
         self.done = False
         self.last_final_seg = 0  # 最近已定稿的片段号（用于丢弃过期预览）
@@ -468,9 +474,41 @@ class Pipeline:
         self.sink = sink
         self.session = None
         self.audio = None
+        self._audio_lock = threading.Lock()
         self.vad_thread = None
         self.recog_thread = None
         self.recog_q = queue.PriorityQueue()
+
+    def _close_audio(self):
+        """安全停止并关闭音频流，避免重复调用或释放句柄泄漏。"""
+        with self._audio_lock:
+            audio = self.audio
+            self.audio = None
+        if audio is None:
+            return
+        try:
+            audio.stop()
+        except Exception:
+            pass
+        try:
+            audio.close()
+        except Exception:
+            pass
+
+    def _emit_finish_once(self, s, cancel_flag):
+        with s.lock:
+            if s.finish_sent:
+                return False
+            s.finish_sent = True
+        self.sink.put(("finish", bool(cancel_flag)))
+        return True
+
+    def _drain_recog_queue(self):
+        try:
+            while True:
+                self.recog_q.get_nowait()
+        except queue.Empty:
+            pass
 
     # ---------- 对外接口 ----------
 
@@ -478,16 +516,19 @@ class Pipeline:
         self.session = DictationSession(mode)
         self.recog_q = queue.PriorityQueue()
         if use_audio:
-            self.audio = open_mic_stream(self._on_audio)
-            if self.audio is None:
-                from i18n import t
+            audio = open_mic_stream(self._on_audio)
+            if audio is None:
+                from template.i18n import t
                 self.sink.put(("error", t("err_mic_open")))
                 self.session = None
                 return False
+            with self._audio_lock:
+                self.audio = audio
             try:
-                self.audio.start()
+                audio.start()
             except Exception as e:
-                from i18n import t
+                from template.i18n import t
+                self._close_audio()
                 self.sink.put(("error", t("err_mic_start", e=e)))
                 self.session = None
                 return False
@@ -507,17 +548,25 @@ class Pipeline:
         s = self.session
         if s is None:
             return
-        s.cancel = cancel
-        s.finishing = True
-        if self.audio is not None:
-            try:
-                self.audio.stop()
-            except Exception:
-                pass
-            self.audio = None
+        with s.lock:
+            if cancel:
+                s.cancel = True
+                s.finishing = True
+                s.done = True
+            else:
+                if s.finishing:
+                    return
+                s.finishing = True
+        self._close_audio()
         if cancel:
-            s.done = True
-            self.sink.put(("finish", True))
+            self._drain_recog_queue()
+            # 高优退出哨兵：立即唤醒识别线程退出并释放采样缓冲
+            self.recog_q.put(((-1, 0), ("cancel_exit",)))
+            with s.lock:
+                s.buf.clear()
+                s.total = 0
+                s.vad_pos = 0
+            self._emit_finish_once(s, True)
 
     # ---------- 内部 ----------
 
@@ -653,23 +702,45 @@ class Pipeline:
 
     def _recog_loop(self):
         s = self.session
-        while True:
-            job = self.recog_q.get()[1]
-            if job[0] == "finish":
-                self.sink.put(("finish", s.cancel))
-                break
-            if s.cancel:
-                continue
-            kind, seg_id, samples = job
-            if kind == "partial" and (seg_id <= s.last_final_seg or s.finishing):
-                # 过期预览：片段已定稿或正在收尾，直接丢掉，省一遍解码
-                continue
-            text = self.engine.recognize(samples)
-            if kind == "partial":
-                self.sink.put(("live", seg_id, text))
-            else:
-                s.last_final_seg = max(s.last_final_seg, seg_id)
-                self.sink.put(("commit", seg_id, text))
+        try:
+            while True:
+                job = self.recog_q.get()[1]
+                if job[0] == "cancel_exit":
+                    break
+                if job[0] == "finish":
+                    self._emit_finish_once(s, s.cancel)
+                    break
+                if s.cancel:
+                    continue
+                kind, seg_id, samples = job
+                if kind == "partial" and (seg_id <= s.last_final_seg or s.finishing):
+                    # 过期预览：片段已定稿或正在收尾，直接丢掉，省一遍解码
+                    continue
+                try:
+                    text = self.engine.recognize(samples)
+                except Exception as exc:
+                    perf_log("recognize error (%s seg=%s): %s" % (kind, seg_id, exc))
+                    with s.lock:
+                        s.done = True
+                        already_sent = s.finish_sent
+                        s.finish_sent = True
+                    self._close_audio()
+                    self._drain_recog_queue()
+                    if not already_sent:
+                        self.sink.put(("error", str(exc)))
+                    break
+                if s.cancel:
+                    continue
+                if kind == "partial":
+                    self.sink.put(("live", seg_id, text))
+                else:
+                    s.last_final_seg = max(s.last_final_seg, seg_id)
+                    self.sink.put(("commit", seg_id, text))
+        finally:
+            with s.lock:
+                s.buf.clear()
+                s.total = 0
+                s.vad_pos = 0
 
 
 def open_mic_stream(callback, sample_rate=SAMPLE_RATE):
@@ -740,7 +811,7 @@ def _similarity(actual, reference):
     """两个字符串的**字符级重合率**（0..1）：`difflib` 的最长匹配块占比。
 
     为什么不用"命中词数"：词表判据**只在输入被钉住时才成立**，而本门禁的测试 wav
-    并非仓库资产（本地 `asr-template/` 与 CI 下载的是两句不同的话，见 `selftest` 里的长注释）。
+    并非仓库资产（本地 `asr-modules/` 与 CI 下载的是两句不同的话，见 `selftest` 里的长注释）。
     重合率对"同一句话 + ASR 少量波动"给高分（>=0.9），对"另一句话/乱码"给低分（<0.4），
     既保留"识别出乱码必须红"的判别力，又不把判据绑死在某一份 wav 上。
 
@@ -841,7 +912,7 @@ def selftest(wav_path):
     # 结果断言：旧写法只断言 wav 格式，识别出乱码也照样绿。
     #
     # ⚠ 本门禁的"期望文本"依赖一个仓库没有钉住的输入：
-    # **本门禁的"期望文本"依赖一个仓库没有钉住的输入** —— 测试 wav 是本地 `asr-template/`
+    # 测试 wav 是本地 `asr-modules/`
     # 里放的那一份，而 CI 的 release.yml 下载的是 **sensevoice 那个 release 自带的
     # `test_wavs/zh.wav`**，两份**根本不是同一句话**。实测：
     #   * 本机 wav（paraformer 那句）→「欢迎大家来体验达摩院推出的语音识别模型」
@@ -856,7 +927,7 @@ def selftest(wav_path):
     if not committed.strip():
         raise RuntimeError("自检失败：定稿文本为空（模型加载成功但没有任何输出）")
     _REFS = (
-        "欢迎大家来体验达摩院推出的语音识别模型",   # 本机 asr-template/ 的 test_zh.wav
+        "欢迎大家来体验达摩院推出的语音识别模型",   # 本机 asr-modules/ 的 test_zh.wav
         "开饭时间早上9点至下午5点",                 # CI 下载的 sensevoice release test_wavs/zh.wav
     )
     _ratios = [(_ref, _similarity(committed, _ref)) for _ref in _REFS]

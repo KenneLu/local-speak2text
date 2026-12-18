@@ -52,8 +52,8 @@ Everything the app writes lives in `%LOCALAPPDATA%\local-speak2text\`, never in 
 
 ```text
 config.json    settings (model folder, language, hotkey tuning)
-log\           the app's log, one perf line per recognition (model, audio s, decode s, RTF, text)
-crash.log      uncaught exceptions land here if the app ever dies
+logs\          rotating app log and per-recognition timing metrics (transcript text omitted by default)
+logs\crash\    per-incident crash logs (keeps latest 10; falls back to %TEMP%\local-speak2text\crash\ when unwritable)
 ```
 
 Key settings: `language` (`zh` / `en` / `auto`), `update_repo` (`owner/repo`, enables update checks), `num_threads` (ONNX threads — 8 measured fastest on a 16-thread CPU), `model_dir`. Point `LOCAL_SPEAK2TEXT_CONFIG` at a config file for tests/portable use; `LOCAL_SPEAK2TEXT_DATA_DIR` redirects the whole data root (tests/CI must use it so they never share files with a running tray instance).
@@ -67,8 +67,8 @@ Use **Check for updates** in the tray menu. A new release downloads with SHA-256
 - **"Cannot open microphone"**: another app is holding the mic (remote-desktop tools often do). Close it and retry.
 - **Text did not appear**: typing uses clipboard + Ctrl+V; a few apps (games, elevated windows) block paste.
 - **Starting it twice**: the second launch does not show an error dialog. It quietly asks the running instance to raise a tray balloon ("already running") and exits. If you never see the balloon, look for the existing icon in the notification area.
-- **"Could not create the system tray icon" / no tray icon**: the app was probably launched from a restricted terminal, a sandbox or a remote session. Instead of a traceback it shows a readable message (with a copyable detail block), writes that detail to `crash.log` — in `%LOCALAPPDATA%\local-speak2text\`, falling back to the program folder and then `%TEMP%` if the data folder is unwritable — and exits with code 2. Start it by double-clicking the exe in File Explorer; if it still fails, restart Explorer or the computer.
-- **Crash / other startup failure**: check `%LOCALAPPDATA%\local-speak2text\crash.log` and `log\` (see the tray-icon bullet for the restricted-environment case).
+- **"Could not create the system tray icon" / no tray icon**: the app was probably launched from a restricted terminal, a sandbox or a remote session. Instead of a traceback it shows a readable message (with a copyable detail block), writes that detail to `%LOCALAPPDATA%\local-speak2text\logs\crash\` (falling back to `%TEMP%\local-speak2text\crash\` if the data folder is unwritable), and exits with code 2. Start it by double-clicking the exe in File Explorer; if it still fails, restart Explorer or the computer.
+- **Crash / other startup failure**: check `%LOCALAPPDATA%\local-speak2text\logs\crash\` and `%LOCALAPPDATA%\local-speak2text\logs\` (see the tray-icon bullet for the restricted-environment fallback).
 
 ## Development
 

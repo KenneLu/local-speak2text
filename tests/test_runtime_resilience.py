@@ -1,0 +1,499 @@
+# -*- coding: utf-8 -*-
+"""运行时健壮性与安全回归测试（全打桩、零硬件/零桌面/零真实数据区接触）。"""
+import ctypes
+import json
+import logging
+import os
+import queue
+import sys
+import threading
+import time
+import types
+from pathlib import Path
+
+from _cleanup import rmtree_cleanup, scratch_dir  # noqa: E402
+
+_TMP = scratch_dir("l-s2t-resilience-")
+os.environ["LOCAL_SPEAK2TEXT_DATA_DIR"] = _TMP
+os.environ["LOCAL_SPEAK2TEXT_CONFIG"] = str(Path(_TMP) / "nested" / "config.json")
+
+_SRC = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(_SRC))
+
+import keyboard_hook as KH  # noqa: E402
+import main as M  # noqa: E402
+import pipeline as P  # noqa: E402
+from template import i18n, update_helper as UH  # noqa: E402
+
+i18n.init("zh")
+
+FAILS = []
+
+
+def check(name, ok, detail=""):
+    print(("  ok  " if ok else "  FAIL") + " " + name + ("  " + str(detail) if detail else ""),
+          flush=True)
+    if not ok:
+        FAILS.append(name)
+
+
+# ---------- 1. 在线更新：原地目标、frozen 守卫、防重入、later 校验 ----------
+class _StubRoot:
+    def __init__(self):
+        self.after_calls = []
+        self.quit_calls = 0
+
+    def after(self, delay, fn, *args):
+        self.after_calls.append((delay, fn, args))
+
+    def quit(self):
+        self.quit_calls += 1
+
+
+class _StubOverlay:
+    def __init__(self):
+        self.root = _StubRoot()
+        self.hidden = 0
+        self.status = ""
+
+    def hide(self):
+        self.hidden += 1
+
+    def set_status(self, text):
+        self.status = text
+
+    def set_text(self, *_a):
+        pass
+
+
+_ctrl = M.Controller(_StubOverlay(), None)
+_notes = []
+_ctrl.notify = _notes.append
+
+_orig_dl = M.download_and_prepare
+_orig_dialog = M.update_ui.run_download_dialog
+_orig_repo = M.update_repo
+_orig_frozen = getattr(sys, "frozen", None)
+_orig_pending = UH._PUBLISHED["pending_cmd"]
+try:
+    _dl_calls = []
+
+    def _capture_dl(latest, target_dir, update_dir, log=None, repo=None, progress=None):
+        _dl_calls.append((latest, target_dir, update_dir, log, repo))
+        UH._PUBLISHED["pending_cmd"] = str(Path(_TMP) / "apply.bat")
+        return UH._PUBLISHED["pending_cmd"]
+
+    M.update_repo = lambda: "KenneLu/local-speak2text"
+    M.download_and_prepare = _capture_dl
+
+    # 非 frozen 态：拒绝更新
+    if hasattr(sys, "frozen"):
+        delattr(sys, "frozen")
+    UH._PUBLISHED["pending_cmd"] = None
+    _ctrl._run_update_dialog("9.9.9")
+    check("non-frozen runtime skips update dialog", _dl_calls == [], repr(_dl_calls))
+
+    # frozen 态：目标为 RUN_DIR 且日志走 M.log；下载失败关闭返回 later 但无 pending_cmd 时不误报
+    sys.frozen = True
+    UH._PUBLISHED["pending_cmd"] = None
+    _ctrl.quit_apply_update = False
+    _notes.clear()
+    M.update_ui.run_download_dialog = lambda dl, **kw: "later"
+    _ctrl._run_update_dialog("9.9.9")
+    check("later without pending_cmd does not arm update or notify",
+          _ctrl.quit_apply_update is False and not _notes,
+          "arm=%r notes=%r" % (_ctrl.quit_apply_update, _notes))
+
+    # frozen 态正常下载后选 later：校验参数并通知
+    def _dialog_run_and_later(dl, **kw):
+        dl(lambda _d, _t: None)
+        return "later"
+
+    M.update_ui.run_download_dialog = _dialog_run_and_later
+    _ctrl._run_update_dialog("9.9.9")
+    check("update targets RUN_DIR with main.log",
+          len(_dl_calls) == 1 and _dl_calls[0][1] == M.RUN_DIR and _dl_calls[0][3] is M.log,
+          repr(_dl_calls))
+    check("later with pending_cmd arms update and notifies",
+          _ctrl.quit_apply_update is True and bool(_notes),
+          "arm=%r notes=%r" % (_ctrl.quit_apply_update, _notes))
+
+    # 防重入：对话框进行中再次进入被忽略
+    _entered = {"n": 0}
+
+    def _reentrant_dialog(dl, **kw):
+        _entered["n"] += 1
+        _ctrl._run_update_dialog("9.9.9")
+        return None
+
+    M.update_ui.run_download_dialog = _reentrant_dialog
+    _ctrl._run_update_dialog("9.9.9")
+    check("update dialog prevents re-entry", _entered["n"] == 1, repr(_entered))
+finally:
+    M.download_and_prepare = _orig_dl
+    M.update_ui.run_download_dialog = _orig_dialog
+    M.update_repo = _orig_repo
+    UH._PUBLISHED["pending_cmd"] = _orig_pending
+    if _orig_frozen is None:
+        if hasattr(sys, "frozen"):
+            delattr(sys, "frozen")
+    else:
+        sys.frozen = _orig_frozen
+
+
+# ---------- 2. Pipeline.start 麦克风异常不再 ModuleNotFoundError 且关闭流 ----------
+class _FakeStream:
+    def __init__(self, fail_start=False):
+        self.fail_start = fail_start
+        self.stopped = False
+        self.closed = False
+
+    def start(self):
+        if self.fail_start:
+            raise RuntimeError("device busy")
+
+    def stop(self):
+        self.stopped = True
+
+    def close(self):
+        self.closed = True
+
+
+_orig_open_mic = P.open_mic_stream
+try:
+    _q1 = queue.Queue()
+    P.open_mic_stream = lambda cb: None
+    _p1 = P.Pipeline(object(), _q1)
+    _ok1 = _p1.start("hold", use_audio=True)
+    _ev1 = _q1.get_nowait() if not _q1.empty() else None
+    check("mic open failure posts i18n error without ModuleNotFoundError",
+          _ok1 is False and _ev1 == ("error", i18n.t("err_mic_open")), repr(_ev1))
+
+    _q2 = queue.Queue()
+    _st2 = _FakeStream(fail_start=True)
+    P.open_mic_stream = lambda cb: _st2
+    _p2 = P.Pipeline(object(), _q2)
+    _ok2 = _p2.start("hold", use_audio=True)
+    _ev2 = _q2.get_nowait() if not _q2.empty() else None
+    check("mic start failure closes stream and posts formatted error",
+          _ok2 is False and _st2.closed is True and _p2.audio is None
+          and _ev2 is not None and _ev2[0] == "error" and "device busy" in _ev2[1],
+          "closed=%r ev=%r" % (_st2.closed, _ev2))
+finally:
+    P.open_mic_stream = _orig_open_mic
+
+
+# ---------- 3. Pipeline.finish(cancel=True) 线程/缓冲回收 + 推理异常兜底 ----------
+class _IdleEngine:
+    def recognize(self, samples):
+        return "ok"
+
+
+class _CrashEngine:
+    def recognize(self, samples):
+        raise RuntimeError("onnx decode exploded")
+
+
+_orig_open_mic2 = P.open_mic_stream
+try:
+    _st3 = _FakeStream(fail_start=False)
+    P.open_mic_stream = lambda cb: _st3
+    _q3 = queue.Queue()
+    _p3 = P.Pipeline(_IdleEngine(), _q3)
+    assert _p3.start("cont", use_audio=True)
+    _p3.add_samples([0.1] * 3200)
+    _p3.finish(cancel=True)
+    _p3.recog_thread.join(timeout=2.0)
+    _p3.vad_thread.join(timeout=2.0)
+    _evs3 = []
+    while not _q3.empty():
+        _evs3.append(_q3.get_nowait())
+    _fin3 = [e for e in _evs3 if e[0] == "finish"]
+    check("cancel exits recog_thread cleanly and closes audio stream",
+          not _p3.recog_thread.is_alive() and not _p3.vad_thread.is_alive()
+          and _st3.stopped and _st3.closed and len(_p3.session.buf) == 0,
+          "recog_alive=%s closed=%s buf=%d" % (_p3.recog_thread.is_alive(), _st3.closed, len(_p3.session.buf)))
+    check("cancel emits finish event exactly once",
+          _fin3 == [("finish", True)], repr(_fin3))
+
+    # 推理异常兜底：线程退出并发出 error 事件
+    _st4 = _FakeStream(fail_start=False)
+    P.open_mic_stream = lambda cb: _st4
+    _q4 = queue.Queue()
+    _p4 = P.Pipeline(_CrashEngine(), _q4)
+    assert _p4.start("hold", use_audio=True)
+    _p4.add_samples([0.2] * int(P.SAMPLE_RATE * 0.6))
+    time.sleep(0.08)
+    _p4.finish(cancel=False)
+    _p4.recog_thread.join(timeout=2.0)
+    _evs4 = []
+    while not _q4.empty():
+        _evs4.append(_q4.get_nowait())
+    check("recognition exception posts error and exits recog_thread",
+          not _p4.recog_thread.is_alive()
+          and any(e[0] == "error" and "onnx decode exploded" in e[1] for e in _evs4),
+          repr(_evs4))
+finally:
+    P.open_mic_stream = _orig_open_mic2
+
+
+# ---------- 4. Controller.poll 异常兜底与 type_text 剪贴板重试 ----------
+_ov5 = _StubOverlay()
+_c5 = M.Controller(_ov5, None)
+_c5.active = True
+_c5.pipe = object()
+_c5.committed = "hello"
+_orig_type = M.type_text
+try:
+    def _boom_type(_text):
+        raise RuntimeError("clipboard unavailable")
+
+    M.type_text = _boom_type
+    _c5.ui_q.put(("finish", False))
+    _c5.poll()
+    check("poll reschedules after _handle exception and resets session state",
+          len(_ov5.root.after_calls) == 1 and _c5.active is False and _c5.pipe is None and _ov5.hidden >= 1,
+          "after=%d active=%r hidden=%d" % (len(_ov5.root.after_calls), _c5.active, _ov5.hidden))
+finally:
+    M.type_text = _orig_type
+
+# type_text 自身剪贴板失败不外抛
+_fake_clip = types.ModuleType("pyperclip")
+_clip_tries = {"n": 0}
+
+
+def _fail_copy(_txt):
+    _clip_tries["n"] += 1
+    raise OSError("OpenClipboard failed")
+
+
+_fake_clip.copy = _fail_copy
+_saved_clip = sys.modules.get("pyperclip")
+sys.modules["pyperclip"] = _fake_clip
+try:
+    _res_type = M.type_text("test text")
+    check("type_text retries clipboard copy and returns False without raising",
+          _res_type is False and _clip_tries["n"] == 3,
+          "res=%r tries=%d" % (_res_type, _clip_tries["n"]))
+finally:
+    if _saved_clip is None:
+        sys.modules.pop("pyperclip", None)
+    else:
+        sys.modules["pyperclip"] = _saved_clip
+
+
+# ---------- 5. KeyboardHook 64 位签名、异常仍 CallNextHookEx、异步解耦 ----------
+check("KeyboardHook uses 64-bit safe LRESULT (c_ssize_t)",
+      KH.LRESULT is ctypes.c_ssize_t and KH.user32.CallNextHookEx.restype is ctypes.c_ssize_t)
+
+_next_calls = []
+_orig_call_next = KH.user32.CallNextHookEx
+try:
+    KH.user32.CallNextHookEx = lambda h, code, wp, lp: _next_calls.append((code, wp)) or 77
+    _kh = KH.KeyboardHook(on_down=lambda vk, inj: (_ for _ in ()).throw(RuntimeError("boom")))
+    _kbd = KH.KBDLLHOOKSTRUCT(vkCode=M.VK_RCONTROL, scanCode=0, flags=0, time=0, dwExtraInfo=0)
+    _ret = _kh._callback(0, KH.WM_KEYDOWN, ctypes.addressof(_kbd))
+    check("hook callback exception still invokes CallNextHookEx",
+          _ret == 77 and len(_next_calls) == 1, "ret=%r calls=%r" % (_ret, _next_calls))
+finally:
+    KH.user32.CallNextHookEx = _orig_call_next
+
+# 钩子回调不阻塞执行 start
+_c6 = M.Controller(_StubOverlay(), object())
+_started_ev = threading.Event()
+_start_tid = {}
+
+
+def _slow_start(mode, use_audio=True):
+    _start_tid["tid"] = threading.get_ident()
+    _started_ev.set()
+
+
+_c6.start = _slow_start
+_c6._on_down(M.VK_RCONTROL, False)
+_ran_async = _started_ev.wait(timeout=2.0)
+_c6.stop_worker()
+check("hotkey callback dispatches start to async worker thread",
+      _ran_async and _start_tid.get("tid") != threading.get_ident(),
+      "ran=%s tid=%r main=%r" % (_ran_async, _start_tid.get("tid"), threading.get_ident()))
+
+# 持续模式异步启动中收到右 Ctrl 抬起不得误停会话
+_c7 = M.Controller(_StubOverlay(), _IdleEngine())
+_c7_started = threading.Event()
+_c7_release = threading.Event()
+_orig_open_mic3 = P.open_mic_stream
+_orig_keystate = M.user32.GetAsyncKeyState
+try:
+    _st7 = _FakeStream(fail_start=False)
+
+    def _blocking_open(cb):
+        _c7_started.set()
+        _c7_release.wait(timeout=2.0)
+        return _st7
+
+    P.open_mic_stream = _blocking_open
+    M.user32.GetAsyncKeyState = lambda vk: 0x8000 if vk == M.VK_LCONTROL else 0
+    _c7._on_down(M.VK_SPACE, False)
+    assert _c7_started.wait(timeout=2.0)
+    _c7._on_up(M.VK_RCONTROL, False)
+    _c7_release.set()
+    _deadline7 = time.time() + 2.0
+    while time.time() < _deadline7 and not _c7.active:
+        time.sleep(0.02)
+    time.sleep(0.05)
+    check("cont startup ignores Right-Ctrl release",
+          _c7.active is True and _c7.hold is False and _c7.finishing is False,
+          "active=%r hold=%r finishing=%r" % (_c7.active, _c7.hold, _c7.finishing))
+
+    # 退出收尾：停工作线程并取消活跃录音流
+    _c7.stop_worker()
+    _c7.finish(cancel=True)
+    check("exit cleanup stops worker and closes active audio stream",
+          _st7.stopped and _st7.closed and (_c7._action_thread is None or not _c7._action_thread.is_alive()),
+          "stopped=%r closed=%r" % (_st7.stopped, _st7.closed))
+finally:
+    P.open_mic_stream = _orig_open_mic3
+    M.user32.GetAsyncKeyState = _orig_keystate
+
+# KeyboardHook 快启快停：PeekMessageW 先于 _installed.set() 预建队列，不超时且无双释放
+_orig_u32 = KH.user32
+try:
+    _kh_events = []
+    _q_ready = threading.Event()
+    _quit_posted = threading.Event()
+    _unhook_calls = []
+
+    class _FakeUser32:
+        def SetWindowsHookExW(self, *_a):
+            _kh_events.append("set_hook")
+            return 12345
+
+        def PeekMessageW(self, *_a):
+            _kh_events.append("peek_msg")
+            _q_ready.set()
+            return 0
+
+        def GetMessageW(self, *_a):
+            _kh_events.append("get_msg")
+            _q_ready.set()
+            _quit_posted.wait(timeout=5.0)
+            return 0
+
+        def PostThreadMessageW(self, tid, msg, wp, lp):
+            if not _q_ready.is_set():
+                return 0
+            if msg == KH.WM_QUIT:
+                _quit_posted.set()
+            return 1
+
+        def TranslateMessage(self, *_a):
+            return 1
+
+        def DispatchMessageW(self, *_a):
+            return 0
+
+        def UnhookWindowsHookEx(self, h):
+            _unhook_calls.append(h)
+            return 1
+
+        def CallNextHookEx(self, *_a):
+            return 0
+
+    KH.user32 = _FakeUser32()
+    _kh2 = KH.KeyboardHook()
+    _ok_start = _kh2.start()
+    _t0 = time.monotonic()
+    _kh2.stop()
+    _dt_stop = time.monotonic() - _t0
+    check("KeyboardHook pre-creates message queue before ready and stops promptly once",
+          _ok_start is True and "peek_msg" in _kh_events and _dt_stop < 1.0 and len(_unhook_calls) == 1,
+          "ok=%r events=%r dt=%.3fs unhooks=%r" % (_ok_start, _kh_events, _dt_stop, _unhook_calls))
+finally:
+    KH.user32 = _orig_u32
+
+
+# ---------- 6. perf_log 脱敏与标准 logging、原子配置写、LAST_INIT_ERROR ----------
+_records = []
+
+
+class _ListHandler(logging.Handler):
+    def emit(self, record):
+        _records.append(record.getMessage())
+
+
+_app_logger = logging.getLogger(M.APP_ID)
+_lh = _ListHandler()
+_app_logger.addHandler(_lh)
+_app_logger.setLevel(logging.INFO)
+_saved_debug = os.environ.get("LST_DEBUG")
+try:
+    _eng = object.__new__(P.AsrEngine)
+    _eng.model_type = "sense_voice"
+
+    class _FakeStreamRec:
+        def __init__(self):
+            self.result = types.SimpleNamespace(text="机密口令12345")
+
+        def accept_waveform(self, *_a):
+            pass
+
+    _eng.recognizer = types.SimpleNamespace(
+        create_stream=lambda: _FakeStreamRec(),
+        decode_stream=lambda _s: None,
+    )
+    os.environ.pop("LST_DEBUG", None)
+    _records.clear()
+    _eng.recognize(P.np.zeros(1600, dtype=P.np.float32))
+    check("perf_log routes via logging and omits transcript text by default",
+          len(_records) == 1 and "chars=9" in _records[0] and "机密口令12345" not in _records[0],
+          repr(_records))
+
+    os.environ["LST_DEBUG"] = "1"
+    _records.clear()
+    _eng.recognize(P.np.zeros(1600, dtype=P.np.float32))
+    check("perf_log includes text only when LST_DEBUG=1",
+          len(_records) == 1 and "text=机密口令12345" in _records[0], repr(_records))
+finally:
+    _app_logger.removeHandler(_lh)
+    if _saved_debug is None:
+        os.environ.pop("LST_DEBUG", None)
+    else:
+        os.environ["LST_DEBUG"] = _saved_debug
+
+# 原子配置写：自动建父目录 + 保留未知键 + 无临时文件残留
+_cfg_path = Path(M.CONFIG_PATH)
+M.save_config_dict({"auto_gain": True, "custom_keep": "yes"})
+M.save_config_dict({"auto_gain": False})
+_loaded = json.loads(_cfg_path.read_text(encoding="utf-8"))
+_left_tmps = [p.name for p in _cfg_path.parent.iterdir() if p.name.endswith(".tmp")]
+check("save_config_dict atomically writes, preserves unknown keys, leaves no .tmp",
+      _loaded.get("auto_gain") is False and _loaded.get("custom_keep") == "yes" and not _left_tmps,
+      "loaded=%r tmps=%r" % (_loaded, _left_tmps))
+
+# _log_handle 经包门面 __getattr__ 捕获实现模块 log_kit.LAST_INIT_ERROR
+_saved_lh = M._LOG_HANDLE
+_saved_lie = M._LOG_INIT_ERROR
+_saved_mk = M.log_kit.make_logger
+_log_impl = M.log_kit.log_kit
+_saved_kit_err = _log_impl.LAST_INIT_ERROR
+try:
+    M._LOG_HANDLE = None
+    M._LOG_INIT_ERROR = None
+    _log_impl.LAST_INIT_ERROR = "PermissionError: readonly"
+    M.log_kit.make_logger = lambda _d: (lambda *_a: None, lambda: None)
+    _h = M._log_handle()
+    check("_log_handle observes log_kit.LAST_INIT_ERROR via package facade and degrades",
+          M._LOG_INIT_ERROR is not None and _h[0] is M._noop_log and "LAST_INIT_ERROR" not in vars(M.log_kit),
+          repr(M._LOG_INIT_ERROR))
+finally:
+    M._LOG_HANDLE = _saved_lh
+    M._LOG_INIT_ERROR = _saved_lie
+    M.log_kit.make_logger = _saved_mk
+    _log_impl.LAST_INIT_ERROR = _saved_kit_err
+
+_ctrl.stop_worker()
+_c5.stop_worker()
+
+check("temp dir cleaned up (no %TEMP% leak)", rmtree_cleanup(_TMP), str(_TMP))
+print("RUNTIME RESILIENCE TEST " + ("FAILED: " + ",".join(FAILS) if FAILS else "OK"), flush=True)
+sys.exit(1 if FAILS else 0)
