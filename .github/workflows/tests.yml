@@ -9,6 +9,7 @@ on:
 jobs:
   test:
     runs-on: windows-latest
+    timeout-minutes: 15
     # The suites print Chinese; a hosted runner's stdout is a pipe, so Python
     # would encode it as cp1252 and die on the first non-ASCII print.
     env:
@@ -17,6 +18,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Configure isolated scratch directory
+        shell: pwsh
+        run: |
+          $scratchDir = "${{ runner.temp }}\local-speak2text-test-scratch"
+          New-Item -ItemType Directory -Force -Path $scratchDir | Out-Null
+          "LOCAL_SPEAK2TEXT_SCRATCH_DIR=$scratchDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - uses: actions/setup-python@v5
         with:
@@ -36,16 +44,18 @@ jobs:
         run: python -m py_compile src/main.py src/pipeline.py src/template/i18n/i18n.py src/icons.py src/template/update_helper/update_helper.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py
 
       - name: Temp-dir gate self-check (temp_kit)
-        run: python tests/temp_gate_selfcheck.py
+        run: python -u tests/temp_gate_selfcheck.py
 
       - name: Test suite + temp-dir leak check (tests/test_*.py)
         shell: pwsh
         env:
           LOCAL_SPEAK2TEXT_DATA_DIR: ${{ github.workspace }}\build\test-data
         run: |
-          python tests/temp_gate.py --save
+          python -u tests/temp_gate.py --save
           $hasModel = Test-Path "asr-modules/sensevoice-small-int8/model.int8.onnx"
           $modelOnly = @("test_bench_core.py", "test_bench_ui.py")
+          $timeoutMs = 120000
+          $pyExe = (Get-Command python).Source
           $fail = @()
           Get-ChildItem tests/test_*.py | Sort-Object Name | ForEach-Object {
             if (-not $hasModel -and ($modelOnly -contains $_.Name)) {
@@ -53,10 +63,26 @@ jobs:
               return
             }
             Write-Host "== $($_.Name) =="
-            python $_.FullName
-            if ($LASTEXITCODE -ne 0) { $fail += $_.Name }
+            $psi = [System.Diagnostics.ProcessStartInfo]::new($pyExe)
+            $psi.WorkingDirectory = (Get-Location).Path
+            $psi.UseShellExecute = $false
+            $psi.ArgumentList.Add("-u")
+            $psi.ArgumentList.Add("tests/$($_.Name)")
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            try {
+              if (-not $proc.WaitForExit($timeoutMs)) {
+                Write-Host "::error title=test timeout::$($_.Name) exceeded 120s and was terminated"
+                & "$env:SystemRoot\System32\taskkill.exe" /T /F /PID $proc.Id 2>$null | Out-Null
+                $fail += "$($_.Name) (timeout)"
+                return
+              }
+              $proc.WaitForExit()
+              if ($proc.ExitCode -ne 0) { $fail += $_.Name }
+            } finally {
+              $proc.Dispose()
+            }
           }
-          python tests/temp_gate.py
+          python -u tests/temp_gate.py
           if ($LASTEXITCODE -ne 0) { $fail += "temp_gate" }
           if ($fail.Count -gt 0) {
             Write-Host ("::error title=tests/ failed::" + ($fail -join "%0A"))

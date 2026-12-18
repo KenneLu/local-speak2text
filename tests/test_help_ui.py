@@ -20,7 +20,6 @@ for lang in ("zh", "en"):
     i18n.init(lang)
     overlay = M.Overlay()
     ctrl = M.Controller(overlay, None)
-    overlay.root.after(40, ctrl.poll)
 
     # Help 弹窗
     ctrl._handle(("help",))
@@ -47,6 +46,8 @@ for lang in ("zh", "en"):
         assert not any("\u4e00" <= ch <= "\u9fff" for ch in i18n.t("bench_result_title"))
         assert not any("\u4e00" <= ch <= "\u9fff" for ch in i18n.t("update_ready_restart"))
     print(f"[{lang}] help + prompt OK")
+    ctrl.exit_requested = True
+    ctrl.stop_worker()
     overlay.root.quit()
     overlay.root.destroy()
 assert rmtree_cleanup(_TMP), "temp dir not cleaned (leak): %s" % _TMP
