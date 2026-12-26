@@ -127,7 +127,7 @@ rem ---------------------------------------------------------------------------
 rem GATE 1: compile every module
 rem ---------------------------------------------------------------------------
 echo [TEST] compile check ...
-"%PY%" -m py_compile src/main.py src/pipeline.py src/icons.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/update_helper/update_helper.py
+"%PY%" -m py_compile src/main.py src/pipeline.py src/icons.py src/hotkeys.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py
 if errorlevel 1 (
   echo [ERROR] compile check failed.
   if not defined NOPAUSE pause
@@ -135,10 +135,10 @@ if errorlevel 1 (
 )
 
 rem ---------------------------------------------------------------------------
-rem GATE 2: i18n coverage - zh/en tables must answer the core keys
+rem GATE 2: i18n coverage - full zh/en key parity, placeholder parity, no CN in en
 rem ---------------------------------------------------------------------------
 echo [TEST] i18n coverage ...
-"%PY%" -c "import sys; sys.path.insert(0, 'src'); from template import i18n; i18n.init('zh'); assert i18n.t('menu_quit')=='\u9000\u51fa'; i18n.init('en'); assert i18n.t('menu_quit')=='Quit'; print('i18n OK')"
+"%PY%" -c "import json,re,sys; sys.path.insert(0,'src'); from template import i18n; zh=json.load(open('locales/zh.json',encoding='utf-8')); en=json.load(open('locales/en.json',encoding='utf-8')); assert set(zh)==set(en), ('key diff',set(zh)^set(en)); ph=re.compile(r'%%(?:\([^)]+\))?[#0\- +]?\d*(?:\.\d+)?[sdif]|(?<!\{)\{[a-zA-Z0-9_]+\}(?!\})'); bad=[k for k in zh if sorted(ph.findall(zh[k]))!=sorted(ph.findall(en[k]))]; assert not bad, ('placeholder diff',bad); cn=[k for k,v in en.items() if k!='menu_language' and any('\u4e00'<=c<='\u9fff' for c in v)]; assert not cn, ('cn in en',cn); i18n.init('zh'); assert i18n.t('menu_quit')=='\u9000\u51fa'; i18n.init('en'); assert i18n.t('menu_quit')=='Quit'; print('i18n OK', len(zh))"
 if errorlevel 1 (
   echo [ERROR] i18n check failed.
   if not defined NOPAUSE pause
@@ -205,6 +205,8 @@ if errorlevel 1 (
   set "TESTFAIL=1"
 )
 if not "%TESTFAIL%"=="0" (
+  set "LOCAL_SPEAK2TEXT_DATA_DIR="
+  if exist "%CD%\build\test-data" rmdir /s /q "%CD%\build\test-data"
   echo [ERROR] one or more test gates failed - see [ERROR] test failed above.
   if not defined NOPAUSE pause
   exit /b 1
@@ -305,7 +307,7 @@ rem Packaged config: model_dir sits NEXT TO the exe (the natural layout for an
 rem unpacked zip; the 2GB models folder is never shipped inside the package).
 rem Falls back to defaults when config.json is absent (fresh CI checkout).
 echo [CONFIG] writing packaged config.json ...
-"%PY%" -c "import json,os; cfg=json.load(open('config.json',encoding='utf-8-sig')) if os.path.exists('config.json') else {'auto_gain':True,'vad_floor':0.005,'segment_padding':0.15,'num_threads':8,'language':'auto','update_repo':'KenneLu/local-speak2text'}; cfg['model_dir']='asr-modules/sensevoice-small-int8'; json.dump(cfg,open(r'%RELEASE_DIR%\config.json','w',encoding='utf-8'),ensure_ascii=False,indent=2)"
+"%PY%" -c "import json,os; cfg=json.load(open('config.json',encoding='utf-8-sig')) if os.path.exists('config.json') else {'auto_gain':True,'vad_floor':0.005,'segment_padding':0.15,'num_threads':8,'language':'auto','update_repo':'KenneLu/local-speak2text','hotkey_hold':'rctrl','hotkey_toggle':'lctrl+space','hold_tap_ms':150,'hold_release_debounce_ms':200}; cfg['model_dir']='asr-modules/sensevoice-small-int8'; json.dump(cfg,open(r'%RELEASE_DIR%\config.json','w',encoding='utf-8'),ensure_ascii=False,indent=2)"
 if errorlevel 1 (
   echo [ERROR] write config failed.
   if not defined NOPAUSE pause

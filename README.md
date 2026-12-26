@@ -4,7 +4,7 @@
 
 Local, offline speech-to-text dictation for Windows. Hold a hotkey, speak, text lands at your cursor. Multi-engine ASR (Qwen3 / SenseVoice / FireRedASR / Paraformer) with auto-detection, 100% on-device.
 
-A tiny Windows tray tool: hold **Right-Ctrl** and speak — a floating window shows the text live; release and it is typed into whatever window you are in. **Ctrl+Space** toggles continuous mode. Audio never leaves the machine. Only one instance runs at a time: starting it again never shows an error dialog, it just asks the running instance to remind you with a tray balloon.
+A tiny Windows tray tool: by default, hold **Right-Ctrl** and speak — a floating window shows the text live; release and it is typed into whatever window you are in. **Left-Ctrl+Space** toggles continuous mode (both hotkeys and debounce timings are customizable via Tray > **Hotkey settings...**, with built-in mistouch and release-bounce protection). Audio never leaves the machine. Only one instance runs at a time: starting it again never shows an error dialog, it just asks the running instance to remind you with a tray balloon.
 
 ## Install
 
@@ -14,13 +14,15 @@ A tiny Windows tray tool: hold **Right-Ctrl** and speak — a floating window sh
 
 ## Hotkeys
 
-| Key | Action |
-|---|---|
-| Hold Right-Ctrl | A floating window appears; text streams in live. Release to type it into the current window |
-| Ctrl+Space | Toggle continuous mode: speak and text keeps flowing. Press again to finish and type |
-| Esc | Cancel the current utterance (nothing is typed) |
+Default hotkeys below can be customized anytime via tray right-click > **Hotkey settings...** with immediate hot reload (existing `config.json` files without the new keys automatically keep the defaults):
 
-Tray menu (right-click the icon): autostart, auto gain, **choose model folder**, **Language** (中文/English), **Help**, **Copy model-setup instructions**, **Benchmark models**, check for updates, quit.
+| Key (default) | Action |
+|---|---|
+| Hold Right-Ctrl (`rctrl`) | A non-activating floating window appears; text streams in live. Release to type into the current window (with mistouch delay and release-bounce grace) |
+| Left-Ctrl+Space (`lctrl+space`) | Toggle continuous mode: speak and text keeps flowing. Press again to finish and type (does not hijack `Ctrl+Shift+Space` or other combos) |
+| Esc | Cancel the current utterance (nothing is typed; reserved globally) |
+
+Tray menu (right-click the icon): autostart, auto gain, **Hotkey settings...**, **choose model folder**, **Language** (中文/English), **Guide**, **Copy model-setup instructions**, **Benchmark models**, check for updates, quit.
 
 ## Models
 
@@ -56,7 +58,7 @@ logs\          rotating app log and per-recognition timing metrics (transcript t
 logs\crash\    per-incident crash logs (keeps latest 10; falls back to %TEMP%\local-speak2text\crash\ when unwritable)
 ```
 
-Key settings: `language` (`zh` / `en` / `auto`), `update_repo` (`owner/repo`, enables update checks), `num_threads` (ONNX threads — 8 measured fastest on a 16-thread CPU), `model_dir`. Point `LOCAL_SPEAK2TEXT_CONFIG` at a config file for tests/portable use; `LOCAL_SPEAK2TEXT_DATA_DIR` redirects the whole data root (tests/CI must use it so they never share files with a running tray instance).
+Key settings: `language` (`zh` / `en` / `auto`), `update_repo` (`owner/repo`, enables update checks), `num_threads` (ONNX threads — 8 measured fastest on a 16-thread CPU), `model_dir`, `hotkey_hold` (default `rctrl`), `hotkey_toggle` (default `lctrl+space`), `hold_tap_ms` (mistouch tap delay, default `150` ms, `0..500`, `0` disables), `hold_release_debounce_ms` (release-bounce grace window, default `200` ms, `0..500`, `0` disables). Point `LOCAL_SPEAK2TEXT_CONFIG` at a config file for tests/portable use; `LOCAL_SPEAK2TEXT_DATA_DIR` redirects the whole data root (tests/CI must use it so they never share files with a running tray instance).
 
 ## Updating
 

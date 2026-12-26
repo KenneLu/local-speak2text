@@ -41,7 +41,7 @@ jobs:
       # generation and local OTA checks run everywhere; model-dependent checks
       # run when asr-modules/ is present.
       - name: Compile check
-        run: python -m py_compile src/main.py src/pipeline.py src/template/i18n/i18n.py src/icons.py src/template/update_helper/update_helper.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py
+        run: python -m py_compile src/main.py src/pipeline.py src/hotkeys.py src/template/i18n/i18n.py src/icons.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py
 
       - name: Temp-dir gate self-check (temp_kit)
         run: python -u tests/temp_gate_selfcheck.py
@@ -94,7 +94,7 @@ jobs:
 
       - name: i18n coverage
         run: |
-          python -c "import sys; sys.path.insert(0, 'src'); from template import i18n; i18n.init('zh'); assert i18n.t('menu_quit')!='menu_quit'; assert i18n.t('menu_open_logs')=='打开日志目录'; i18n.init('en'); assert i18n.t('menu_quit')=='Quit'; assert i18n.t('menu_open_logs')=='Open log folder'; print('i18n OK')"
+          python -c "import json, re, sys; sys.path.insert(0, 'src'); from template import i18n; zh = json.load(open('locales/zh.json', encoding='utf-8')); en = json.load(open('locales/en.json', encoding='utf-8')); assert set(zh) == set(en), ('key diff', set(zh) ^ set(en)); ph = re.compile(r'%(?:\([^)]+\))?[#0\- +]?\d*(?:\.\d+)?[sdif]|(?<!\{)\{[a-zA-Z0-9_]+\}(?!\})'); bad = [k for k in zh if sorted(ph.findall(zh[k])) != sorted(ph.findall(en[k]))]; assert not bad, ('placeholder diff', bad); cn = [k for k, v in en.items() if k != 'menu_language' and any('\u4e00' <= c <= '\u9fff' for c in v)]; assert not cn, ('cn in en', cn); i18n.init('zh'); assert i18n.t('menu_quit')!='menu_quit'; assert i18n.t('menu_open_logs')=='打开日志目录'; i18n.init('en'); assert i18n.t('menu_quit')=='Quit'; assert i18n.t('menu_open_logs')=='Open log folder'; print(f'i18n OK ({len(zh)} keys)')"
 
       - name: Icon generation
         run: python src/icons.py

@@ -6,12 +6,13 @@
   local-speak2text.exe              打包运行（右下角托盘常驻）
   local-speak2text.exe --smoke      冒烟测试，结果写入 exe 同目录 smoke.log
 
-热键:
-  按住右 Ctrl      按住说话，实时出字，松手后文字键入当前窗口
-  左 Ctrl+空格     切换持续模式：一直说话一直出字，再次 Ctrl+空格结束并键入
-  Esc             持续模式下取消（不键入）
+热键（默认，可在托盘「快捷键设置…」中自定义）:
+  按住右 Ctrl      按住说话，实时出字，松手后文字键入当前窗口（含防误触与松手瞬断续录）
+  左 Ctrl+空格     切换持续模式：一直说话一直出字，再次按下结束并键入
+  Esc             取消本次听写（不键入）
 """
 import ctypes
+from ctypes import wintypes
 import json
 import os
 import queue
@@ -27,8 +28,6 @@ from tkinter import filedialog, font as tkfont, messagebox
 import pystray
 
 from template import config_kit, i18n, log_kit, temp_kit, tray_kit, update_ui   # noqa: E402
-# Wave 2：参数卡拆分——标准键仍从 template.appconfig 取（kit 用工具卡覆盖，单一事实源
-# 是 src/app_params.py 文件）；专有键 COLOR_IDLE/COLOR_RECORDING 由工具卡持有，直接取。
 from template.appconfig import APP_ID, APP_NAME, ICON_DRAW, VERSION   # noqa: E402
 from app_params import COLOR_IDLE, COLOR_RECORDING   # noqa: E402
 from template.autostart import is_autostart_enabled, migrate_autostart, set_autostart
@@ -38,6 +37,7 @@ from template.update_helper import (check_update, download_and_prepare,
                                    launch_pending_cmd, pending_cmd,
                                    pop_failed_update_note,
                                    sweep_stale_update_dirs, update_ready)
+import hotkeys
 from keyboard_hook import KeyboardHook
 # ⚠️ `MODEL_DIR` / `MODEL_NAME` 有意**不**在这里 from-import：`from ... import X` 绑的是
 # **导入那一刻的静态副本**，而 `pipeline.load_config()` 之后重绑的是 `pipeline.MODEL_DIR`。
@@ -60,12 +60,66 @@ MAX_TEXT_LINES = 12          # 浮窗最大行数；超过后内部滚动，总�
 
 user32 = ctypes.windll.user32
 VK_CONTROL = 0x11
-VK_RCONTROL = 0xA3
-VK_LCONTROL = 0xA2
-VK_SPACE = 0x20
-VK_ESCAPE = 0x1B
+VK_RCONTROL = hotkeys.VK_RCONTROL
+VK_LCONTROL = hotkeys.VK_LCONTROL
+VK_SPACE = hotkeys.VK_SPACE
+VK_ESCAPE = hotkeys.VK_ESCAPE
 VK_V = 0x56
 KEYEVENTF_KEYUP = 0x0002
+
+# 64 位安全 Win32 常量与签名声明（用于浮窗无焦点显示与多屏工作区定位）
+GA_ROOT = 2
+GWL_EXSTYLE = -20
+WS_EX_NOACTIVATE = 0x08000000
+WS_EX_TOOLWINDOW = 0x00000080
+SW_SHOWNOACTIVATE = 4
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+MONITOR_DEFAULTTONEAREST = 2
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+_get_window_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+_set_window_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+try:
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    _get_window_long.argtypes = [wintypes.HWND, ctypes.c_int]
+    _get_window_long.restype = ctypes.c_ssize_t
+    _set_window_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+    _set_window_long.restype = ctypes.c_ssize_t
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        ctypes.c_ssize_t,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HMONITOR
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+except Exception:
+    pass
+
 DEBUG = os.environ.get("LST_DEBUG", "") == "1"
 
 def dprint(*args):
@@ -118,8 +172,8 @@ def log(*parts):
 
     形态必须与模板件的调用方式一致：`tray_kit` / `autostart` / `update_helper` 都按
     print 形态调用（`log("downloading", stem)`、`log("update staged:", staged, "->", target)`），
-    单参包装会在模板件内部直接 TypeError（判据·log可变参 判据；dsh/ocx 早有 `def log(*parts)`）。
-    拼接后**只传一个字符串**给 log_kit，因此对 1.0.2（单参闭包）与 1.0.3（print 形态）都成立。
+    单参包装会在模板件内部直接 TypeError。
+    拼接后**只传一个字符串**给 log_kit，因此对单参闭包与可变参 print 形态都成立。
     日志失败静默——日志永远不能把主流程弄死。
     """
     try:
@@ -349,6 +403,7 @@ class Tray:
             pystray.MenuItem(i18n.t("menu_open_logs"), self._open_logs),
             pystray.Menu.SEPARATOR,
             # ⑥ 偏好区
+            pystray.MenuItem(i18n.t("menu_hotkeys"), self._open_hotkeys),
             pystray.MenuItem(
                 i18n.t("menu_autostart"),
                 self._toggle_autostart,
@@ -375,11 +430,14 @@ class Tray:
             update_ready() is not None and getattr(sys, "frozen", False),
             bool(load_config_dict().get("auto_gain", True)),
             is_autostart_enabled(),
+            getattr(self, "status_text", ""),
         )
 
     def refresh(self):
         """签名驱动重画：菜单开着时自动推迟，由 _menu_refresh_loop 补画。"""
-        self._menu_sig.update(self._menu_signature())
+        sig = getattr(self, "_menu_sig", None)
+        if sig is not None:
+            sig.update(self._menu_signature())
 
     def _menu_refresh_loop(self):
         """1.5s 补画拍：只补"菜单开着时被推迟"的重画（tray_kit 三循环之②）。"""
@@ -427,6 +485,7 @@ class Tray:
             self.icon.title = text
         except Exception:
             pass
+        self.refresh()
 
     def set_recording(self, recording):
         try:
@@ -440,18 +499,30 @@ class Tray:
 
     def _toggle_autostart(self, icon, item):
         enabled = not is_autostart_enabled()
-        set_autostart(enabled)
+        try:
+            set_autostart(enabled)
+        except OSError as exc:
+            log("toggle autostart failed: %s" % exc)
+            self.notify(i18n.t("notify_autostart_failed") % exc)
+            self.refresh()
+            return
         self.notify(i18n.t("notify_autostart_on") if enabled else i18n.t("notify_autostart_off"))
+        self.refresh()
 
     def _toggle_gain(self, icon, item):
         cfg = load_config_dict()
-        cfg["auto_gain"] = not bool(cfg.get("auto_gain", True))
+        new_val = not bool(cfg.get("auto_gain", True))
+        cfg["auto_gain"] = new_val
         try:
             save_config_dict(cfg)
         except Exception as exc:
             log("save auto_gain failed: %s" % exc)
-        set_auto_gain(cfg["auto_gain"])
-        self.notify(i18n.t("notify_gain_on") if cfg["auto_gain"] else i18n.t("notify_gain_off"))
+            self.notify(i18n.t("notify_gain_save_failed") % exc)
+            self.refresh()
+            return
+        set_auto_gain(new_val)
+        self.notify(i18n.t("notify_gain_on") if new_val else i18n.t("notify_gain_off"))
+        self.refresh()
 
     def _toggle_language(self, icon, item):
         new_lang = "en" if i18n.current_lang() == "zh" else "zh"
@@ -460,8 +531,23 @@ class Tray:
             save_config_dict({"language": new_lang})
         except Exception as exc:
             log("save language failed: %s" % exc)
-        if self.controller is not None and self.controller.engine is not None:
-            self.set_title(i18n.t("tray_ready") % (APP_NAME, self.controller.engine.model_type))
+        ctrl = self.controller
+        if ctrl is not None:
+            if ctrl.engine is not None:
+                self.set_title(i18n.t("tray_ready") % (APP_NAME, ctrl.engine.model_type))
+            elif getattr(ctrl, "_model_load_failed", False):
+                self.set_title(i18n.t("tray_load_failed") % APP_NAME)
+            else:
+                self.set_title(i18n.t("tray_loading") % APP_NAME)
+            if getattr(ctrl, "active", False):
+                try:
+                    self.icon.title = i18n.t("tray_recording") % APP_NAME
+                except Exception:
+                    pass
+                try:
+                    ctrl.ui_q.put(("refresh_status_lang",))
+                except Exception:
+                    pass
         self.notify(i18n.t("notify_lang_switched"))
         self.refresh()
 
@@ -499,6 +585,9 @@ class Tray:
 
     def _start_benchmark(self, icon, item):
         self.controller.ui_q.put(("benchmark_start",))
+
+    def _open_hotkeys(self, icon, item):
+        self.controller.ui_q.put(("open_hotkeys",))
 
     def _open_logs(self, icon, item):
         open_log_dir()
@@ -557,33 +646,89 @@ class Overlay:
         )
         self._anchor_bottom = None  # 当前会话浮窗底边的屏幕 Y；None=未显示
         self._anchor_x = None       # 当前会话浮窗左边缘的屏幕 X；None=未显示
+        self._work_rect = None      # 当前会话所在显示器的 rcWork 工作区 (l, t, r, b)
         self.text.bind("<Configure>", self._on_text_resize)
+
+    def _root_hwnd(self):
+        wid = self.root.winfo_id()
+        try:
+            root_hwnd = user32.GetAncestor(wintypes.HWND(wid), GA_ROOT)
+            if root_hwnd:
+                return int(root_hwnd)
+        except Exception:
+            pass
+        return int(wid)
 
     def _no_activate(self):
         try:
-            hwnd = user32.GetParent(self.root.winfo_id())
-            if not hwnd:
-                hwnd = self.root.winfo_id()
-            ex = user32.GetWindowLongW(hwnd, -20)
-            user32.SetWindowLongW(hwnd, -20, ex | 0x08000000 | 0x00000080)
+            self.root.update_idletasks()
+            hwnd = self._root_hwnd()
+            ex = int(_get_window_long(wintypes.HWND(hwnd), GWL_EXSTYLE))
+            _set_window_long(
+                wintypes.HWND(hwnd),
+                GWL_EXSTYLE,
+                ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            )
+            user32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
         except Exception:
             pass
 
     # ---------- 尺寸与位置 ----------
 
+    def _monitor_work_area(self, px, py):
+        """读取光标所在显示器的 rcWork 工作区（支持多屏负坐标并自动避开任务栏）。"""
+        try:
+            pt = wintypes.POINT(int(px), int(py))
+            hmon = user32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    rc = mi.rcWork
+                    if rc.right > rc.left and rc.bottom > rc.top:
+                        return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+        except Exception:
+            pass
+        return (0, 0, int(self.root.winfo_screenwidth()), int(self.root.winfo_screenheight()))
+
+    def _calc_height(self, lines):
+        """按实测状态栏需求高度动态计算浮窗总高，适配不同 DPI 缩放。"""
+        try:
+            self.status.update_idletasks()
+            status_h = max(int(self.status.winfo_reqheight()), 20)
+        except Exception:
+            status_h = max(WINDOW_HEIGHT - MIN_TEXT_LINES * self._line_h - 2, 20)
+        return int(lines) * self._line_h + status_h + 2
+
     def _place(self, width, height):
-        """把浮窗放到（当前屏幕内），底边锚定在上次的位置（向上生长）。"""
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+        """把浮窗放到光标所在显示器工作区内，底边锚定在上次的位置（向上生长）。"""
+        if self._work_rect is None:
+            px = self.root.winfo_pointerx()
+            py = self.root.winfo_pointery()
+            self._work_rect = self._monitor_work_area(px, py)
+        else:
+            px = self.root.winfo_pointerx()
+            py = self.root.winfo_pointery()
+        wl, wt, wr, wb = self._work_rect
+        eff_w = min(int(width), max(200, (wr - wl) - 16))
         if self._anchor_x is None:
-            self._anchor_x = min(max(self.root.winfo_pointerx() - 12, 8), sw - width - 8)
+            self._anchor_x = min(max(px - 12, wl + 8), wr - eff_w - 8)
         bottom = self._anchor_bottom
         if bottom is None:
-            y = self.root.winfo_pointery() + 26
-            bottom = min(y + height, sh - 8)
+            y = py + 26
+            bottom = min(y + height, wb - 8)
             self._anchor_bottom = bottom
-        y = min(max(bottom - height, 8), sh - height - 8)
-        self.root.geometry(f"{width}x{height}+{self._anchor_x}+{y}")
+        y = min(max(bottom - height, wt + 8), wb - height - 8)
+        # Windows Tk 几何语法：负坐标须写成 +-200+100，不能用单减号（单减号表示距右/底边缘）
+        self.root.geometry(f"{eff_w}x{height}+{self._anchor_x}+{y}")
 
     def _line_count(self):
         """当前内容实际占用的行数（按换行符和自动换行折算）。"""
@@ -600,29 +745,60 @@ class Overlay:
         if lines == old_lines:
             return
         self.text.config(height=lines)
-        height = lines * self._line_h + WINDOW_HEIGHT - MIN_TEXT_LINES * self._line_h
+        height = self._calc_height(lines)
         self._place(WINDOW_WIDTH, height)
 
     def _on_text_resize(self, _ev):
         # 窗口实际渲染尺寸可能和估算略有出入，用真实行高修正一次锚点
         if self._anchor_bottom is not None and self.root.winfo_ismapped():
+            max_bottom = (
+                self._work_rect[3] - 8
+                if self._work_rect is not None
+                else self.root.winfo_screenheight() - 8
+            )
             self._anchor_bottom = min(
                 self.root.winfo_rooty() + self.root.winfo_height(),
-                self.root.winfo_screenheight() - 8,
+                max_bottom,
             )
+
+    def is_visible(self):
+        try:
+            if self.root.winfo_ismapped():
+                return True
+            hwnd = self._root_hwnd()
+            return bool(user32.IsWindowVisible(wintypes.HWND(hwnd)))
+        except Exception:
+            return False
 
     def show(self, mode):
         self._anchor_bottom = None
         self._anchor_x = None
+        self._work_rect = None
         self.text.config(height=MIN_TEXT_LINES)
-        self._place(WINDOW_WIDTH, WINDOW_HEIGHT)
-        self.root.deiconify()
-        self.root.update()
+        self._place(WINDOW_WIDTH, self._calc_height(MIN_TEXT_LINES))
+        self.root.update_idletasks()
+        self._no_activate()
+        try:
+            hwnd = self._root_hwnd()
+            user32.ShowWindow(wintypes.HWND(hwnd), SW_SHOWNOACTIVATE)
+            user32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        except Exception:
+            self.root.deiconify()
+        self.root.update_idletasks()
 
     def hide(self):
         self.root.withdraw()
         self._anchor_bottom = None
         self._anchor_x = None
+        self._work_rect = None
 
     def set_status(self, text):
         self.status.config(text=text)
@@ -646,6 +822,14 @@ class Overlay:
         self.root.destroy()
 
 
+_HOLD_IDLE = "IDLE"
+_HOLD_ARMING = "ARMING"
+_HOLD_RECORDING = "RECORDING"
+_HOLD_RELEASE_GRACE = "RELEASE_GRACE"
+_HOLD_FINISHING = "FINISHING"
+_MODAL_EVENTS = frozenset({"quit_confirm", "choose_model", "update_dialog"})
+
+
 class Controller:
     def __init__(self, overlay, engine):
         self.overlay = overlay
@@ -654,12 +838,11 @@ class Controller:
         self.active = False
         self.hold = False
         self.finishing = False
-        self.ctrl_l = False
-        self.last_toggle = 0.0
         self.monitor_thread = None
         self.committed = ""
         self.live = ""
         self.last_seg = 0
+        self._live_seg = 0
         self.ui_q = queue.Queue()
         self.on_finish = None
         self.notify = None
@@ -668,17 +851,140 @@ class Controller:
         self.exit_requested = False
         self.tray = None
         self.quit_apply_update = True   # 退出确认框勾选项的最终值（默认沿用既有行为）
+        self._model_load_failed = False
         self._bench_running = False
         self._bench_win = None
+        self._hotkeys_win = None
+        self._hotkeys_capture_handler = None
+        self._quit_dialog_open = False
+        self._choose_model_open = False
+        self._poll_scheduled = False
         self._state_lock = threading.RLock()
         self._pending_mode = None
         self._session_id = 0
+        self._hold_state = _HOLD_IDLE
+        self._hold_gen = 0
+        self._hold_timer = None
+        self._hold_phys_down = False
+        self._hold_cancelled_until_up = False
+        self._hold_rearm_pending = False
+        self._phys_down_vks = set()
+        self._grace_entered_at = 0.0
+        self._toggle_trigger_latched = False
+        self._capture_cb = None
         self._action_q = queue.Queue()
         self._action_stop = threading.Event()
         self._action_thread = None
         self._update_lock = threading.Lock()
         self._update_in_progress = False
+        settings = hotkeys.load_hotkey_settings(load_config_dict(), log=log)
+        self.hold_spec = settings["hold_spec"]
+        self.toggle_spec = settings["toggle_spec"]
+        self.hold_tap_ms = settings["hold_tap_ms"]
+        self.hold_release_debounce_ms = settings["hold_release_debounce_ms"]
         self.hook = KeyboardHook(on_down=self._on_down, on_up=self._on_up)
+
+    def hotkey_labels(self, lang=None):
+        """返回当前 (按住热键显示名, 持续切换热键显示名)。"""
+        cur_lang = lang or i18n.current_lang()
+        with self._state_lock:
+            hold_spec = self.hold_spec
+            toggle_spec = self.toggle_spec
+        return (
+            hotkeys.format_hotkey(hold_spec, cur_lang),
+            hotkeys.format_hotkey(toggle_spec, cur_lang),
+        )
+
+    def apply_hotkey_settings(self, hold_spec, toggle_spec, hold_tap_ms, hold_release_debounce_ms):
+        """热重载内存中的双热键与防抖配置（须先通过合法性与冲突校验）。"""
+        hotkeys.validate_hotkey_pair(hold_spec, toggle_spec)
+        tap_ms, _ = hotkeys.clamp_debounce_ms(hold_tap_ms, hotkeys.DEFAULT_HOLD_TAP_MS)
+        grace_ms, _ = hotkeys.clamp_debounce_ms(
+            hold_release_debounce_ms, hotkeys.DEFAULT_HOLD_RELEASE_DEBOUNCE_MS
+        )
+        with self._state_lock:
+            self._cancel_hold_timer_locked()
+            self._hold_gen += 1
+            self.hold_spec = hold_spec
+            self.toggle_spec = toggle_spec
+            self.hold_tap_ms = tap_ms
+            self.hold_release_debounce_ms = grace_ms
+            self._hold_phys_down = False
+            self._hold_cancelled_until_up = False
+            self._hold_rearm_pending = False
+            self._phys_down_vks.clear()
+            self._grace_entered_at = 0.0
+            self._toggle_trigger_latched = False
+            if not self.active:
+                self._hold_state = _HOLD_IDLE
+
+    def start_hook(self):
+        """启动全局键盘钩子；失败时记录 Win32 错误码并弹托盘告警。"""
+        ok = bool(self.hook.start())
+        self.hook_started = ok
+        if not ok:
+            err = getattr(self.hook, "last_error", 0)
+            log("keyboard hook start failed (winerror=%s)" % err)
+            if self.notify:
+                self.notify(i18n.t("notify_hook_failed") % err)
+        return ok
+
+    def _cancel_hold_timer_locked(self):
+        timer = self._hold_timer
+        self._hold_timer = None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _start_hold_timer_locked(self, delay_ms, callback, gen):
+        self._cancel_hold_timer_locked()
+        timer = threading.Timer(max(delay_ms, 0) / 1000.0, callback, args=(gen,))
+        timer.daemon = True
+        self._hold_timer = timer
+        timer.start()
+
+    def _is_vk_down(self, vk):
+        try:
+            return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+        except Exception:
+            return False
+
+    def _active_modifiers(self):
+        mods = set()
+        for mvk in hotkeys.MOD_VKS:
+            if self._is_vk_down(mvk):
+                mods.add(mvk)
+        return frozenset(mods)
+
+    def _is_spec_vk_down_locked(self, spec, vk, exclude_vk=None):
+        """判断热键组成键 vk 是否处于物理按下态（须持 _state_lock 调用）。
+
+        Windows WH_KEYBOARD_LL 吞掉的按键不会置位 GetAsyncKeyState，因此被吞触发键
+        必须以钩子维护的 _phys_down_vks 为准；未吞键（单修饰键或组合修饰键）则用
+        GetAsyncKeyState 兜底（同时通过 exclude_vk 避开 WM_KEYUP 回调内键表更新滞后）。
+        """
+        if exclude_vk is not None and vk == exclude_vk:
+            return False
+        if spec.should_swallow() and vk == spec.trigger_vk:
+            return vk in self._phys_down_vks
+        return self._is_vk_down(vk)
+
+    def _is_hold_spec_pressed(self, exclude_vk=None):
+        with self._state_lock:
+            spec = self.hold_spec
+            return all(
+                self._is_spec_vk_down_locked(spec, vk, exclude_vk=exclude_vk)
+                for vk in spec.all_vks
+            )
+
+    def _any_hold_key_down_locked(self, exclude_vk=None):
+        spec = self.hold_spec
+        return any(
+            self._is_spec_vk_down_locked(spec, vk, exclude_vk=exclude_vk)
+            for vk in spec.all_vks
+        )
 
     def _ensure_action_worker(self):
         with self._state_lock:
@@ -719,6 +1025,11 @@ class Controller:
                         self._pending_mode = None
 
     def stop_worker(self):
+        with self._state_lock:
+            self._cancel_hold_timer_locked()
+            self._hold_gen += 1
+            self._phys_down_vks.clear()
+            self._capture_cb = None
         self._action_stop.set()
         self._action_q.put(None)
         with self._state_lock:
@@ -726,51 +1037,241 @@ class Controller:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=1.0)
 
-    # ---------- 键盘钩子 ----------
+    # ---------- 键盘钩子与五态防抖机 ----------
+
+    def _on_hold_arm_timeout(self, gen):
+        should_start = False
+        with self._state_lock:
+            if (
+                self._hold_state != _HOLD_ARMING
+                or self._hold_gen != gen
+                or not self._hold_phys_down
+                or self._hold_cancelled_until_up
+            ):
+                return
+            self._hold_timer = None
+            if self.active or self._pending_mode is not None:
+                self._hold_state = _HOLD_IDLE
+                return
+            self._hold_state = _HOLD_RECORDING
+            self._pending_mode = "hold"
+            should_start = True
+        if should_start:
+            self._post_action("start", "hold", True)
+
+    def _on_hold_grace_timeout(self, gen):
+        should_finish = False
+        with self._state_lock:
+            if self._hold_state != _HOLD_RELEASE_GRACE or self._hold_gen != gen:
+                return
+            self._hold_timer = None
+            should_finish = (
+                (self.active and self.hold and not self.finishing)
+                or self._pending_mode == "hold"
+            )
+            self._hold_state = _HOLD_FINISHING if should_finish else _HOLD_IDLE
+        if should_finish:
+            self._post_action("finish", False)
+
+    def _handle_hold_release_locked(self):
+        """统一按住模式松手入口（由 _on_up 与 _monitor_hold_release 共用）。返回待投递动作或 None。"""
+        if self._hold_state == _HOLD_ARMING:
+            self._cancel_hold_timer_locked()
+            self._hold_gen += 1
+            self._hold_state = _HOLD_IDLE
+            return None
+        if self._hold_state == _HOLD_RECORDING:
+            if self.hold_release_debounce_ms <= 0:
+                self._cancel_hold_timer_locked()
+                self._hold_gen += 1
+                self._hold_state = _HOLD_FINISHING
+                return ("finish", False)
+            self._hold_gen += 1
+            gen = self._hold_gen
+            self._hold_state = _HOLD_RELEASE_GRACE
+            self._grace_entered_at = time.monotonic()
+            self._start_hold_timer_locked(
+                self.hold_release_debounce_ms, self._on_hold_grace_timeout, gen
+            )
+            return None
+        if self._hold_state == _HOLD_IDLE and (
+            (self.active and self.hold and not self.finishing)
+            or self._pending_mode == "hold"
+        ):
+            if self.hold_release_debounce_ms <= 0:
+                self._hold_state = _HOLD_FINISHING
+                return ("finish", False)
+            self._hold_gen += 1
+            gen = self._hold_gen
+            self._hold_state = _HOLD_RELEASE_GRACE
+            self._grace_entered_at = time.monotonic()
+            self._start_hold_timer_locked(
+                self.hold_release_debounce_ms, self._on_hold_grace_timeout, gen
+            )
+        return None
 
     def _on_down(self, vk, injected):
-        dprint(f"[hook] down vk={vk:#x}")
-        if vk == VK_RCONTROL:
-            with self._state_lock:
-                can_start = not self.active and self._pending_mode is None
-                if can_start:
-                    self._pending_mode = "hold"
-            if can_start:
-                self._post_action("start", "hold", True)
+        if injected:
             return False
-        if vk == VK_SPACE and (user32.GetAsyncKeyState(VK_LCONTROL) & 0x8000):
-            now = time.time()
-            action = None
-            with self._state_lock:
-                if now - self.last_toggle > 0.35:
-                    self.last_toggle = now
+        dprint(f"[hook] down vk={vk:#x}")
+        active_mods = self._active_modifiers()
+
+        # 录键态：暂停全部录音与取消触发，仅封送物理按键给设置窗
+        with self._state_lock:
+            cap_cb = self._capture_cb
+        if cap_cb is not None:
+            try:
+                cap_cb("down", vk, active_mods)
+            except Exception:
+                pass
+            return vk not in hotkeys.MOD_VKS
+
+        action = None
+        swallow = False
+        with self._state_lock:
+            self._phys_down_vks.add(vk)
+            hold_spec = self.hold_spec
+            toggle_spec = self.toggle_spec
+
+            # ① Esc 全局最高优先级：任意非空闲态立即取消全部定时并同步取消；
+            # 仅当按住热键此刻仍物理按着时才置锁存，避免宽限/收尾期（键已抬起）误锁下一次全新按住
+            if vk == VK_ESCAPE:
+                has_session = (
+                    self.active
+                    or self._pending_mode is not None
+                    or self._hold_state != _HOLD_IDLE
+                )
+                if has_session:
+                    self._cancel_hold_timer_locked()
+                    self._hold_gen += 1
+                    any_hold_down = self._hold_phys_down or bool(
+                        self._phys_down_vks & hold_spec.all_vks
+                    )
+                    if any_hold_down:
+                        self._hold_cancelled_until_up = True
+                    self._hold_rearm_pending = False
+                    was_live = self.active or self._pending_mode is not None
+                    self._hold_state = _HOLD_IDLE
+                    if was_live:
+                        action = ("finish", True)
+                    swallow = True
+
+            # ② 单修饰按住热键在 ARMING 期内叠按其他任意键（如右 Ctrl+C）：撤回起录并原样透传
+            if (
+                not swallow
+                and self._hold_state == _HOLD_ARMING
+                and hold_spec.is_single_mod
+                and vk != hold_spec.trigger_vk
+            ):
+                self._cancel_hold_timer_locked()
+                self._hold_gen += 1
+                self._hold_state = _HOLD_IDLE
+                self._hold_cancelled_until_up = True
+                self._hold_rearm_pending = False
+
+            # ③ 按住说话热键匹配（含 RELEASE_GRACE 宽限内续录与 FINISHING 快速双击意向）
+            if not swallow and (
+                hold_spec.matches_down(vk, active_mods)
+                or (
+                    self._hold_state == _HOLD_RELEASE_GRACE
+                    and hold_spec.matches_repress_down(
+                        vk,
+                        active_mods,
+                        lambda k: self._is_spec_vk_down_locked(hold_spec, k),
+                    )
+                )
+            ):
+                # 绝不吞任何修饰键，仅在触发键自身被配置为吞键时返回 True
+                swallow = (
+                    hold_spec.should_swallow()
+                    and vk == hold_spec.trigger_vk
+                    and vk not in hotkeys.MOD_VKS
+                )
+                if self._hold_cancelled_until_up:
+                    pass
+                elif self._hold_state == _HOLD_RELEASE_GRACE:
+                    self._cancel_hold_timer_locked()
+                    self._hold_gen += 1
+                    self._hold_phys_down = True
+                    self._hold_state = _HOLD_RECORDING
+                elif self._hold_phys_down:
+                    pass
+                elif self.active and self.finishing:
+                    self._hold_phys_down = True
+                    self._hold_rearm_pending = True
+                elif (
+                    self._hold_state == _HOLD_IDLE
+                    and not self.active
+                    and self._pending_mode is None
+                ):
+                    self._hold_phys_down = True
+                    self._hold_gen += 1
+                    gen = self._hold_gen
+                    if self.hold_tap_ms <= 0:
+                        self._hold_state = _HOLD_RECORDING
+                        self._pending_mode = "hold"
+                        action = ("start", "hold", True)
+                    else:
+                        self._hold_state = _HOLD_ARMING
+                        self._start_hold_timer_locked(
+                            self.hold_tap_ms, self._on_hold_arm_timeout, gen
+                        )
+
+            # ④ 持续模式切换热键（精确修饰键集合匹配 + 抬起锁存，仅真正消费时吞键）
+            elif not swallow and toggle_spec.matches_down(vk, active_mods):
+                if self._toggle_trigger_latched:
+                    swallow = True
+                else:
                     if self.active and not self.hold and not self.finishing:
+                        self._toggle_trigger_latched = True
                         action = ("finish", False)
-                    elif not self.active and self._pending_mode is None:
+                        swallow = True
+                    elif (
+                        not self.active
+                        and self._pending_mode is None
+                        and self._hold_state == _HOLD_IDLE
+                    ):
+                        self._toggle_trigger_latched = True
                         self._pending_mode = "cont"
                         action = ("start", "cont", True)
-            if action is not None:
-                self._post_action(*action)
-            return True
-        if vk == VK_ESCAPE:
-            with self._state_lock:
-                should_cancel = self.active or self._pending_mode is not None
-            if should_cancel:
-                self._post_action("finish", True)
-                return True
-        return False
+                        swallow = True
+
+        if action is not None:
+            self._post_action(*action)
+        return swallow
 
     def _on_up(self, vk, injected):
-        dprint(f"[hook] up vk={vk:#x}")
-        if vk == VK_RCONTROL:
-            with self._state_lock:
-                should_finish = (
-                    (self.active and self.hold and not self.finishing)
-                    or self._pending_mode == "hold"
-                )
-            if should_finish:
-                self._post_action("finish", False)
+        if injected:
             return False
+        dprint(f"[hook] up vk={vk:#x}")
+
+        with self._state_lock:
+            self._phys_down_vks.discard(vk)
+            cap_cb = self._capture_cb
+        if cap_cb is not None:
+            try:
+                cap_cb("up", vk, self._active_modifiers())
+            except Exception:
+                pass
+            return False
+
+        action = None
+        with self._state_lock:
+            if vk == self.toggle_spec.trigger_vk:
+                self._toggle_trigger_latched = False
+
+            if vk in self.hold_spec.all_vks:
+                self._hold_phys_down = False
+                self._hold_rearm_pending = False
+                if self._hold_cancelled_until_up:
+                    # 排除正在抬起的 vk 自身，避开 WH_KEYBOARD_LL WM_KEYUP 内 GetAsyncKeyState 滞后
+                    if not self._any_hold_key_down_locked(exclude_vk=vk):
+                        self._hold_cancelled_until_up = False
+                else:
+                    action = self._handle_hold_release_locked()
+
+        if action is not None:
+            self._post_action(*action)
         return False
 
     # ---------- 会话控制 ----------
@@ -779,11 +1280,18 @@ class Controller:
         dprint(f"[ctrl] start mode={mode}")
         with self._state_lock:
             if self.active or self.engine is None:
+                if mode == "hold" and not self.active:
+                    self._cancel_hold_timer_locked()
+                    self._hold_state = _HOLD_IDLE
                 return
             self._session_id += 1
             sid = self._session_id
             pipe = Pipeline(self.engine, self.ui_q, session_id=sid)
         if not pipe.start(mode, use_audio=use_audio):
+            with self._state_lock:
+                if mode == "hold" and self._session_id == sid and not self.active:
+                    self._cancel_hold_timer_locked()
+                    self._hold_state = _HOLD_IDLE
             return
         with self._state_lock:
             if self.active or self._session_id != sid:
@@ -796,9 +1304,12 @@ class Controller:
             self.committed = ""
             self.live = ""
             self.last_seg = 0
+            self._live_seg = 0
+            if mode == "hold" and self._hold_state == _HOLD_IDLE:
+                self._hold_state = _HOLD_RECORDING
         self._set_recording(True)
         self.ui_q.put(("session", sid, ("show_ui", mode)))
-        if mode == "hold":
+        if mode == "hold" and use_audio:
             self.monitor_thread = threading.Thread(
                 target=self._monitor_hold_release, args=(sid,), daemon=True
             )
@@ -811,28 +1322,66 @@ class Controller:
                 and self._session_id == sid
             )
 
-    def _monitor_hold_release(self, sid):
-        deadline = time.time() + 2.0
-        while self._is_hold_session_running(sid):
-            if user32.GetAsyncKeyState(VK_RCONTROL) & 0x8000:
-                break
-            if time.time() > deadline:
+    def _on_monitor_release(self, sid):
+        action = None
+        with self._state_lock:
+            if (
+                not self.active
+                or not self.hold
+                or self.finishing
+                or self._session_id != sid
+            ):
                 return
-            time.sleep(0.01)
+            if self._hold_state == _HOLD_RECORDING:
+                self._hold_phys_down = False
+                action = self._handle_hold_release_locked()
+        if action is not None:
+            self._post_action(*action)
+
+    def _on_monitor_repress(self, sid):
+        with self._state_lock:
+            if (
+                not self.active
+                or not self.hold
+                or self.finishing
+                or self._session_id != sid
+                or self._hold_cancelled_until_up
+            ):
+                return
+            if self._hold_state == _HOLD_RELEASE_GRACE:
+                # 刚入宽限前 30ms 内跳过监控回弹，避开 WM_KEYUP 尚未返回前 GetAsyncKeyState 瞬时滞后
+                if time.monotonic() - self._grace_entered_at < 0.03:
+                    return
+                self._cancel_hold_timer_locked()
+                self._hold_gen += 1
+                self._hold_phys_down = True
+                self._hold_state = _HOLD_RECORDING
+
+    def _monitor_hold_release(self, sid):
+        """真机兜底监控线程：检测到抬起后统一走 RELEASE_GRACE，并存活至会话进入 FINISHING 或结束。"""
+        time.sleep(0.05)
         while self._is_hold_session_running(sid):
-            pressed = user32.GetAsyncKeyState(VK_RCONTROL) & 0x8000
+            pressed = self._is_hold_spec_pressed()
             if not pressed:
-                self._post_action("finish", False)
-                break
+                self._on_monitor_release(sid)
+            else:
+                self._on_monitor_repress(sid)
             time.sleep(0.01)
 
     def finish(self, cancel=False):
         with self._state_lock:
             if not self.active or self.pipe is None:
+                if cancel and self._hold_state != _HOLD_IDLE:
+                    self._cancel_hold_timer_locked()
+                    self._hold_gen += 1
+                    self._hold_state = _HOLD_IDLE
                 return
             pipe = self.pipe
             sid = self._session_id
             if cancel:
+                self._cancel_hold_timer_locked()
+                self._hold_gen += 1
+                self._hold_state = _HOLD_IDLE
                 self.active = False
                 self.hold = False
                 self.finishing = False
@@ -840,7 +1389,10 @@ class Controller:
             else:
                 if self.finishing:
                     return
+                self._cancel_hold_timer_locked()
                 self.finishing = True
+                if self.hold:
+                    self._hold_state = _HOLD_FINISHING
         if cancel:
             pipe.finish(cancel=True)
         else:
@@ -849,18 +1401,37 @@ class Controller:
 
     # ---------- 事件处理 ----------
 
-    def _reset_session_ui(self, expected_sid=None):
-        """收尾复位当前会话状态与浮窗；若新会话已切换则跳过，避免误清活跃会话。"""
+    def _reset_session_ui(self, expected_sid=None, defer_rearm=False):
+        """收尾复位当前会话状态与浮窗；若新会话已切换则跳过，避免误清活跃会话。
+
+        defer_rearm=True 时返回是否需要续录（由调用方在 type_text 完成后再投递 start，
+        避免新会话浮窗与上一段 Ctrl+V 粘贴并发重叠）。
+        """
+        rearm = False
         with self._state_lock:
             if expected_sid is not None and self._session_id != expected_sid:
                 return False
+            self._cancel_hold_timer_locked()
             self.active = False
             self.hold = False
             self.finishing = False
             self.committed = ""
             self.live = ""
             self.last_seg = 0
+            self._live_seg = 0
             self.pipe = None
+            if (
+                self._hold_rearm_pending
+                and self._hold_phys_down
+                and not self._hold_cancelled_until_up
+                and self._pending_mode is None
+            ):
+                self._hold_rearm_pending = False
+                self._hold_state = _HOLD_RECORDING
+                self._pending_mode = "hold"
+                rearm = True
+            elif self._hold_state in (_HOLD_RECORDING, _HOLD_RELEASE_GRACE, _HOLD_FINISHING):
+                self._hold_state = _HOLD_IDLE
         try:
             self.overlay.hide()
         except Exception:
@@ -869,12 +1440,28 @@ class Controller:
             self._set_recording(False)
         except Exception:
             pass
-        return True
+        if rearm and not defer_rearm:
+            self._post_action("start", "hold", True)
+        return rearm if defer_rearm else True
+
+    def _schedule_poll(self):
+        if self.exit_requested or self._poll_scheduled:
+            return
+        self._poll_scheduled = True
+        try:
+            self.overlay.root.after(40, self.poll)
+        except Exception:
+            self._poll_scheduled = False
 
     def poll(self):
+        self._poll_scheduled = False
         try:
             while True:
                 ev = self.ui_q.get_nowait()
+                ev_kind = ev[0] if ev else None
+                if ev_kind in _MODAL_EVENTS:
+                    # 模态弹窗会进入嵌套 wait_window 事件循环；提前续约 poll 避免队列冻结
+                    self._schedule_poll()
                 try:
                     self._handle(ev)
                 except Exception as exc:
@@ -887,14 +1474,18 @@ class Controller:
                     log("ui event handler failed (%r): %s" % (inner_kind, exc))
                     if inner_kind in ("finish", "error"):
                         self._reset_session_ui(expected_sid=ev_sid)
+                if ev_kind in _MODAL_EVENTS:
+                    break
         except queue.Empty:
             pass
         finally:
-            if not self.exit_requested:
-                try:
-                    self.overlay.root.after(40, self.poll)
-                except Exception:
-                    pass
+            self._schedule_poll()
+
+    def _listening_status_text(self, mode):
+        hold_lbl, toggle_lbl = self.hotkey_labels()
+        if mode == "hold":
+            return i18n.t("status_listening_hold", hold=hold_lbl)
+        return i18n.t("status_listening_cont", toggle=toggle_lbl)
 
     def _handle(self, ev):
         kind = ev[0]
@@ -913,16 +1504,27 @@ class Controller:
         if kind == "show_ui":
             mode = ev[1]
             self.overlay.show(mode)
-            if mode == "hold":
-                self.overlay.set_status(i18n.t("status_listening_hold"))
-            else:
-                self.overlay.set_status(i18n.t("status_listening_cont"))
+            self.overlay.set_status(self._listening_status_text(mode))
             self.overlay.set_text("", "")
+        elif kind == "refresh_status_lang":
+            with self._state_lock:
+                is_active = self.active
+                is_hold = self.hold
+                is_finishing = self.finishing
+            if is_active and getattr(self.overlay, "is_visible", lambda: False)():
+                if is_finishing:
+                    self.overlay.set_status(i18n.t("status_recognizing"))
+                else:
+                    self.overlay.set_status(self._listening_status_text("hold" if is_hold else "cont"))
         elif kind == "status":
             self.overlay.set_status(ev[1])
         elif kind == "live":
             _, seg_id, text = ev
-            if seg_id >= self.last_seg:
+            if seg_id > self.last_seg:
+                # 防止新段刚开口时的空串预览提前闪空上一段尚未定稿的预览文字
+                if not text and self.live and self._live_seg > self.last_seg and seg_id > self._live_seg:
+                    return
+                self._live_seg = seg_id
                 self.live = text
                 self.overlay.set_text(self.committed, self.live)
         elif kind == "commit":
@@ -930,17 +1532,32 @@ class Controller:
             if seg_id > self.last_seg:
                 self.last_seg = seg_id
                 self.committed += text
-                self.live = ""
-                self.overlay.set_text(self.committed, "")
+                if self._live_seg <= seg_id:
+                    self.live = ""
+                    self._live_seg = 0
+                self.overlay.set_text(self.committed, self.live)
         elif kind == "error":
             with self._state_lock:
                 if ev_sid is not None and self._session_id != ev_sid:
                     return
                 err_sid = ev_sid if ev_sid is not None else self._session_id
+                self._cancel_hold_timer_locked()
+                self._hold_state = _HOLD_IDLE
                 self.active = False
                 self.hold = False
                 self.finishing = False
                 self.pipe = None
+            was_visible = getattr(self.overlay, "is_visible", lambda: True)()
+            if not was_visible:
+                try:
+                    self.overlay.show("error")
+                except Exception:
+                    pass
+                if self.notify:
+                    try:
+                        self.notify(ev[1])
+                    except Exception:
+                        pass
             self.overlay.set_status(i18n.t("status_error_prefix") + ev[1])
             self.overlay.set_text("", "")
 
@@ -948,30 +1565,59 @@ class Controller:
                 with self._state_lock:
                     same = self._session_id == err_sid and not self.active
                 if same:
-                    self.overlay.hide()
+                    try:
+                        self.overlay.hide()
+                    except Exception:
+                        pass
 
             self.overlay.root.after(2500, _hide_if_same)
             self._set_recording(False)
         elif kind == "finish":
             cancel = ev[1]
             text = "" if cancel else (self.committed + self.live)
+            # 先隐藏浮窗复位状态，再发送 Ctrl+V，杜绝浮窗截留粘贴键；
+            # 若存在快速双击续录意向，须等粘贴完成后再起录避免与 Ctrl+V 并发
+            should_rearm = self._reset_session_ui(expected_sid=ev_sid, defer_rearm=True)
             try:
                 if text:
-                    type_text(text)
+                    if not type_text(text) and self.notify:
+                        self.notify(i18n.t("notify_paste_failed"))
                 if self.on_finish is not None:
                     cb = self.on_finish
                     self.on_finish = None
                     cb(text)
             finally:
-                self._reset_session_ui(expected_sid=ev_sid)
+                if should_rearm:
+                    do_start = False
+                    with self._state_lock:
+                        if (
+                            self._hold_phys_down
+                            and self._hold_state in (_HOLD_RECORDING, _HOLD_RELEASE_GRACE)
+                            and self._pending_mode == "hold"
+                            and not self._hold_cancelled_until_up
+                        ):
+                            do_start = True
+                        else:
+                            if self._pending_mode == "hold":
+                                self._pending_mode = None
+                            if not self.active:
+                                self._hold_state = _HOLD_IDLE
+                    if do_start:
+                        self._post_action("start", "hold", True)
         elif kind == "choose_model":
             self._choose_model_dir()
+        elif kind == "open_hotkeys":
+            self._open_hotkeys_dialog()
+        elif kind == "hotkey_capture":
+            handler = self._hotkeys_capture_handler
+            if handler is not None:
+                handler(ev[1], ev[2], ev[3])
         elif kind == "rebuild_tray":
-            if self.tray is not None:
+            if self.tray is not None and hasattr(self.tray, "refresh"):
                 self.tray.refresh()
         elif kind == "update_found":
             # 状态已由 check_update 发布；这里只需重建菜单让"下载并更新"亮起来。
-            if self.tray is not None:
+            if self.tray is not None and hasattr(self.tray, "refresh"):
                 self.tray.refresh()
             self.notify(i18n.t("update_new") % (ev[1], VERSION))
         elif kind == "update_status":
@@ -981,7 +1627,7 @@ class Controller:
         elif kind == "update_message":
             self.notify(ev[1])
         elif kind == "update_checked":
-            if self.tray is not None:
+            if self.tray is not None and hasattr(self.tray, "refresh"):
                 self.tray.refresh()
         elif kind == "help":
             self._show_help_dialog()
@@ -1047,6 +1693,7 @@ class Controller:
                 self._update_in_progress = False
 
     def _show_help_dialog(self):
+        hold_lbl, toggle_lbl = self.hotkey_labels()
         top = tk.Toplevel(self.overlay.root)
         top.title(i18n.t("help_title"))
         top.geometry("660x520")
@@ -1054,13 +1701,354 @@ class Controller:
         txt = tk.Text(top, wrap="word", font=("Microsoft YaHei", 10),
                       bd=0, highlightthickness=0, insertwidth=0)
         txt.pack(fill="both", expand=True, padx=10, pady=(10, 4))
-        txt.insert("1.0", i18n.t("help_body"))
+        txt.insert("1.0", i18n.t("help_body", hold=hold_lbl, toggle=toggle_lbl))
         txt.config(state="disabled")
         top.update_idletasks()
         sw, sh = top.winfo_screenwidth(), top.winfo_screenheight()
         top.geometry("+%d+%d" % ((sw - 660) // 2, max(40, (sh - 520) // 3)))
         btn = tk.Button(top, text=i18n.t("help_close"), command=top.destroy, width=12)
         btn.pack(pady=(0, 10))
+
+    def _open_hotkeys_dialog(self):
+        """单实例「快捷键设置…」弹窗：支持录键期防自激、合法与冲突校验、毫秒微调与热生效。"""
+        with self._state_lock:
+            busy = (
+                self.active
+                or self._pending_mode is not None
+                or self._hold_state != _HOLD_IDLE
+            )
+        if busy:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_recording"))
+            return
+
+        existing = self._hotkeys_win
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except Exception:
+                pass
+            self._hotkeys_win = None
+
+        win = tk.Toplevel(self.overlay.root)
+        win.title(i18n.t("hotkeys_title"))
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        self._hotkeys_win = win
+
+        lang = i18n.current_lang()
+        draft = {
+            "hold": self.hold_spec,
+            "toggle": self.toggle_spec,
+            "capturing": None,
+            "pending_mod": None,
+            "other_pressed": False,
+        }
+
+        hint_lbl = tk.Label(
+            win,
+            text=i18n.t("hotkeys_hint"),
+            font=("Microsoft YaHei", 9),
+            fg="#5F6B76",
+            justify="left",
+            anchor="w",
+        )
+        hint_lbl.pack(fill="x", padx=16, pady=(12, 8))
+
+        form = tk.Frame(win)
+        form.pack(fill="x", padx=16, pady=4)
+
+        hold_var = tk.StringVar(value=hotkeys.format_hotkey(draft["hold"], lang))
+        toggle_var = tk.StringVar(value=hotkeys.format_hotkey(draft["toggle"], lang))
+        tap_var = tk.StringVar(value=str(self.hold_tap_ms))
+        grace_var = tk.StringVar(value=str(self.hold_release_debounce_ms))
+        err_var = tk.StringVar(value="")
+
+        def _set_msg(text, is_error=True):
+            err_var.set(text)
+            try:
+                err_lbl.config(fg="#C0392B" if is_error else "#5F6B76")
+            except Exception:
+                pass
+
+        def _stop_capture(restore_text=True):
+            role = draft["capturing"]
+            draft["capturing"] = None
+            draft["pending_mod"] = None
+            draft["other_pressed"] = False
+            with self._state_lock:
+                self._capture_cb = None
+            self._hotkeys_capture_handler = None
+            if restore_text and role is not None:
+                if role == "hold":
+                    hold_var.set(hotkeys.format_hotkey(draft["hold"], lang))
+                else:
+                    toggle_var.set(hotkeys.format_hotkey(draft["toggle"], lang))
+
+        def _handle_capture(ev_kind, vk, active_mods):
+            role = draft["capturing"]
+            if role is None:
+                return
+            var = hold_var if role == "hold" else toggle_var
+            if ev_kind == "down":
+                if vk == hotkeys.VK_ESCAPE:
+                    _stop_capture(restore_text=True)
+                    # 无修饰单按 Esc 正常取消录键不报红字；带修饰尝试绑定 Esc 组合时提示保留键
+                    if active_mods:
+                        _set_msg(i18n.t("hotkeys_err_esc"), is_error=True)
+                    else:
+                        _set_msg("", is_error=False)
+                    return
+                if vk in hotkeys.MOD_VKS:
+                    if (
+                        draft["pending_mod"] == vk
+                        and not draft["other_pressed"]
+                        and not (active_mods - {vk})
+                    ):
+                        # 按住单修饰键超过系统重复延迟时的自动重复按下，保持单修饰待提交态
+                        var.set(hotkeys.format_mods_preview(active_mods | {vk}, lang))
+                        return
+                    if draft["pending_mod"] is None and not (active_mods - {vk}):
+                        draft["pending_mod"] = vk
+                        draft["other_pressed"] = False
+                    else:
+                        draft["other_pressed"] = True
+                    var.set(hotkeys.format_mods_preview(active_mods | {vk}, lang))
+                    return
+                draft["other_pressed"] = True
+                draft["pending_mod"] = None
+                try:
+                    spec = hotkeys.build_hotkey_spec(active_mods, vk, role=role)
+                except hotkeys.HotkeyError as exc:
+                    _stop_capture(restore_text=True)
+                    _set_msg(i18n.t(exc.i18n_key), is_error=True)
+                    return
+                draft[role] = spec
+                _stop_capture(restore_text=False)
+                var.set(hotkeys.format_hotkey(spec, lang))
+                _set_msg("", is_error=False)
+            elif ev_kind == "up":
+                if (
+                    draft["pending_mod"] is not None
+                    and vk == draft["pending_mod"]
+                    and not draft["other_pressed"]
+                ):
+                    draft["pending_mod"] = None
+                    try:
+                        spec = hotkeys.build_hotkey_spec(frozenset(), vk, role=role)
+                    except hotkeys.HotkeyError as exc:
+                        _stop_capture(restore_text=True)
+                        _set_msg(i18n.t(exc.i18n_key), is_error=True)
+                        return
+                    draft[role] = spec
+                    _stop_capture(restore_text=False)
+                    var.set(hotkeys.format_hotkey(spec, lang))
+                    _set_msg("", is_error=False)
+                elif vk in hotkeys.MOD_VKS:
+                    rem = active_mods - {vk}
+                    var.set(
+                        hotkeys.format_mods_preview(rem, lang)
+                        if rem
+                        else i18n.t("hotkeys_capturing")
+                    )
+
+        def _begin_capture(role):
+            _stop_capture(restore_text=True)
+            _set_msg("", is_error=False)
+            draft["capturing"] = role
+            draft["pending_mod"] = None
+            draft["other_pressed"] = False
+            (hold_var if role == "hold" else toggle_var).set(i18n.t("hotkeys_capturing"))
+            self._hotkeys_capture_handler = _handle_capture
+            with self._state_lock:
+                self._capture_cb = lambda k, v, m: self.ui_q.put(("hotkey_capture", k, v, m))
+
+        tk.Label(form, text=i18n.t("hotkeys_hold_label"), font=("Microsoft YaHei", 10),
+                 anchor="w").grid(row=0, column=0, sticky="w", pady=5)
+        hold_btn = tk.Button(
+            form, textvariable=hold_var, width=24, relief="sunken", bg="#FFFFFF",
+            font=("Microsoft YaHei", 10), command=lambda: _begin_capture("hold"),
+        )
+        hold_btn.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=5)
+
+        tk.Label(form, text=i18n.t("hotkeys_toggle_label"), font=("Microsoft YaHei", 10),
+                 anchor="w").grid(row=1, column=0, sticky="w", pady=5)
+        toggle_btn = tk.Button(
+            form, textvariable=toggle_var, width=24, relief="sunken", bg="#FFFFFF",
+            font=("Microsoft YaHei", 10), command=lambda: _begin_capture("toggle"),
+        )
+        toggle_btn.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=5)
+
+        tk.Label(form, text=i18n.t("hotkeys_tap_label"), font=("Microsoft YaHei", 10),
+                 anchor="w").grid(row=2, column=0, sticky="w", pady=5)
+        tap_entry = tk.Entry(form, textvariable=tap_var, width=10, font=("Microsoft YaHei", 10))
+        tap_entry.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=5)
+
+        tk.Label(form, text=i18n.t("hotkeys_grace_label"), font=("Microsoft YaHei", 10),
+                 anchor="w").grid(row=3, column=0, sticky="w", pady=5)
+        grace_entry = tk.Entry(form, textvariable=grace_var, width=10, font=("Microsoft YaHei", 10))
+        grace_entry.grid(row=3, column=1, sticky="w", padx=(8, 0), pady=5)
+
+        # 点击或聚焦同一弹窗内的毫秒输入框时立即退出录键态，避免输入数字被全局钩子吞掉
+        for _entry in (tap_entry, grace_entry):
+            _entry.bind("<FocusIn>", lambda _ev: _stop_capture(restore_text=True))
+            _entry.bind("<Button-1>", lambda _ev: _stop_capture(restore_text=True))
+
+        err_lbl = tk.Label(
+            win, textvariable=err_var, fg="#C0392B",
+            font=("Microsoft YaHei", 9), justify="left", anchor="w", wraplength=430,
+        )
+        err_lbl.pack(fill="x", padx=16, pady=(4, 6))
+
+        def _parse_strict_ms(text):
+            raw = text.strip()
+            if not raw or not raw.isdigit():
+                return None
+            val = int(raw)
+            if val < hotkeys.MIN_DEBOUNCE_MS or val > hotkeys.MAX_DEBOUNCE_MS:
+                return None
+            return val
+
+        def _reset_defaults():
+            _stop_capture(restore_text=False)
+            draft["hold"] = hotkeys.parse_hotkey(hotkeys.DEFAULT_HOLD_HOTKEY, role="hold")
+            draft["toggle"] = hotkeys.parse_hotkey(hotkeys.DEFAULT_TOGGLE_HOTKEY, role="toggle")
+            hold_var.set(hotkeys.format_hotkey(draft["hold"], lang))
+            toggle_var.set(hotkeys.format_hotkey(draft["toggle"], lang))
+            tap_var.set(str(hotkeys.DEFAULT_HOLD_TAP_MS))
+            grace_var.set(str(hotkeys.DEFAULT_HOLD_RELEASE_DEBOUNCE_MS))
+            _set_msg(i18n.t("hotkeys_reset_hint"), is_error=False)
+
+        def _close():
+            _stop_capture(restore_text=False)
+            self._hotkeys_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        def _save():
+            _stop_capture(restore_text=True)
+            with self._state_lock:
+                still_busy = (
+                    self.active
+                    or self._pending_mode is not None
+                    or self._hold_state != _HOLD_IDLE
+                )
+            if still_busy:
+                _set_msg(i18n.t("notify_busy_recording"), is_error=True)
+                return
+            tap_ms = _parse_strict_ms(tap_var.get())
+            grace_ms = _parse_strict_ms(grace_var.get())
+            if tap_ms is None or grace_ms is None:
+                _set_msg(i18n.t("hotkeys_err_ms_range"), is_error=True)
+                return
+            try:
+                hotkeys.validate_hotkey_pair(draft["hold"], draft["toggle"])
+            except hotkeys.HotkeyError as exc:
+                _set_msg(i18n.t(exc.i18n_key), is_error=True)
+                return
+            try:
+                save_config_dict({
+                    "hotkey_hold": draft["hold"].canonical,
+                    "hotkey_toggle": draft["toggle"].canonical,
+                    "hold_tap_ms": tap_ms,
+                    "hold_release_debounce_ms": grace_ms,
+                })
+            except Exception as exc:
+                log("save hotkeys failed: %s" % exc)
+                _set_msg(i18n.t("hotkeys_save_failed") % exc, is_error=True)
+                return
+            self.apply_hotkey_settings(draft["hold"], draft["toggle"], tap_ms, grace_ms)
+            hold_lbl, toggle_lbl = self.hotkey_labels()
+            _close()
+            if self.notify:
+                self.notify(i18n.t("hotkeys_saved", hold=hold_lbl, toggle=toggle_lbl))
+
+        def _on_escape(_ev=None):
+            if draft["capturing"] is not None:
+                _stop_capture(restore_text=True)
+                _set_msg("", is_error=False)
+                return "break"
+            _close()
+            return "break"
+
+        def _on_focus_out(_ev=None):
+            if draft["capturing"] is None:
+                return
+
+            def _check_lost():
+                try:
+                    if not win.winfo_exists():
+                        _stop_capture(restore_text=False)
+                        return
+                    focused = win.focus_get()
+                    if focused is None or focused.winfo_toplevel() is not win:
+                        _stop_capture(restore_text=True)
+                except Exception:
+                    _stop_capture(restore_text=False)
+
+            try:
+                win.after_idle(_check_lost)
+            except Exception:
+                _stop_capture(restore_text=False)
+
+        btn_bar = tk.Frame(win)
+        btn_bar.pack(fill="x", padx=16, pady=(4, 14))
+        reset_btn = tk.Button(btn_bar, text=i18n.t("hotkeys_reset"), command=_reset_defaults, width=11)
+        reset_btn.pack(side="left")
+        cancel_btn = tk.Button(btn_bar, text=i18n.t("hotkeys_cancel"), command=_close, width=9)
+        cancel_btn.pack(side="right")
+        save_btn = tk.Button(btn_bar, text=i18n.t("hotkeys_save"), command=_save, width=9)
+        save_btn.pack(side="right", padx=(0, 8))
+        for _b in (reset_btn, cancel_btn, save_btn):
+            _b.bind("<FocusIn>", lambda _ev: _stop_capture(restore_text=True))
+
+        def _on_tk_key(ev_kind, ev):
+            if draft["capturing"] is None or self.hook_started:
+                return None
+            vk = hotkeys.tk_event_to_vk(getattr(ev, "keysym", ""), getattr(ev, "keycode", 0))
+            if vk:
+                _handle_capture(ev_kind, vk, self._active_modifiers())
+            return "break"
+
+        for _cap_w in (win, hold_btn, toggle_btn):
+            _cap_w.bind("<KeyPress>", lambda ev: _on_tk_key("down", ev))
+            _cap_w.bind("<KeyRelease>", lambda ev: _on_tk_key("up", ev))
+        win.bind("<Escape>", _on_escape)
+        win.bind("<FocusOut>", _on_focus_out)
+        win.protocol("WM_DELETE_WINDOW", _close)
+        win.bind("<Destroy>", lambda ev: _stop_capture(restore_text=False) if ev.widget is win else None)
+
+        # 暴露内部钩子便于无头自动化测试
+        win._hotkeys_state = {
+            "draft": draft,
+            "hold_var": hold_var,
+            "toggle_var": toggle_var,
+            "tap_var": tap_var,
+            "grace_var": grace_var,
+            "err_var": err_var,
+            "tap_entry": tap_entry,
+            "grace_entry": grace_entry,
+            "begin_capture": _begin_capture,
+            "stop_capture": _stop_capture,
+            "handle_capture": _handle_capture,
+            "reset_defaults": _reset_defaults,
+            "save": _save,
+            "close": _close,
+        }
+
+        win.update_idletasks()
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        ww, wh = win.winfo_reqwidth(), win.winfo_reqheight()
+        win.geometry("+%d+%d" % ((sw - ww) // 2, max(40, (sh - wh) // 3)))
+        try:
+            win.focus_force()
+        except Exception:
+            pass
 
     def _active_models_dir(self):
         """优先派生自当前生效模型目录的父目录，不存在时回退 RUN_DIR / asr-modules。"""
@@ -1213,83 +2201,104 @@ class Controller:
         `return result or None` 因此**恒为 dict**——取消不会被误当成「链路不可用」，
         这正是三态能分开的前提。（该 docstring 与实现不符，已上报模板侧。）
         """
-        cfg = load_config_dict()
-        checked = bool(cfg.get("quit_apply_update", True))
-
-        def _persist(value):
-            c = load_config_dict()
-            c["quit_apply_update"] = bool(value)
-            save_config_dict(c)
-
-        # 本函数由 ui_q 的 "quit_confirm" 事件在 Tk 线程上派发（见 poll），所以
-        # confirm_quit_dialog 可直接拿 self.overlay.root 当 parent，无需 ui_post 封送。
-        choice = None
+        if getattr(self, "_quit_dialog_open", False):
+            return
+        self._quit_dialog_open = True
         try:
-            # 2.0.2：弹窗全部用户可见文案经参数注入 i18n 词条（模板不再硬编码中文）
-            choice = tray_kit.confirm_quit_dialog(
-                APP_NAME, i18n.t("quit_confirm_cleanup"), checked,
-                parent=self.overlay.root, on_change=_persist,
-                title=i18n.t("quit_confirm_title"),
-                body_text=i18n.t("quit_confirm_body"),
-                confirm_text=i18n.t("quit_confirm_yes"),
-                cancel_text=i18n.t("quit_confirm_no"))
-        except Exception as exc:
-            log("quit dialog failed (%s: %s); falling back to native confirm"
-                % (type(exc).__name__, exc))
+            cfg = load_config_dict()
+            checked = bool(cfg.get("quit_apply_update", True))
+
+            def _persist(value):
+                c = load_config_dict()
+                c["quit_apply_update"] = bool(value)
+                save_config_dict(c)
+
+            # 本函数由 ui_q 的 "quit_confirm" 事件在 Tk 线程上派发（见 poll），所以
+            # confirm_quit_dialog 可直接拿 self.overlay.root 当 parent，无需 ui_post 封送。
+            choice = None
             try:
-                go = messagebox.askyesno(APP_NAME, i18n.t("quit_confirm_body"),
-                                         parent=self.overlay.root)
-                choice = {"go": bool(go), "stop_service": checked}
-            except Exception as exc2:
-                # Tk 运行时缺失 / 会话不可交互：这**不是**用户作答，交给下面 None 分支放行。
-                log("native confirm failed (%s: %s)" % (type(exc2).__name__, exc2))
-                choice = None
-        if choice is None:
-            # 链路不可用 ⇒ **用户这次根本没被问过**，所以不得沿用他上次在"有确认框"
-            # 语境下保存的勾选去执行破坏性动作（这里 = 退出时应用已下载的更新，见
-            # main() 的 finally）。按"保住现场"那一侧倒 —— 这正是 dsh/ocx 末级
-            # 硬编码 False 的同一形态："没问到"与"用户选了"必须分开。
-            log("quit confirm unavailable; quitting WITHOUT applying the pending update")
-            self.quit_apply_update = False
+                # 2.0.2：弹窗全部用户可见文案经参数注入 i18n 词条（模板不再硬编码中文）
+                choice = tray_kit.confirm_quit_dialog(
+                    APP_NAME, i18n.t("quit_confirm_cleanup"), checked,
+                    parent=self.overlay.root, on_change=_persist,
+                    title=i18n.t("quit_confirm_title"),
+                    body_text=i18n.t("quit_confirm_body"),
+                    confirm_text=i18n.t("quit_confirm_yes"),
+                    cancel_text=i18n.t("quit_confirm_no"))
+            except Exception as exc:
+                log("quit dialog failed (%s: %s); falling back to native confirm"
+                    % (type(exc).__name__, exc))
+                try:
+                    go = messagebox.askyesno(APP_NAME, i18n.t("quit_confirm_body"),
+                                             parent=self.overlay.root)
+                    choice = {"go": bool(go), "stop_service": checked}
+                except Exception as exc2:
+                    # Tk 运行时缺失 / 会话不可交互：这**不是**用户作答，交给下面 None 分支放行。
+                    log("native confirm failed (%s: %s)" % (type(exc2).__name__, exc2))
+                    choice = None
+            if choice is None:
+                log("quit confirm unavailable; quitting WITHOUT applying the pending update")
+                self.quit_apply_update = False
+                self.ui_q.put(("exit",))
+                return
+            if not choice.get("go"):
+                log("quit cancelled by user")
+                return
+            # 勾选状态已随勾选动作落盘；记住最终值供退出收尾决定是否执行更新替换
+            self.quit_apply_update = bool(load_config_dict().get("quit_apply_update", True))
             self.ui_q.put(("exit",))
-            return
-        if not choice.get("go"):
-            log("quit cancelled by user")
-            return
-        # 勾选状态已随勾选动作落盘；记住最终值供退出收尾决定是否执行更新替换
-        self.quit_apply_update = bool(load_config_dict().get("quit_apply_update", True))
-        self.ui_q.put(("exit",))
+        finally:
+            self._quit_dialog_open = False
 
     def _set_recording(self, recording):
         if self.on_state_change:
             self.on_state_change(recording)
 
     def _choose_model_dir(self):
-        # 现取：对话框的初始目录必须是**此刻**的模型目录，不是导入期的快照
-        current = pipeline.MODEL_DIR
-        initial = current if os.path.isdir(current) else os.path.dirname(os.path.abspath(current))
-        chosen = filedialog.askdirectory(title=i18n.t("menu_choose_model_title"), initialdir=initial)
-        if not chosen:
+        if (
+            getattr(self, "active", False)
+            or getattr(self, "_pending_mode", None) is not None
+            or getattr(self, "_hold_state", _HOLD_IDLE) != _HOLD_IDLE
+        ):
+            if getattr(self, "notify", None):
+                self.notify(i18n.t("notify_busy_recording"))
             return
+        if getattr(self, "_choose_model_open", False):
+            return
+        self._choose_model_open = True
         try:
-            new_engine = AsrEngine(model_dir=chosen)
-        except Exception as e:
+            # 现取：对话框的初始目录必须是**此刻**的模型目录，不是导入期的快照
+            current = pipeline.MODEL_DIR
+            initial = current if os.path.isdir(current) else os.path.dirname(os.path.abspath(current))
+            chosen = filedialog.askdirectory(title=i18n.t("menu_choose_model_title"), initialdir=initial)
+            if not chosen:
+                return
+            try:
+                new_engine = AsrEngine(model_dir=chosen)
+            except Exception as e:
+                if self.notify:
+                    self.notify(i18n.t("notify_model_failed") % e)
+                return
+            cfg = load_config_dict()
+            cfg["model_dir"] = os.path.normpath(chosen)
+            save_config_dict(cfg)
+            load_config()
+            self.engine = new_engine
+            self._model_load_failed = False
+            if not self.hook_started:
+                start_hook_fn = getattr(self, "start_hook", None)
+                if callable(start_hook_fn):
+                    start_hook_fn()
+                elif self.hook is not None:
+                    self.hook_started = bool(self.hook.start())
+            tray = getattr(self, "tray", None)
+            if tray is not None:
+                tray.set_title(i18n.t("tray_ready") % (APP_NAME, new_engine.model_type))
             if self.notify:
-                self.notify(i18n.t("notify_model_failed") % e)
-            return
-        cfg = load_config_dict()
-        cfg["model_dir"] = os.path.normpath(chosen)
-        save_config_dict(cfg)
-        load_config()
-        self.engine = new_engine
-        if not self.hook_started:
-            self.hook_started = self.hook.start()
-        tray = getattr(self, "tray", None)
-        if tray is not None:
-            tray.set_title(i18n.t("tray_ready") % (APP_NAME, new_engine.model_type))
-        if self.notify:
-            # 同上：通知里印的必须是刚生效的那个目录（`load_config()` 已在上面跑过）
-            self.notify(i18n.t("notify_model_updated") % (pipeline.MODEL_DIR, new_engine.model_type))
+                # 同上：通知里印的必须是刚生效的那个目录（`load_config()` 已在上面跑过）
+                self.notify(i18n.t("notify_model_updated") % (pipeline.MODEL_DIR, new_engine.model_type))
+        finally:
+            self._choose_model_open = False
 
 
 def type_text(text):
@@ -1446,9 +2455,7 @@ def main():
         log("swept %d stale update artifact(s)" % swept)
     migrate_autostart(log=log)
     log("startup %s v%s (pid %s)" % (APP_NAME, VERSION, os.getpid()))
-    # 判据·启动自证 启动自证：把**解析后**的数据根 / 配置路径
-    # 写进产物自带的日志（不是默认字面量、不是别名）。下一次 %TEMP% 残留归属不明时，
-    # 只有这两行能把实例钉到具体的数据根与配置文件。
+    # 启动自证：把**解析后**的数据根 / 配置路径写进产物自带的日志，方便排查残留归属
     log("data root: %s" % USER_DATA_DIR)
     log("config   : %s" % CONFIG_PATH)
     try:
@@ -1507,13 +2514,16 @@ def main():
     except Exception as e:
         dprint("model load failed:", e)
         log("model load failed: %s" % e)
+        ctrl._model_load_failed = True
         tray.set_title(i18n.t("tray_load_failed") % APP_NAME)
         tray.notify(i18n.t("notify_load_failed"))
     else:
         ctrl.engine = engine
-        ctrl.hook_started = ctrl.hook.start()
+        ctrl._model_load_failed = False
+        ctrl.start_hook()
         tray.set_title(i18n.t("tray_ready") % (APP_NAME, engine.model_type))
-        tray.notify(i18n.t("notify_ready") % engine.model_type)
+        hold_lbl, _ = ctrl.hotkey_labels()
+        tray.notify(i18n.t("notify_ready", hold=hold_lbl, model=engine.model_type))
         log("model ready: %s" % engine.model_type)
 
     # 启动后后台节流检查更新（**有配置 update_repo 才生效**），有新版弹通知并点亮菜单。
@@ -1634,7 +2644,7 @@ def autotest(wav_path):
             overlay.root.after(600, release)
 
     def release():
-        ctrl._on_up(VK_RCONTROL, True)
+        ctrl.finish(cancel=False)
         overlay.root.after(2000, finish_wait)
 
     def finish_wait():
@@ -1656,7 +2666,7 @@ def autotest(wav_path):
 def request_quit():
     """`--quit`：给运行中的实例留一个退出请求文件（tray_kit quit_watch_loop 消费）。
 
-    程序化退出路径**不经二次确认框**（退出·程序化不被卡）；请求文件在数据区，
+    程序化退出路径**不经二次确认框**；请求文件在数据区，
     随 <APP>_DATA_DIR 重定向，绝不会误伤用户常驻实例。
     """
     path = tray_kit.make_quit_request_path(USER_DATA_DIR)

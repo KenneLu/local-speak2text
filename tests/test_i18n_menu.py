@@ -14,7 +14,9 @@
   ③ **`_menu_signature()` 的元组随语言变化**（"菜单会不会重画"的直接判据）：
      zh 的签名 == 切回 zh 的签名，且 != en 的签名。
 """
+import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -90,6 +92,52 @@ check("signature CHANGES on zh -> en (menu rebuilds)",
 check("signature changes back on en -> zh",
       sig_en != sig_zh_again and sig_zh == sig_zh_again,
       "zh=%r en=%r zh2=%r" % (sig_zh, sig_en, sig_zh_again))
+
+# ---------- ③b 状态行纳入签名：status_text 变化必须驱动菜单重建 ----------
+tray.status_text = "local-speak2text - 加载中"
+sig_loading = M.Tray._menu_signature(tray)
+tray.status_text = "local-speak2text - 就绪 [sense_voice]"
+sig_ready = M.Tray._menu_signature(tray)
+check("signature CHANGES when status_text updates (menu status row refreshes)",
+      sig_loading != sig_ready and sig_ready[-1] == tray.status_text,
+      "loading=%r ready=%r" % (sig_loading, sig_ready))
+
+# ---------- ④ 全量双语词表门禁：全键集齐平 + 占位符齐平 + 英文无中文 ----------
+_ROOT = Path(__file__).resolve().parents[1]
+_ZH = json.loads((_ROOT / "locales" / "zh.json").read_text(encoding="utf-8"))
+_EN = json.loads((_ROOT / "locales" / "en.json").read_text(encoding="utf-8"))
+_PH_RE = re.compile(r"%(?:\([^)]+\))?[#0\- +]?\d*(?:\.\d+)?[sdif]|(?<!\{)\{[a-zA-Z0-9_]+\}(?!\})")
+
+_missing_en = sorted(set(_ZH) - set(_EN))
+_missing_zh = sorted(set(_EN) - set(_ZH))
+check("zh.json and en.json have identical key sets",
+      not _missing_en and not _missing_zh,
+      "missing_in_en=%r missing_in_zh=%r" % (_missing_en, _missing_zh))
+
+_empty_vals = [
+    (lang, k)
+    for lang, tbl in (("zh", _ZH), ("en", _EN))
+    for k, v in tbl.items()
+    if not isinstance(v, str) or not v.strip()
+]
+check("all locale entries are non-empty strings", not _empty_vals, repr(_empty_vals[:5]))
+
+_ph_mismatch = []
+for k in sorted(set(_ZH) & set(_EN)):
+    zh_ph = sorted(_PH_RE.findall(_ZH[k]))
+    en_ph = sorted(_PH_RE.findall(_EN[k]))
+    if zh_ph != en_ph:
+        _ph_mismatch.append((k, zh_ph, en_ph))
+check("zh.json and en.json have identical placeholder sets for every key",
+      not _ph_mismatch, repr(_ph_mismatch[:5]))
+
+_EN_CHINESE_EXEMPT = frozenset({"menu_language"})
+_en_has_cn = [
+    k for k, v in sorted(_EN.items())
+    if k not in _EN_CHINESE_EXEMPT and any("\u4e00" <= ch <= "\u9fff" for ch in v)
+]
+check("en.json contains no Chinese characters (except menu_language)",
+      not _en_has_cn, repr(_en_has_cn))
 
 check("temp dir cleaned up (no %TEMP% leak)", rmtree_cleanup(_TMP), str(_TMP))
 print("I18N MENU TEST "

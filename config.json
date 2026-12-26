@@ -5,5 +5,9 @@
   "num_threads": 8,
   "language": "auto",
   "update_repo": "KenneLu/local-speak2text",
-  "model_dir": "asr-modules/sensevoice-small-int8"
+  "model_dir": "asr-modules/sensevoice-small-int8",
+  "hotkey_hold": "rctrl",
+  "hotkey_toggle": "lctrl+space",
+  "hold_tap_ms": 150,
+  "hold_release_debounce_ms": 200
 }

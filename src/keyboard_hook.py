@@ -77,6 +77,8 @@ user32.PostThreadMessageW.argtypes = [
 user32.PostThreadMessageW.restype = wintypes.BOOL
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+kernel32.GetLastError.argtypes = []
+kernel32.GetLastError.restype = wintypes.DWORD
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -101,6 +103,8 @@ class KeyboardHook:
         self._tid = None
         self._lock = threading.Lock()
         self._installed = threading.Event()
+        self._swallowed_vks = set()
+        self.last_error = 0
 
     def _callback(self, n_code, w_param, l_param):
         if n_code >= 0:
@@ -108,10 +112,19 @@ class KeyboardHook:
                 kbd = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 vk = kbd.vkCode
                 injected = bool(kbd.flags & LLKHF_INJECTED)
-                if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                if injected:
+                    swallow = False
+                elif w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
                     swallow = bool(self.on_down(vk, injected))
+                    if swallow:
+                        self._swallowed_vks.add(vk)
+                    else:
+                        self._swallowed_vks.discard(vk)
                 elif w_param in (WM_KEYUP, WM_SYSKEYUP):
                     swallow = bool(self.on_up(vk, injected))
+                    if vk in self._swallowed_vks:
+                        self._swallowed_vks.discard(vk)
+                        swallow = True
                 else:
                     swallow = False
             except Exception:
@@ -132,7 +145,9 @@ class KeyboardHook:
         """独立线程：装钩子、预建消息队列、运行消息泵，并在本线程退出时统一摘钩。"""
         proc = HOOKPROC(self._callback)
         tid = kernel32.GetCurrentThreadId()
+        self._swallowed_vks.clear()
         hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, None, 0)
+        err = 0 if hook else int(kernel32.GetLastError())
         msg = wintypes.MSG()
         # 强制先创建线程消息队列，确保 start() 返回后立即 stop() 也能送达 WM_QUIT
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
@@ -140,6 +155,7 @@ class KeyboardHook:
             self._proc = proc
             self._tid = tid
             self._hook = hook
+            self.last_error = err
         self._installed.set()
         if hook:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -147,6 +163,7 @@ class KeyboardHook:
                 user32.DispatchMessageW(ctypes.byref(msg))
         with self._lock:
             self._unhook_locked()
+            self._swallowed_vks.clear()
             self._tid = None
             self._thread = None
 
