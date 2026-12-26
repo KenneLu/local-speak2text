@@ -22,7 +22,7 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 | 左 Ctrl+空格（`lctrl+space`） | 切换持续模式：一直说话一直出字；再按一次结束并键入（不劫持 `Ctrl+Shift+Space` 等其他组合键） |
 | Esc | 取消本次内容（不键入，保留为全局取消键） |
 
-托盘菜单（右键图标）：**使用指引**、**自动增益**、**选择模型 ▸**（自动检测级联列表 + 后台无卡顿切换 + 刷新列表 / 选择其他目录）、**检测模型性能**、**编辑热词表…**、**复制 AI 一键导入模型提示词**、**打开日志目录**、**快捷键设置…**、**开机自启**、**English / 中文**、检查更新/立即更新、退出。
+托盘菜单（右键图标）：**使用指引**、**自动增益**、**离线语义整理**（可选本地轻量模型顺滑与热词纠偏）、**选择模型 ▸**（自动检测级联列表 + 后台无卡顿切换 + 刷新列表 / 选择其他目录）、**检测模型性能**、**编辑热词表…**、**复制 AI 一键导入模型提示词**、**打开日志目录**、**快捷键设置…**、**开机自启**、**English / 中文**、检查更新/立即更新、退出。
 
 ## 模型
 
@@ -56,6 +56,23 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 
 \* 不带原生 ITN 的模型在 `03_itn_numbers` 输出中文数字（如「二零二六年」），综合匹配度因此低约 9 个百分点；其中 `x-asr-zipformer（束搜索+热词）` 与 `Qwen3-ASR-0.6B` 其余 5 类均达 100%。RTF（实时率）= 处理耗时 ÷ 音频时长，低于 1.0 表示跟得上说话速度，越小越快。
 
+## 离线语义整理（可选）
+
+在托盘右键勾选 **离线语义整理**，即可启用仅监听本地回环（`127.0.0.1`）的托管 `llama-server` 子进程，在不上传任何数据的前提下自动删口癖（呃/嗯/那个）、补全顺滑标点并统一消费 `hotwords.txt` 对**所有** ASR 模型（包括 `SenseVoice`、`FireRedASR2-CTC`）做纠偏：
+
+1. 将 Windows x64 CPU 版 `llama-server.exe` 及压缩包内**全部配套 DLL**（取自 [ggml-org/llama.cpp 发布页](https://github.com/ggml-org/llama.cpp/releases)）与一个轻量 `Q4_K_M` `.gguf` 模型（推荐从 [Hugging Face](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) 或 ModelScope 下载 `Qwen3.5-0.8B-Q4_K_M.gguf`）放进程序同级的 `llm-modules\` 目录；
+2. 点击托盘右键 → **离线语义整理** 开启（缺失文件时自动拦截并提示路径与来源）。开启后浮窗呈三态：实时预览浅灰（`#8A9199`）→ 定稿待整理蓝灰（`#4A6572`）→ 整理定型纯黑（`#1F1F1F`）；修改保存 `hotwords.txt` 后下次听写自动热加载生效，无需重启；
+3. 安全护栏：子进程绑定 Win32 Job Object（主进程异常退出由内核原子回收零孤儿），仅经环境变量 `LLAMA_API_KEY` 传递随机鉴权令牌，具备四重防思考与输出守卫（超时/异常/降级 100% 无损回退 ASR 原文），按 `Esc` 毫秒级打断在途 SSE 连接，并在粘贴前核对 `GetForegroundWindow()`——若整理期间切换了前台窗口，自动改走仅复制剪贴板并弹气泡提醒，杜绝误贴到聊天框或终端。
+
+开发机纯 CPU 实测（Intel Core i7-10700，8 线程，20 条口语防幻觉/防回答测试集，静态前缀 KV 缓存全命中）：
+
+| 本地小模型（`Q4_K_M`） | 体积 | 冷启动 | 30 字 P50 / P95 | 吞吐 | `cache_n` | 20 题自动检验\* | 实测评价 |
+|---|---|---|---|---|---|---|---|
+| **Qwen3.5-0.8B-Q4_K_M** | 507.8 MB | 1.14s | **0.46s / 0.57s** | **46.4 tok/s** | 311 | **19/20（95.0%）** | 日常首选：体量减半、速度近翻倍，4/4 防回答/防写代码全过 |
+| Qwen3-1.7B-Q4_K_M | 1223.0 MB | 1.34s | 0.85s / 1.10s | 25.0 tok/s | 324 | 18/20（90.0%） | 标点与 `PyInstaller` 干净，但 1 处口语自纠（周三→周四）出现改偏 |
+
+\* 10 亿参数以下量化模型速度极快且能稳守防回答/防写代码红线，受限于超小参数偶发轻微措辞微改（如个别主语或叠字）或复合热词纠偏不全；凡触发思考泄漏、大幅扩写/截断或超时均自动无损回退 ASR 原文。
+
 ## 配置与数据
 
 工具写入的一切都在 `%LOCALAPPDATA%\local-speak2text\`，不在解压目录里：
@@ -68,7 +85,7 @@ logs\          滚动运行日志与识别耗时指标（默认不记录口述�
 logs\crash\    崩溃日志（每次独立文件，保留最近 10 份；不可写时兜底至 %TEMP%\local-speak2text\crash\）
 ```
 
-常用配置：`language`（界面语言 `zh` / `en` / `auto`）、`asr_language`（识别语言提示 `auto` / `zh` / `en` / `yue` / `ja` / `ko`）、`vad_engine`（断句后端，默认内置神经 VAD `silero`，预留 `ten` 与 `rms` 兜底）、`min_silence_seconds`（停顿断句秒数，默认 `0.7`）、`vad_onset_padding_seconds`（首段起音回填秒数，默认 `0.3`）、`update_repo`（`用户名/仓库名`，填了才启用更新检查）、`num_threads`（ONNX 线程数——实测 16 线程 CPU 上 8 最快）、`model_dir`、`hotkey_hold`（默认 `rctrl`）、`hotkey_toggle`（默认 `lctrl+space`）、`hold_tap_ms`（按住轻碰防误触延迟，默认 `150` 毫秒，`0～500`，`0` 为关闭）、`hold_release_debounce_ms`（松手瞬断续录宽限，默认 `200` 毫秒，`0～500`，`0` 为关闭）。测试/便携模式可用环境变量 `LOCAL_SPEAK2TEXT_CONFIG` 指定配置文件；`LOCAL_SPEAK2TEXT_DATA_DIR` 重定向整个数据根（测试/CI 必须用它，绝不能与常驻托盘实例共享任何落盘文件）。
+常用配置：`language`（界面语言 `zh` / `en` / `auto`）、`asr_language`（识别语言提示 `auto` / `zh` / `en` / `yue` / `ja` / `ko`）、`vad_engine`（断句后端，默认内置神经 VAD `silero`，预留 `ten` 与 `rms` 兜底）、`min_silence_seconds`（停顿断句秒数，默认 `0.7`）、`vad_onset_padding_seconds`（首段起音回填秒数，默认 `0.3`）、`semantic_polish`（离线语义整理开关，默认 `false`）、`semantic_threads` / `semantic_seg_timeout_seconds` / `semantic_finish_timeout_seconds`、`update_repo`（`用户名/仓库名`，填了才启用更新检查）、`num_threads`（ONNX 线程数——实测 16 线程 CPU 上 8 最快）、`model_dir`、`hotkey_hold`（默认 `rctrl`）、`hotkey_toggle`（默认 `lctrl+space`）、`hold_tap_ms`（按住轻碰防误触延迟，默认 `150` 毫秒，`0～500`，`0` 为关闭）、`hold_release_debounce_ms`（松手瞬断续录宽限，默认 `200` 毫秒，`0～500`，`0` 为关闭）。测试/便携模式可用环境变量 `LOCAL_SPEAK2TEXT_CONFIG` 指定配置文件；`LOCAL_SPEAK2TEXT_DATA_DIR` 重定向整个数据根（测试/CI 必须用它，绝不能与常驻托盘实例共享任何落盘文件）。
 
 ## 更新
 

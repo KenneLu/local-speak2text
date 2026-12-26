@@ -127,7 +127,7 @@ rem ---------------------------------------------------------------------------
 rem GATE 1: compile every module
 rem ---------------------------------------------------------------------------
 echo [TEST] compile check ...
-"%PY%" -m py_compile src/main.py src/pipeline.py src/vad.py src/bench_suite.py src/icons.py src/hotkeys.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py
+"%PY%" -m py_compile src/main.py src/pipeline.py src/vad.py src/bench_suite.py src/semantic.py src/icons.py src/hotkeys.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py
 if errorlevel 1 (
   echo [ERROR] compile check failed.
   if not defined NOPAUSE pause
@@ -318,7 +318,7 @@ rem Packaged config: model_dir sits NEXT TO the exe (the natural layout for an
 rem unpacked zip; the 2GB models folder is never shipped inside the package).
 rem Falls back to defaults when config.json is absent (fresh CI checkout).
 echo [CONFIG] writing packaged config.json ...
-"%PY%" -c "import json,os; cfg=json.load(open('config.json',encoding='utf-8-sig')) if os.path.exists('config.json') else {'auto_gain':True,'vad_engine':'silero','vad_threshold':0.5,'min_silence_seconds':0.7,'min_speech_seconds':0.18,'vad_onset_padding_seconds':0.3,'max_segment_seconds':30.0,'vad_floor':0.005,'segment_padding':0.15,'num_threads':8,'language':'auto','asr_language':'auto','update_repo':'KenneLu/local-speak2text','hotkey_hold':'rctrl','hotkey_toggle':'lctrl+space','hold_tap_ms':150,'hold_release_debounce_ms':200}; cfg['model_dir']='asr-modules/sensevoice-small-int8'; json.dump(cfg,open(r'%RELEASE_DIR%\config.json','w',encoding='utf-8'),ensure_ascii=False,indent=2)"
+"%PY%" -c "import json,os; cfg=json.load(open('config.json',encoding='utf-8-sig')) if os.path.exists('config.json') else {'auto_gain':True,'vad_engine':'silero','vad_threshold':0.5,'min_silence_seconds':0.7,'min_speech_seconds':0.18,'vad_onset_padding_seconds':0.3,'max_segment_seconds':30.0,'vad_floor':0.005,'segment_padding':0.15,'num_threads':8,'language':'auto','asr_language':'auto','semantic_polish':False,'update_repo':'KenneLu/local-speak2text','hotkey_hold':'rctrl','hotkey_toggle':'lctrl+space','hold_tap_ms':150,'hold_release_debounce_ms':200}; cfg['model_dir']='asr-modules/sensevoice-small-int8'; json.dump(cfg,open(r'%RELEASE_DIR%\config.json','w',encoding='utf-8'),ensure_ascii=False,indent=2)"
 if errorlevel 1 (
   echo [ERROR] write config failed.
   if not defined NOPAUSE pause

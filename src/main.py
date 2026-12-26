@@ -41,6 +41,7 @@ from template.update_helper import (check_update, download_and_prepare,
 import bench_suite
 import hotkeys
 from keyboard_hook import KeyboardHook
+import semantic as semantic_mod
 # ⚠️ `MODEL_DIR` / `MODEL_NAME` 有意**不**在这里 from-import：`from ... import X` 绑的是
 # **导入那一刻的静态副本**，而 `pipeline.load_config()` 之后重绑的是 `pipeline.MODEL_DIR`。
 # 两者一旦不同步，用户就会看到"换了模型目录、对话框还开在旧目录、通知还印旧目录"。
@@ -121,6 +122,24 @@ try:
     user32.GetMonitorInfoW.restype = wintypes.BOOL
 except Exception:
     pass
+
+# 使用私有 WinDLL 实例读取前景窗口，绝不篡改全局 ctypes.windll.user32.GetForegroundWindow.restype
+_USER32_FG = None
+try:
+    _USER32_FG = ctypes.WinDLL("user32")
+    _USER32_FG.GetForegroundWindow.argtypes = []
+    _USER32_FG.GetForegroundWindow.restype = ctypes.c_size_t
+except Exception:
+    _USER32_FG = None
+
+
+def _get_foreground_hwnd():
+    """读取当前前台焦点窗口句柄（64 位安全整型，NULL 返回 0，用于收尾防误贴保护）。"""
+    try:
+        fn = _USER32_FG.GetForegroundWindow if _USER32_FG is not None else user32.GetForegroundWindow
+        return int(fn() or 0)
+    except Exception:
+        return 0
 
 DEBUG = os.environ.get("LST_DEBUG", "") == "1"
 
@@ -456,6 +475,11 @@ class Tray:
                 self._toggle_gain,
                 checked=lambda item: bool(load_config_dict().get("auto_gain", True)),
             ),
+            pystray.MenuItem(
+                i18n.t("menu_semantic_polish"),
+                self._toggle_semantic_polish,
+                checked=lambda item: bool(load_config_dict().get("semantic_polish", False)),
+            ),
             pystray.MenuItem(i18n.t("menu_select_model"), self._build_model_submenu()),
             pystray.MenuItem(i18n.t("menu_benchmark"), self._start_benchmark),
             pystray.MenuItem(i18n.t("menu_edit_hotwords"), self._edit_hotwords),
@@ -499,6 +523,7 @@ class Tray:
             i18n.current_lang(),
             update_ready() is not None and getattr(sys, "frozen", False),
             bool(load_config_dict().get("auto_gain", True)),
+            bool(load_config_dict().get("semantic_polish", False)),
             is_autostart_enabled(),
             models_sig,
             cur_model,
@@ -616,7 +641,7 @@ class Tray:
                 self.set_title(i18n.t("tray_load_failed") % APP_NAME)
             else:
                 self.set_title(i18n.t("tray_loading") % APP_NAME)
-            if getattr(ctrl, "active", False):
+            if getattr(ctrl, "active", False) or getattr(ctrl, "_polishing_wait", False):
                 try:
                     self.icon.title = i18n.t("tray_recording") % APP_NAME
                 except Exception:
@@ -650,6 +675,9 @@ class Tray:
             return
         # 统一更新弹窗在 Tk 线程上跑（Controller.poll 派发）；这里只投事件。
         self.controller.ui_q.put(("update_dialog", latest))
+
+    def _toggle_semantic_polish(self, icon, item):
+        self.controller.ui_q.put(("toggle_semantic",))
 
     def _select_model(self, model_dir):
         self.controller.ui_q.put(("select_model", model_dir))
@@ -726,6 +754,8 @@ class Overlay:
         )
         self.text.pack(fill="both", expand=True)
         self.text.tag_configure("live", foreground="#8A9199")
+        self.text.tag_configure("raw", foreground="#4A6572")
+        self.text.tag_configure("polished", foreground="#1F1F1F")
 
         self._line_h = int(
             tkfont.Font(font=self.text.cget("font")).metrics("linespace")
@@ -894,12 +924,40 @@ class Overlay:
         self.text.config(state="normal")
         self.text.delete("1.0", "end")
         if committed:
-            self.text.insert("end", committed)
+            self.text.insert("end", committed, "polished")
         if live:
             self.text.insert("end", live, "live")
         self.text.config(state="disabled")
         self._fit()
         # 内容更新后钉住可见部分的末尾：始终看得到最新文字
+        self.text.see("end")
+        if prev_bottom is not None:
+            self._anchor_bottom = prev_bottom
+
+    def set_segments(self, segments, live):
+        """按三态渲染有序分句（live 浅灰 #8A9199 / raw 蓝灰 #4A6572 / polished 纯黑 #1F1F1F）。"""
+        prev_bottom = self._anchor_bottom
+        self.text.config(state="normal")
+        self.text.delete("1.0", "end")
+        acc = ""
+        for seg_text, seg_state in segments:
+            s = (seg_text or "").strip()
+            if not s:
+                continue
+            tag = "raw" if seg_state == "raw" else "polished"
+            if acc and pipeline.needs_segment_space(acc, s):
+                self.text.insert("end", " ", tag)
+                acc += " " + s
+            else:
+                acc += s
+            self.text.insert("end", s, tag)
+        live_s = (live or "").strip()
+        if live_s:
+            if acc and pipeline.needs_segment_space(acc, live_s):
+                self.text.insert("end", " ", "live")
+            self.text.insert("end", live_s, "live")
+        self.text.config(state="disabled")
+        self._fit()
         self.text.see("end")
         if prev_bottom is not None:
             self._anchor_bottom = prev_bottom
@@ -926,11 +984,20 @@ class Controller:
         self.finishing = False
         self.monitor_thread = None
         self.committed = ""
+        self.committed_segs = {}
         self.live = ""
         self.last_seg = 0
         self._live_seg = 0
         self._speech_detected = False
         self._recognizing_shown = False
+        self._polishing_wait = False
+        self._polishing_wait_sid = 0
+        self._delivered_sid = 0
+        self._cancelled_sid = 0
+        self._semantic_gen = 0
+        self._hotwords_stamp = None
+        self._start_hwnd = 0
+        self.polisher = None
         self.ui_q = queue.Queue()
         self.on_finish = None
         self.notify = None
@@ -1250,13 +1317,14 @@ class Controller:
             hold_spec = self.hold_spec
             toggle_spec = self.toggle_spec
 
-            # ① Esc 全局最高优先级：任意非空闲态立即取消全部定时并同步取消；
+            # ① Esc 全局最高优先级：任意非空闲态（含语义收尾等待期）立即取消全部定时并同步取消；
             # 仅当按住热键此刻仍物理按着时才置锁存，避免宽限/收尾期（键已抬起）误锁下一次全新按住
             if vk == VK_ESCAPE:
                 has_session = (
                     self.active
                     or self._pending_mode is not None
                     or self._hold_state != _HOLD_IDLE
+                    or self._polishing_wait
                 )
                 if has_session:
                     self._cancel_hold_timer_locked()
@@ -1268,7 +1336,7 @@ class Controller:
                     if any_hold_down:
                         self._hold_cancelled_until_up = True
                     self._hold_rearm_pending = False
-                    was_live = self.active or self._pending_mode is not None
+                    was_live = self.active or self._pending_mode is not None or self._polishing_wait
                     self._hold_state = _HOLD_IDLE
                     if was_live:
                         action = ("finish", True)
@@ -1398,13 +1466,14 @@ class Controller:
     def start(self, mode, use_audio=True):
         dprint(f"[ctrl] start mode={mode}")
         switching_busy = False
+        start_hwnd = _get_foreground_hwnd()
         with self._state_lock:
             if self._model_switching:
                 if mode == "hold" and not self.active:
                     self._cancel_hold_timer_locked()
                     self._hold_state = _HOLD_IDLE
                 switching_busy = True
-            elif self.active or self.engine is None:
+            elif self.active or self.engine is None or self._polishing_wait:
                 if mode == "hold" and not self.active:
                     self._cancel_hold_timer_locked()
                     self._hold_state = _HOLD_IDLE
@@ -1412,11 +1481,13 @@ class Controller:
             else:
                 self._session_id += 1
                 sid = self._session_id
+                self._start_hwnd = start_hwnd
                 pipe = Pipeline(self.engine, self.ui_q, session_id=sid)
         if switching_busy:
             if self.notify:
                 self.notify(i18n.t("notify_model_switching_busy"))
             return
+        self._sync_polisher_hotwords()
         if not pipe.start(mode, use_audio=use_audio):
             with self._state_lock:
                 if mode == "hold" and self._session_id == sid and not self.active:
@@ -1432,11 +1503,14 @@ class Controller:
             self.hold = mode == "hold"
             self.finishing = False
             self.committed = ""
+            self.committed_segs = {}
             self.live = ""
             self.last_seg = 0
             self._live_seg = 0
             self._speech_detected = False
             self._recognizing_shown = False
+            self._polishing_wait = False
+            self._polishing_wait_sid = 0
             if mode == "hold" and self._hold_state == _HOLD_IDLE:
                 self._hold_state = _HOLD_RECORDING
         self._set_recording(True)
@@ -1501,32 +1575,51 @@ class Controller:
             time.sleep(0.01)
 
     def finish(self, cancel=False):
+        polisher_to_cancel = None
+        pipe = None
+        cancel_sid = None
+        was_polishing = False
         with self._state_lock:
-            if not self.active or self.pipe is None:
-                if cancel and self._hold_state != _HOLD_IDLE:
-                    self._cancel_hold_timer_locked()
-                    self._hold_gen += 1
-                    self._hold_state = _HOLD_IDLE
-                return
-            pipe = self.pipe
-            sid = self._session_id
             if cancel:
+                has_live = self.active or self.pipe is not None or self._polishing_wait
+                if not has_live:
+                    if self._hold_state != _HOLD_IDLE:
+                        self._cancel_hold_timer_locked()
+                        self._hold_gen += 1
+                        self._hold_state = _HOLD_IDLE
+                    return
+                was_polishing = bool(self._polishing_wait)
+                cancel_sid = self._polishing_wait_sid if was_polishing and self._polishing_wait_sid else self._session_id
+                self._cancelled_sid = cancel_sid
                 self._cancel_hold_timer_locked()
                 self._hold_gen += 1
                 self._hold_state = _HOLD_IDLE
+                pipe = self.pipe
+                polisher_to_cancel = self.polisher
                 self.active = False
                 self.hold = False
                 self.finishing = False
+                self._polishing_wait = False
+                self._polishing_wait_sid = 0
                 self.pipe = None
             else:
+                if not self.active or self.pipe is None:
+                    return
                 if self.finishing:
                     return
+                pipe = self.pipe
                 self._cancel_hold_timer_locked()
                 self.finishing = True
                 if self.hold:
                     self._hold_state = _HOLD_FINISHING
         if cancel:
-            pipe.finish(cancel=True)
+            if polisher_to_cancel is not None:
+                polisher_to_cancel.cancel_session(cancel_sid)
+            if pipe is not None:
+                pipe.finish(cancel=True)
+            if was_polishing:
+                # 无论 polisher 是否为 None 或 pipe 早已发送 finish，均补投取消收尾确保浮窗立即复位
+                self.ui_q.put(("session", cancel_sid, ("polish_finish", True)))
         else:
             # 由 Pipeline 依据是否存在待解码语音片段决定是否发出 recognizing 状态，纯静音静默收窗
             pipe.finish(cancel=False)
@@ -1548,11 +1641,15 @@ class Controller:
             self.hold = False
             self.finishing = False
             self.committed = ""
+            self.committed_segs = {}
             self.live = ""
             self.last_seg = 0
             self._live_seg = 0
             self._speech_detected = False
             self._recognizing_shown = False
+            self._polishing_wait = False
+            self._polishing_wait_sid = 0
+            self._start_hwnd = 0
             self.pipe = None
             if (
                 self._hold_rearm_pending
@@ -1606,7 +1703,7 @@ class Controller:
                         ev_sid = None
                         inner_kind = ev[0] if ev else None
                     log("ui event handler failed (%r): %s" % (inner_kind, exc))
-                    if inner_kind in ("finish", "error"):
+                    if inner_kind in ("finish", "polish_finish", "error"):
                         self._reset_session_ui(expected_sid=ev_sid)
                 if ev_kind in _MODAL_EVENTS:
                     break
@@ -1623,11 +1720,235 @@ class Controller:
         key = "status_listening_cont_speech" if speech_detected else "status_listening_cont"
         return i18n.t(key, toggle=toggle_lbl)
 
+    def _joined_committed_text(self):
+        if self.committed_segs:
+            return pipeline.join_segments(
+                [self.committed_segs[k]["text"] for k in sorted(self.committed_segs)]
+            )
+        return self.committed
+
     def _render_overlay_text(self):
+        self.committed = self._joined_committed_text()
         live_disp = (self.live or "").strip()
+        if self.committed_segs and hasattr(self.overlay, "set_segments"):
+            ordered = [
+                (self.committed_segs[k]["text"], self.committed_segs[k]["state"])
+                for k in sorted(self.committed_segs)
+            ]
+            self.overlay.set_segments(ordered, live_disp)
+            return
         if live_disp and pipeline.needs_segment_space(self.committed, live_disp):
             live_disp = " " + live_disp
         self.overlay.set_text(self.committed, live_disp)
+
+    def _semantic_enabled_and_ready(self):
+        return (
+            bool(getattr(pipeline, "SEMANTIC_POLISH", False))
+            and self.polisher is not None
+            and self.polisher.is_ready()
+        )
+
+    def _hotwords_file_stamp(self):
+        p = pipeline.hotwords_path()
+        try:
+            st = os.stat(p)
+            return (True, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (False, 0, 0)
+
+    def _sync_polisher_hotwords(self, force=False):
+        """按 hotwords.txt 的 mtime_ns 轻量热刷新语义整理词表（文件未变时保持前缀字节恒定、100% 命中 KV 缓存）。"""
+        pol = getattr(self, "polisher", None)
+        if pol is None:
+            return
+        stamp = self._hotwords_file_stamp()
+        if not force and stamp == self._hotwords_stamp:
+            return
+        self._hotwords_stamp = stamp
+        pol.update_hotwords(pipeline.load_hotwords())
+
+    def _build_polisher(self, gen):
+        def _on_polish_result(sid, seg_id, text, status):
+            self.ui_q.put(("session", sid, ("polish", seg_id, text, status)))
+
+        def _on_degrade(reason):
+            self.ui_q.put(("semantic_degraded", gen, reason))
+
+        self._hotwords_stamp = self._hotwords_file_stamp()
+        return semantic_mod.SemanticPolisher(
+            base_dir=pipeline.BASE_DIR,
+            server_path=pipeline.SEMANTIC_SERVER_PATH,
+            model_path=pipeline.SEMANTIC_MODEL_PATH,
+            threads=pipeline.SEMANTIC_THREADS,
+            seg_timeout=pipeline.SEMANTIC_SEG_TIMEOUT,
+            finish_timeout=pipeline.SEMANTIC_FINISH_TIMEOUT,
+            hotwords=pipeline.load_hotwords(),
+            on_result=_on_polish_result,
+            on_degrade=_on_degrade,
+            log=log,
+        )
+
+    def init_semantic_if_enabled(self):
+        """启动期若配置开启了离线语义整理，校验资产并后台异步预热（不阻断纯 ASR）。"""
+        if not bool(getattr(pipeline, "SEMANTIC_POLISH", False)):
+            return False
+        assets = semantic_mod.find_llm_assets(
+            pipeline.BASE_DIR, pipeline.SEMANTIC_SERVER_PATH, pipeline.SEMANTIC_MODEL_PATH
+        )
+        if not assets["ok"]:
+            log("semantic_polish enabled in config but llm-modules assets missing: %s" % assets["missing"])
+            try:
+                save_config_dict({"semantic_polish": False})
+                load_config()
+            except Exception:
+                pass
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            if self.notify:
+                self.notify(
+                    i18n.t("notify_semantic_missing_assets")
+                    % (assets["llm_dir"], ", ".join(assets["missing"]))
+                )
+            return False
+        self._semantic_gen += 1
+        gen = self._semantic_gen
+        self.polisher = self._build_polisher(gen)
+        return self.polisher.start_warmup(
+            on_ready=lambda g=gen: self.ui_q.put(("semantic_ready", g)),
+            on_fail=lambda err, g=gen: self.ui_q.put(("semantic_degraded", g, err)),
+        )
+
+    def shutdown_semantic(self):
+        self._semantic_gen += 1
+        pol = self.polisher
+        self.polisher = None
+        if pol is not None:
+            try:
+                pol.shutdown()
+            except Exception:
+                pass
+
+    def _toggle_semantic_polish(self):
+        cfg = load_config_dict()
+        want_on = not bool(cfg.get("semantic_polish", False))
+        if not want_on:
+            try:
+                save_config_dict({"semantic_polish": False})
+                load_config()
+            except Exception as exc:
+                log("save semantic_polish off failed: %s" % exc)
+            self.shutdown_semantic()
+            if self.notify:
+                self.notify(i18n.t("notify_semantic_off"))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return
+
+        # 开启前先校验 llm-modules 资产是否齐全，缺失则拦截勾选并给出清晰安装指引
+        assets = semantic_mod.find_llm_assets(
+            pipeline.BASE_DIR, pipeline.SEMANTIC_SERVER_PATH, pipeline.SEMANTIC_MODEL_PATH
+        )
+        if not assets["ok"]:
+            if self.notify:
+                self.notify(
+                    i18n.t("notify_semantic_missing_assets")
+                    % (assets["llm_dir"], ", ".join(assets["missing"]))
+                )
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return
+        try:
+            save_config_dict({"semantic_polish": True})
+            load_config()
+        except Exception as exc:
+            log("save semantic_polish on failed: %s" % exc)
+            if self.notify:
+                self.notify(i18n.t("notify_semantic_failed") % exc)
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return
+        self.shutdown_semantic()
+        gen = self._semantic_gen
+        self.polisher = self._build_polisher(gen)
+        if self.notify:
+            self.notify(i18n.t("notify_semantic_warming"))
+        if self.tray is not None and hasattr(self.tray, "refresh"):
+            self.tray.refresh()
+        self.polisher.start_warmup(
+            on_ready=lambda g=gen: self.ui_q.put(("semantic_ready", g)),
+            on_fail=lambda err, g=gen: self.ui_q.put(("semantic_degraded", g, err)),
+        )
+
+    def _on_semantic_degraded(self, gen, reason):
+        if gen is not None and gen != self._semantic_gen:
+            log("drop stale semantic_degraded event (gen=%s cur=%s)" % (gen, self._semantic_gen))
+            return
+        if not bool(getattr(pipeline, "SEMANTIC_POLISH", False)) and self.polisher is None:
+            return
+        log("semantic polish auto-disabled: %s" % reason)
+        try:
+            save_config_dict({"semantic_polish": False})
+            load_config()
+        except Exception:
+            pass
+        self.shutdown_semantic()
+        if self.tray is not None and hasattr(self.tray, "refresh"):
+            self.tray.refresh()
+        if self.notify:
+            self.notify(i18n.t("notify_semantic_degraded") % reason)
+
+    def _deliver_final_text(self, ev_sid, cancel):
+        with self._state_lock:
+            if ev_sid is not None:
+                if self._session_id != ev_sid or self._delivered_sid == ev_sid:
+                    return
+                if ev_sid == self._cancelled_sid:
+                    cancel = True
+                self._delivered_sid = ev_sid
+            if self.exit_requested:
+                cancel = True
+            start_hwnd = self._start_hwnd
+        text = "" if cancel else pipeline.join_segments([self._joined_committed_text(), self.live])
+        # 先隐藏浮窗复位状态，再做焦点窗口核对并决定自动粘贴或仅复制剪贴板；
+        # 若存在快速双击续录意向，须等粘贴完成后再起录避免与 Ctrl+V 并发
+        should_rearm = self._reset_session_ui(expected_sid=ev_sid, defer_rearm=True)
+        try:
+            if text:
+                cur_hwnd = _get_foreground_hwnd()
+                # start_hwnd 非 0 时，无论切至其他窗口还是切到无前景窗口（0）均跳过自动粘贴防误贴
+                focus_changed = bool(start_hwnd and cur_hwnd != start_hwnd)
+                if focus_changed:
+                    log("foreground window changed (%s -> %s); copying to clipboard without auto-paste" % (start_hwnd, cur_hwnd))
+                    if copy_text_only(text):
+                        if self.notify:
+                            self.notify(i18n.t("notify_focus_changed_copied"))
+                    elif self.notify:
+                        self.notify(i18n.t("notify_paste_failed"))
+                else:
+                    if not type_text(text) and self.notify:
+                        self.notify(i18n.t("notify_paste_failed"))
+            if self.on_finish is not None:
+                cb = self.on_finish
+                self.on_finish = None
+                cb(text)
+        finally:
+            if should_rearm:
+                do_start = False
+                with self._state_lock:
+                    if (
+                        self._hold_phys_down
+                        and self._hold_state in (_HOLD_RECORDING, _HOLD_RELEASE_GRACE)
+                        and self._pending_mode == "hold"
+                        and not self._hold_cancelled_until_up
+                    ):
+                        do_start = True
+                    else:
+                        if self._pending_mode == "hold":
+                            self._pending_mode = None
+                        if not self.active:
+                            self._hold_state = _HOLD_IDLE
+                if do_start:
+                    self._post_action("start", "hold", True)
 
     def _handle(self, ev):
         kind = ev[0]
@@ -1647,6 +1968,10 @@ class Controller:
             mode = ev[1]
             self._speech_detected = False
             self._recognizing_shown = False
+            self._polishing_wait = False
+            self._polishing_wait_sid = 0
+            if not self._start_hwnd:
+                self._start_hwnd = _get_foreground_hwnd()
             self.overlay.show(mode)
             self.overlay.set_status(self._listening_status_text(mode, speech_detected=False))
             self.overlay.set_text("", "")
@@ -1654,8 +1979,11 @@ class Controller:
             with self._state_lock:
                 is_active = self.active
                 is_hold = self.hold
-            if is_active and getattr(self.overlay, "is_visible", lambda: False)():
-                if self._recognizing_shown:
+                is_polishing = self._polishing_wait
+            if (is_active or is_polishing) and getattr(self.overlay, "is_visible", lambda: False)():
+                if is_polishing:
+                    self.overlay.set_status(i18n.t("status_polishing"))
+                elif self._recognizing_shown:
                     self.overlay.set_status(i18n.t("status_recognizing"))
                 else:
                     self.overlay.set_status(
@@ -1699,7 +2027,19 @@ class Controller:
             _, seg_id, text = ev
             if seg_id > self.last_seg:
                 self.last_seg = seg_id
-                self.committed = pipeline.join_segments([self.committed, text])
+                use_sem = self._semantic_enabled_and_ready()
+                seg_clean = (text or "").strip()
+                if seg_clean:
+                    self.committed_segs[seg_id] = {
+                        "raw": seg_clean,
+                        "text": seg_clean,
+                        "state": "raw" if use_sem else "polished",
+                    }
+                    if use_sem and self.polisher is not None:
+                        sid_for_seg = ev_sid if ev_sid is not None else self._session_id
+                        submitted = self.polisher.submit(sid_for_seg, seg_id, seg_clean)
+                        if not submitted:
+                            self.committed_segs[seg_id]["state"] = "polished"
                 if self._live_seg <= seg_id:
                     self.live = ""
                     self._live_seg = 0
@@ -1712,7 +2052,21 @@ class Controller:
                     self.overlay.set_status(
                         self._listening_status_text("hold" if is_hold else "cont", speech_detected=False)
                     )
+        elif kind == "polish":
+            _, seg_id, polished_text, _status = ev
+            entry = self.committed_segs.get(seg_id)
+            if entry is not None:
+                entry["text"] = (polished_text or entry["raw"]).strip() or entry["raw"]
+                entry["state"] = "polished"
+                self._render_overlay_text()
+        elif kind == "polish_finish":
+            cancel = bool(ev[1])
+            with self._state_lock:
+                self._polishing_wait = False
+                self._polishing_wait_sid = 0
+            self._deliver_final_text(ev_sid, cancel=cancel)
         elif kind == "error":
+            pol_to_cancel = None
             with self._state_lock:
                 if ev_sid is not None and self._session_id != ev_sid:
                     return
@@ -1722,7 +2076,16 @@ class Controller:
                 self.active = False
                 self.hold = False
                 self.finishing = False
+                self._polishing_wait = False
+                self._polishing_wait_sid = 0
+                self._start_hwnd = 0
+                self.committed = ""
+                self.committed_segs = {}
+                self.live = ""
                 self.pipe = None
+                pol_to_cancel = self.polisher
+            if pol_to_cancel is not None:
+                pol_to_cancel.cancel_session(err_sid)
             was_visible = getattr(self.overlay, "is_visible", lambda: True)()
             if not was_visible:
                 try:
@@ -1749,37 +2112,48 @@ class Controller:
             self.overlay.root.after(2500, _hide_if_same)
             self._set_recording(False)
         elif kind == "finish":
-            cancel = ev[1]
-            text = "" if cancel else pipeline.join_segments([self.committed, self.live])
-            # 先隐藏浮窗复位状态，再发送 Ctrl+V，杜绝浮窗截留粘贴键；
-            # 若存在快速双击续录意向，须等粘贴完成后再起录避免与 Ctrl+V 并发
-            should_rearm = self._reset_session_ui(expected_sid=ev_sid, defer_rearm=True)
-            try:
-                if text:
-                    if not type_text(text) and self.notify:
-                        self.notify(i18n.t("notify_paste_failed"))
-                if self.on_finish is not None:
-                    cb = self.on_finish
-                    self.on_finish = None
-                    cb(text)
-            finally:
-                if should_rearm:
-                    do_start = False
-                    with self._state_lock:
-                        if (
-                            self._hold_phys_down
-                            and self._hold_state in (_HOLD_RECORDING, _HOLD_RELEASE_GRACE)
-                            and self._pending_mode == "hold"
-                            and not self._hold_cancelled_until_up
-                        ):
-                            do_start = True
-                        else:
-                            if self._pending_mode == "hold":
-                                self._pending_mode = None
-                            if not self.active:
-                                self._hold_state = _HOLD_IDLE
-                    if do_start:
-                        self._post_action("start", "hold", True)
+            cancel = bool(ev[1])
+            sid_cur = ev_sid if ev_sid is not None else self._session_id
+            with self._state_lock:
+                if ev_sid is not None and ev_sid == self._cancelled_sid:
+                    cancel = True
+            if cancel:
+                if self.polisher is not None:
+                    self.polisher.cancel_session(sid_cur)
+                self._deliver_final_text(ev_sid, cancel=True)
+                return
+            if (
+                self._semantic_enabled_and_ready()
+                and self.polisher is not None
+                and self.polisher.has_pending(sid_cur)
+            ):
+                with self._state_lock:
+                    self._polishing_wait = True
+                    self._polishing_wait_sid = sid_cur
+                try:
+                    self.overlay.set_status(i18n.t("status_polishing"))
+                except Exception:
+                    pass
+                self.polisher.finish_session(
+                    sid_cur,
+                    lambda s, was_cancelled: self.ui_q.put(("session", s, ("polish_finish", was_cancelled))),
+                )
+                return
+            self._deliver_final_text(ev_sid, cancel=False)
+        elif kind == "toggle_semantic":
+            self._toggle_semantic_polish()
+        elif kind == "semantic_ready":
+            gen = ev[1] if len(ev) > 1 else None
+            if (gen is None or gen == self._semantic_gen) and bool(getattr(pipeline, "SEMANTIC_POLISH", False)):
+                if self.notify:
+                    self.notify(i18n.t("notify_semantic_ready"))
+                if self.tray is not None and hasattr(self.tray, "refresh"):
+                    self.tray.refresh()
+        elif kind == "semantic_degraded":
+            if len(ev) >= 3:
+                self._on_semantic_degraded(ev[1], ev[2])
+            else:
+                self._on_semantic_degraded(None, ev[1])
         elif kind == "choose_model":
             self._choose_model_dir()
         elif kind == "select_model":
@@ -1937,6 +2311,7 @@ class Controller:
                 self.active
                 or self._pending_mode is not None
                 or self._hold_state != _HOLD_IDLE
+                or self._polishing_wait
             )
         if busy:
             if self.notify:
@@ -2371,6 +2746,7 @@ class Controller:
                 self.active
                 or self._pending_mode is not None
                 or self._hold_state != _HOLD_IDLE
+                or self._polishing_wait
             )
         if rec_busy:
             if self.notify:
@@ -2940,10 +3316,13 @@ class Controller:
             except Exception:
                 subprocess.Popen(["notepad.exe", str(hw_path)])
             if getattr(self, "notify", None):
-                msg = i18n.t("notify_hotwords_opened")
-                eng = getattr(self, "engine", None)
-                if eng is not None and not pipeline.model_supports_native_hotwords(eng.model_type):
-                    msg += "\n" + i18n.t("notify_hotwords_no_native") % eng.model_type
+                if bool(getattr(pipeline, "SEMANTIC_POLISH", False)):
+                    msg = i18n.t("notify_hotwords_opened_semantic")
+                else:
+                    msg = i18n.t("notify_hotwords_opened")
+                    eng = getattr(self, "engine", None)
+                    if eng is not None and not pipeline.model_supports_native_hotwords(eng.model_type):
+                        msg += "\n" + i18n.t("notify_hotwords_no_native") % eng.model_type
                 self.notify(msg)
         except Exception as exc:
             log("open hotwords failed: %s" % exc)
@@ -2958,6 +3337,8 @@ class Controller:
         pipeline.invalidate_models_cache()
         self.engine = new_engine
         self._model_load_failed = False
+        if getattr(self, "polisher", None) is not None and hasattr(self, "_sync_polisher_hotwords"):
+            self._sync_polisher_hotwords(force=True)
         vad_rt = pipeline.get_vad_runtime()
         vad_rt.ensure_initialized(pipeline.current_vad_settings(), log=log)
         vad_fallback = vad_rt.consume_fallback_reason()
@@ -2975,7 +3356,11 @@ class Controller:
             msg = i18n.t("notify_model_updated") % (pipeline.MODEL_DIR, new_engine.model_type)
             if vad_fallback:
                 msg += "\n" + i18n.t("notify_vad_fallback_rms")
-            if pipeline.load_hotwords() and not pipeline.model_supports_native_hotwords(new_engine.model_type):
+            if (
+                pipeline.load_hotwords()
+                and not pipeline.model_supports_native_hotwords(new_engine.model_type)
+                and not bool(getattr(pipeline, "SEMANTIC_POLISH", False))
+            ):
                 msg += "\n" + i18n.t("notify_hotwords_no_native") % new_engine.model_type
             self.notify(msg)
 
@@ -3020,6 +3405,7 @@ class Controller:
                     getattr(self, "active", False)
                     or getattr(self, "_pending_mode", None) is not None
                     or getattr(self, "_hold_state", _HOLD_IDLE) != _HOLD_IDLE
+                    or getattr(self, "_polishing_wait", False)
                 ):
                     busy_key = "notify_busy_recording"
                 elif getattr(self, "_bench_running", False):
@@ -3036,6 +3422,7 @@ class Controller:
                 getattr(self, "active", False)
                 or getattr(self, "_pending_mode", None) is not None
                 or getattr(self, "_hold_state", _HOLD_IDLE) != _HOLD_IDLE
+                or getattr(self, "_polishing_wait", False)
             ):
                 busy_key = "notify_busy_recording"
             elif getattr(self, "_bench_running", False):
@@ -3084,6 +3471,7 @@ class Controller:
             getattr(self, "active", False)
             or getattr(self, "_pending_mode", None) is not None
             or getattr(self, "_hold_state", _HOLD_IDLE) != _HOLD_IDLE
+            or getattr(self, "_polishing_wait", False)
         ):
             if getattr(self, "notify", None):
                 self.notify(i18n.t("notify_busy_recording"))
@@ -3111,25 +3499,28 @@ class Controller:
             self._choose_model_open = False
 
 
-def type_text(text):
-    """剪贴板 + Ctrl+V 把文字键入当前窗口；剪贴板瞬时占用时短重试且不外抛。"""
+def copy_text_only(text):
+    """仅将文字复制到剪贴板（不发 Ctrl+V），供焦点窗口切换保护使用；瞬时占用时短重试。"""
     if not text:
         return False
     import pyperclip
 
-    copied = False
     last_exc = None
     for attempt in range(3):
         try:
             pyperclip.copy(text)
-            copied = True
-            break
+            return True
         except Exception as exc:
             last_exc = exc
             if attempt < 2:
                 time.sleep(0.05)
-    if not copied:
-        log("clipboard copy failed after retries: %s" % last_exc)
+    log("clipboard copy failed after retries: %s" % last_exc)
+    return False
+
+
+def type_text(text):
+    """剪贴板 + Ctrl+V 把文字键入当前窗口；剪贴板瞬时占用时短重试且不外抛。"""
+    if not copy_text_only(text):
         return False
     time.sleep(0.06)
     try:
@@ -3337,10 +3728,15 @@ def main():
         ready_msg = ctrl._ready_notify_text(engine.model_type)
         if vad_fallback:
             ready_msg += "\n" + i18n.t("notify_vad_fallback_rms")
-        if pipeline.load_hotwords() and not pipeline.model_supports_native_hotwords(engine.model_type):
+        if (
+            pipeline.load_hotwords()
+            and not pipeline.model_supports_native_hotwords(engine.model_type)
+            and not bool(getattr(pipeline, "SEMANTIC_POLISH", False))
+        ):
             ready_msg += "\n" + i18n.t("notify_hotwords_no_native") % engine.model_type
         tray.notify(ready_msg)
         log("model ready: %s (vad=%s)" % (engine.model_type, vad_rt.active_engine))
+        ctrl.init_semantic_if_enabled()
 
     # 启动后后台节流检查更新（**有配置 update_repo 才生效**），有新版弹通知并点亮菜单。
     # 未配置时静默跳过：与旧 fork 的 no_repo 早退同义（模板 repo= 缺省会回退出厂仓库，
@@ -3374,6 +3770,7 @@ def main():
                 except Exception:
                     pass
         ctrl.cancel_benchmark()
+        ctrl.shutdown_semantic()
         ctrl.hook.stop()
         ctrl.stop_worker()
         ctrl.finish(cancel=True)

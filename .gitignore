@@ -25,8 +25,9 @@ local-speak2text-taskbar.ico
 .vscode/
 .idea/
 
-# ASR 模型资源（2GB+，不入库）
+# ASR / LLM 模型资源（大体积权重与推理引擎，不入库）
 asr-modules/
+llm-modules/
 models/
 
 # 内置神经 VAD 模型由 tools/fetch_vad.py 按 SHA-256 拉取，打包进 release，不提交入 git

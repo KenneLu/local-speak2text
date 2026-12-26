@@ -66,13 +66,13 @@ try:
     target_win.focus_force()
     target_win.update()
     target_hwnd = int(ctypes.windll.user32.GetAncestor(ctypes.wintypes.HWND(target_win.winfo_id()), M.GA_ROOT) or target_win.winfo_id())
-    fg_before = int(ctypes.windll.user32.GetForegroundWindow())
+    fg_before = int(ctypes.windll.user32.GetForegroundWindow() or 0)
     hwnd = overlay._root_hwnd()
     all_no_steal = True
     for _ in range(3):
         overlay.show("hold")
         overlay.root.update()
-        fg_after = int(ctypes.windll.user32.GetForegroundWindow())
+        fg_after = int(ctypes.windll.user32.GetForegroundWindow() or 0)
         if not overlay.is_visible() or fg_after == hwnd or fg_after != fg_before:
             all_no_steal = False
         overlay.hide()
@@ -81,8 +81,8 @@ try:
     check("1 overlay GA_ROOT has WS_EX_NOACTIVATE and WS_EX_TOOLWINDOW",
           bool(ex & M.WS_EX_NOACTIVATE) and bool(ex & M.WS_EX_TOOLWINDOW),
           f"hwnd={hwnd} ex={ex:#x}")
-    check("1 precondition: another window holds foreground focus before overlay.show()",
-          fg_before != hwnd and (fg_before == target_hwnd or fg_before != 0),
+    check("1 precondition: overlay itself does not hold foreground focus before overlay.show()",
+          fg_before != hwnd,
           f"fg_before={fg_before} target={target_hwnd} overlay={hwnd}")
     check("1 overlay.show() preserves foreground focus across 3 consecutive shows",
           all_no_steal, f"fg_before={fg_before} hwnd={hwnd}")

@@ -60,6 +60,14 @@ ASR_LANGUAGE = "auto"
 VALID_ASR_LANGUAGES = frozenset({"auto", "zh", "en", "yue", "ja", "ko"})
 PUNCT_MODEL_DIR = ""
 
+# 离线语义整理配置（默认关闭，仅在用户勾选托盘开关且 llm-modules 资产完整时启用）
+SEMANTIC_POLISH = False
+SEMANTIC_SERVER_PATH = ""
+SEMANTIC_MODEL_PATH = ""
+SEMANTIC_THREADS = 8
+SEMANTIC_SEG_TIMEOUT = 4.0
+SEMANTIC_FINISH_TIMEOUT = 3.5
+
 # 两级 mtime_ns 模型目录枚举缓存（供托盘「选择模型 ▸」高频签名检查零扫盘）
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE = {}
@@ -320,6 +328,8 @@ def load_config(log=None):
     global VAD_ENGINE, VAD_MODEL_PATH, VAD_THRESHOLD, MIN_SILENCE_SECONDS
     global MIN_SPEECH_SECONDS, VAD_ONSET_PADDING_SECONDS, MAX_SEGMENT_SECONDS
     global SILENCE_END, ASR_LANGUAGE, PUNCT_MODEL_DIR
+    global SEMANTIC_POLISH, SEMANTIC_SERVER_PATH, SEMANTIC_MODEL_PATH
+    global SEMANTIC_THREADS, SEMANTIC_SEG_TIMEOUT, SEMANTIC_FINISH_TIMEOUT
 
     warn = log or perf_log
     cfg = {}
@@ -358,6 +368,12 @@ def load_config(log=None):
     )
     ASR_LANGUAGE = _cfg_choice(cfg, "asr_language", "auto", VALID_ASR_LANGUAGES, warn)
     PUNCT_MODEL_DIR = _cfg_str(cfg, "punct_model_dir", "", warn)
+    SEMANTIC_POLISH = _cfg_bool(cfg, "semantic_polish", False, warn)
+    SEMANTIC_SERVER_PATH = _cfg_str(cfg, "semantic_server_path", "", warn)
+    SEMANTIC_MODEL_PATH = _cfg_str(cfg, "semantic_model_path", "", warn)
+    SEMANTIC_THREADS = _cfg_int(cfg, "semantic_threads", min(NUM_THREADS_CFG, 8), 1, 32, warn)
+    SEMANTIC_SEG_TIMEOUT = _cfg_float(cfg, "semantic_seg_timeout_seconds", 4.0, 1.0, 15.0, warn)
+    SEMANTIC_FINISH_TIMEOUT = _cfg_float(cfg, "semantic_finish_timeout_seconds", 3.5, 0.5, 15.0, warn)
 
     raw_model = cfg.get("model_dir")
     if raw_model is not None and not isinstance(raw_model, str):

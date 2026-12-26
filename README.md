@@ -22,7 +22,7 @@ Default hotkeys below can be customized, cleared (disabled), or reset to default
 | Left-Ctrl+Space (`lctrl+space`) | Toggle continuous mode: speak and text keeps flowing. Press again to finish and type (does not hijack `Ctrl+Shift+Space` or other combos) |
 | Esc | Cancel the current utterance (nothing is typed; reserved globally) |
 
-Tray menu (right-click the icon): **Guide**, **Auto gain**, **Select model ▸** (auto-detected cascading list + background non-blocking switch + Refresh / Choose other folder), **Benchmark models**, **Edit hotwords...**, **Copy AI one-click model setup prompt**, **Open log folder**, **Hotkey settings...**, **Start with Windows**, **Language** (中文/English), check for updates, quit.
+Tray menu (right-click the icon): **Guide**, **Auto gain**, **Offline semantic polish** (optional local LLM cleanup), **Select model ▸** (auto-detected cascading list + background non-blocking switch + Refresh / Choose other folder), **Benchmark models**, **Edit hotwords...**, **Copy AI one-click model setup prompt**, **Open log folder**, **Hotkey settings...**, **Start with Windows**, **Language** (中文/English), check for updates, quit.
 
 ## Models
 
@@ -56,6 +56,23 @@ Measured on the dev machine (Intel Core i7-10700, 8 CPU threads, 6-case standard
 
 \* Models without built-in ITN output Chinese numerals (`二零二六年`) on case `03_itn_numbers`, lowering total Match % by ~9 percentage points; `x-asr-zipformer (beam+hotwords)` and `Qwen3-ASR-0.6B` both score 100% across the other 5 cases. RTF = processing time ÷ audio duration (below 1.0 keeps up with speech; lower is faster).
 
+## Offline Semantic Polish (Optional)
+
+Toggle **Offline semantic polish** from the tray menu to run a fully local, loopback-only (`127.0.0.1`) `llama-server` subprocess that cleans spoken fillers (`呃/嗯/那个`), smooths punctuation, and applies your `hotwords.txt` across **every** ASR model (including `SenseVoice` and `FireRedASR2-CTC`):
+
+1. Unpack Windows x64 CPU `llama-server.exe` together with its companion DLLs (from [ggml-org/llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases)) plus one compact `Q4_K_M` `.gguf` model (e.g. `Qwen3.5-0.8B-Q4_K_M.gguf` from [Hugging Face](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) or ModelScope) inside `llm-modules\` next to `local-speak2text.exe`.
+2. Enable Tray > **Offline semantic polish**. While speaking, live preview appears in light gray (`#8A9199`), committed raw ASR appears in blue-gray (`#4A6572`), and polished sentences turn crisp black (`#1F1F1F`) in place. Saving `hotwords.txt` automatically reloads on the next dictation with zero restart.
+3. Safety guardrails: `llama-server` runs inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`), authenticates via environment variable `LLAMA_API_KEY` only, enforces 4-layer anti-thinking & output validation (lossless fallback to raw ASR on timeout/anomaly/auto-degrade), cancels in-flight SSE requests on `Esc` in milliseconds, and checks `GetForegroundWindow()` before pasting — if you switched windows while polishing, text is copied to the clipboard with a tray notice instead of auto-pasting into the wrong window.
+
+Measured on the dev machine (Intel Core i7-10700, pure CPU 8 threads, 20-case anti-hallucination/anti-answer suite, static prefix KV cache hit on every request):
+
+| Local LLM (`Q4_K_M`) | Size | Boot | 30-char P50 / P95 | Speed | `cache_n` | 20-Case Automated\* | Notes |
+|---|---|---|---|---|---|---|---|
+| **Qwen3.5-0.8B-Q4_K_M** | 507.8 MB | 1.14s | **0.46s / 0.57s** | **46.4 tok/s** | 311 | **19/20 (95.0%)** | Recommended daily pick: half the size, ~2× faster, 4/4 anti-answer traps passed |
+| Qwen3-1.7B-Q4_K_M | 1223.0 MB | 1.34s | 0.85s / 1.10s | 25.0 tok/s | 324 | 18/20 (90.0%) | Clean punctuation & `PyInstaller`, but slipped on one self-correction (`周三` vs `周四`) |
+
+\* Sub-1B quantized models are ultra-fast and pass all 4 anti-answer/anti-code traps cleanly, while occasionally introducing minor phrasing tweaks (e.g. pronoun/wording drift on 1–2 cases) or missing rare compound hotwords; any severe drift, `<think>` leak, or timeout losslessly falls back to the raw ASR transcript.
+
 ## Configuration and data
 
 Everything the app writes lives in `%LOCALAPPDATA%\local-speak2text\`, never in the folder you unpacked:
@@ -68,7 +85,7 @@ logs\          rotating app log and per-recognition timing metrics (transcript t
 logs\crash\    per-incident crash logs (keeps latest 10; falls back to %TEMP%\local-speak2text\crash\ when unwritable)
 ```
 
-Key settings: `language` (UI language `zh` / `en` / `auto`), `asr_language` (ASR language hint `auto` / `zh` / `en` / `yue` / `ja` / `ko`), `vad_engine` (segmentation backend; defaults to bundled neural `silero`, with `ten` and `rms` fallback), `min_silence_seconds` (pause split threshold, default `0.7`), `vad_onset_padding_seconds` (first-segment onset pre-roll, default `0.3`), `update_repo` (`owner/repo`, enables update checks), `num_threads` (ONNX threads — 8 measured fastest on a 16-thread CPU), `model_dir`, `hotkey_hold` (default `rctrl`), `hotkey_toggle` (default `lctrl+space`), `hold_tap_ms` (mistouch tap delay, default `150` ms, `0..500`, `0` disables), `hold_release_debounce_ms` (release-bounce grace window, default `200` ms, `0..500`, `0` disables). Point `LOCAL_SPEAK2TEXT_CONFIG` at a config file for tests/portable use; `LOCAL_SPEAK2TEXT_DATA_DIR` redirects the whole data root (tests/CI must use it so they never share files with a running tray instance).
+Key settings: `language` (UI language `zh` / `en` / `auto`), `asr_language` (ASR language hint `auto` / `zh` / `en` / `yue` / `ja` / `ko`), `vad_engine` (segmentation backend; defaults to bundled neural `silero`, with `ten` and `rms` fallback), `min_silence_seconds` (pause split threshold, default `0.7`), `vad_onset_padding_seconds` (first-segment onset pre-roll, default `0.3`), `semantic_polish` (optional local LLM semantic polish, default `false`), `semantic_threads` / `semantic_seg_timeout_seconds` / `semantic_finish_timeout_seconds`, `update_repo` (`owner/repo`, enables update checks), `num_threads` (ONNX threads — 8 measured fastest on a 16-thread CPU), `model_dir`, `hotkey_hold` (default `rctrl`), `hotkey_toggle` (default `lctrl+space`), `hold_tap_ms` (mistouch tap delay, default `150` ms, `0..500`, `0` disables), `hold_release_debounce_ms` (release-bounce grace window, default `200` ms, `0..500`, `0` disables). Point `LOCAL_SPEAK2TEXT_CONFIG` at a config file for tests/portable use; `LOCAL_SPEAK2TEXT_DATA_DIR` redirects the whole data root (tests/CI must use it so they never share files with a running tray instance).
 
 ## Updating
 
