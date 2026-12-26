@@ -843,6 +843,8 @@ class Controller:
         self.live = ""
         self.last_seg = 0
         self._live_seg = 0
+        self._speech_detected = False
+        self._recognizing_shown = False
         self.ui_q = queue.Queue()
         self.on_finish = None
         self.notify = None
@@ -1323,6 +1325,8 @@ class Controller:
             self.live = ""
             self.last_seg = 0
             self._live_seg = 0
+            self._speech_detected = False
+            self._recognizing_shown = False
             if mode == "hold" and self._hold_state == _HOLD_IDLE:
                 self._hold_state = _HOLD_RECORDING
         self._set_recording(True)
@@ -1414,7 +1418,7 @@ class Controller:
         if cancel:
             pipe.finish(cancel=True)
         else:
-            self.ui_q.put(("session", sid, ("status", i18n.t("status_recognizing"))))
+            # 由 Pipeline 依据是否存在待解码语音片段决定是否发出 recognizing 状态，纯静音静默收窗
             pipe.finish(cancel=False)
 
     # ---------- 事件处理 ----------
@@ -1437,6 +1441,8 @@ class Controller:
             self.live = ""
             self.last_seg = 0
             self._live_seg = 0
+            self._speech_detected = False
+            self._recognizing_shown = False
             self.pipe = None
             if (
                 self._hold_rearm_pending
@@ -1499,11 +1505,19 @@ class Controller:
         finally:
             self._schedule_poll()
 
-    def _listening_status_text(self, mode):
+    def _listening_status_text(self, mode, speech_detected=False):
         hold_lbl, toggle_lbl = self.hotkey_labels()
         if mode == "hold":
-            return i18n.t("status_listening_hold", hold=hold_lbl)
-        return i18n.t("status_listening_cont", toggle=toggle_lbl)
+            key = "status_listening_hold_speech" if speech_detected else "status_listening_hold"
+            return i18n.t(key, hold=hold_lbl)
+        key = "status_listening_cont_speech" if speech_detected else "status_listening_cont"
+        return i18n.t(key, toggle=toggle_lbl)
+
+    def _render_overlay_text(self):
+        live_disp = (self.live or "").strip()
+        if live_disp and pipeline.needs_segment_space(self.committed, live_disp):
+            live_disp = " " + live_disp
+        self.overlay.set_text(self.committed, live_disp)
 
     def _handle(self, ev):
         kind = ev[0]
@@ -1521,19 +1535,45 @@ class Controller:
         dprint(f"[ui] event {kind}")
         if kind == "show_ui":
             mode = ev[1]
+            self._speech_detected = False
+            self._recognizing_shown = False
             self.overlay.show(mode)
-            self.overlay.set_status(self._listening_status_text(mode))
+            self.overlay.set_status(self._listening_status_text(mode, speech_detected=False))
             self.overlay.set_text("", "")
         elif kind == "refresh_status_lang":
             with self._state_lock:
                 is_active = self.active
                 is_hold = self.hold
-                is_finishing = self.finishing
             if is_active and getattr(self.overlay, "is_visible", lambda: False)():
-                if is_finishing:
+                if self._recognizing_shown:
                     self.overlay.set_status(i18n.t("status_recognizing"))
                 else:
-                    self.overlay.set_status(self._listening_status_text("hold" if is_hold else "cont"))
+                    self.overlay.set_status(
+                        self._listening_status_text(
+                            "hold" if is_hold else "cont",
+                            speech_detected=self._speech_detected,
+                        )
+                    )
+        elif kind == "speech_detected":
+            self._speech_detected = True
+            with self._state_lock:
+                is_active = self.active
+                is_hold = self.hold
+                is_finishing = self.finishing
+            if is_active and not is_finishing and not self._recognizing_shown:
+                self.overlay.set_status(
+                    self._listening_status_text("hold" if is_hold else "cont", speech_detected=True)
+                )
+        elif kind == "recognizing":
+            self._recognizing_shown = True
+            with self._state_lock:
+                is_active = self.active
+            if is_active:
+                self.overlay.set_status(i18n.t("status_recognizing"))
+        elif kind == "clear_live":
+            self.live = ""
+            self._live_seg = 0
+            self._render_overlay_text()
         elif kind == "status":
             self.overlay.set_status(ev[1])
         elif kind == "live":
@@ -1544,16 +1584,23 @@ class Controller:
                     return
                 self._live_seg = seg_id
                 self.live = text
-                self.overlay.set_text(self.committed, self.live)
+                self._render_overlay_text()
         elif kind == "commit":
             _, seg_id, text = ev
             if seg_id > self.last_seg:
                 self.last_seg = seg_id
-                self.committed += text
+                self.committed = pipeline.join_segments([self.committed, text])
                 if self._live_seg <= seg_id:
                     self.live = ""
                     self._live_seg = 0
-                self.overlay.set_text(self.committed, self.live)
+                self._render_overlay_text()
+                with self._state_lock:
+                    is_cont_idle = self.active and not self.hold and not self.finishing
+                if is_cont_idle and not self.live and not self._recognizing_shown:
+                    self._speech_detected = False
+                    self.overlay.set_status(
+                        self._listening_status_text("cont", speech_detected=False)
+                    )
         elif kind == "error":
             with self._state_lock:
                 if ev_sid is not None and self._session_id != ev_sid:
@@ -1592,7 +1639,7 @@ class Controller:
             self._set_recording(False)
         elif kind == "finish":
             cancel = ev[1]
-            text = "" if cancel else (self.committed + self.live)
+            text = "" if cancel else pipeline.join_segments([self.committed, self.live])
             # 先隐藏浮窗复位状态，再发送 Ctrl+V，杜绝浮窗截留粘贴键；
             # 若存在快速双击续录意向，须等粘贴完成后再起录避免与 Ctrl+V 并发
             should_rearm = self._reset_session_ui(expected_sid=ev_sid, defer_rearm=True)
@@ -2350,6 +2397,9 @@ class Controller:
             load_config()
             self.engine = new_engine
             self._model_load_failed = False
+            vad_rt = pipeline.get_vad_runtime()
+            vad_rt.ensure_initialized(pipeline.current_vad_settings(), log=log)
+            vad_fallback = vad_rt.consume_fallback_reason()
             if not self.hook_started:
                 start_hook_fn = getattr(self, "start_hook", None)
                 if callable(start_hook_fn):
@@ -2361,7 +2411,10 @@ class Controller:
                 tray.set_title(i18n.t("tray_ready") % (APP_NAME, new_engine.model_type))
             if self.notify:
                 # 同上：通知里印的必须是刚生效的那个目录（`load_config()` 已在上面跑过）
-                self.notify(i18n.t("notify_model_updated") % (pipeline.MODEL_DIR, new_engine.model_type))
+                msg = i18n.t("notify_model_updated") % (pipeline.MODEL_DIR, new_engine.model_type)
+                if vad_fallback:
+                    msg += "\n" + i18n.t("notify_vad_fallback_rms")
+                self.notify(msg)
         finally:
             self._choose_model_open = False
 
@@ -2585,10 +2638,15 @@ def main():
     else:
         ctrl.engine = engine
         ctrl._model_load_failed = False
+        vad_rt = pipeline.init_vad_runtime(log=log)
+        vad_fallback = vad_rt.consume_fallback_reason()
         ctrl.start_hook()
         tray.set_title(i18n.t("tray_ready") % (APP_NAME, engine.model_type))
-        tray.notify(ctrl._ready_notify_text(engine.model_type))
-        log("model ready: %s" % engine.model_type)
+        ready_msg = ctrl._ready_notify_text(engine.model_type)
+        if vad_fallback:
+            ready_msg += "\n" + i18n.t("notify_vad_fallback_rms")
+        tray.notify(ready_msg)
+        log("model ready: %s (vad=%s)" % (engine.model_type, vad_rt.active_engine))
 
     # 启动后后台节流检查更新（**有配置 update_repo 才生效**），有新版弹通知并点亮菜单。
     # 未配置时静默跳过：与旧 fork 的 no_repo 早退同义（模板 repo= 缺省会回退出厂仓库，
@@ -2670,7 +2728,15 @@ def smoke():
             raise RuntimeError(i18n.t("smoke_model_dir_missing", pipeline.MODEL_DIR))
         engine = AsrEngine()
         del engine
-        _write_smoke_log("OK model_dir=" + pipeline.MODEL_DIR)
+        vad_rt = pipeline.init_vad_runtime()
+        if pipeline.VAD_ENGINE == "silero" and vad_rt.active_engine != "silero":
+            raise RuntimeError(
+                "bundled Silero VAD failed to initialize: %s"
+                % (vad_rt.fallback_reason or "unknown")
+            )
+        _write_smoke_log(
+            "OK model_dir=%s vad=%s" % (pipeline.MODEL_DIR, vad_rt.active_engine)
+        )
         return 0
     except Exception as e:
         _write_smoke_log("FAIL " + str(e))

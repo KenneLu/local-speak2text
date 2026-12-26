@@ -28,3 +28,7 @@ local-speak2text-taskbar.ico
 # ASR 模型资源（2GB+，不入库）
 asr-modules/
 models/
+
+# 内置神经 VAD 模型由 tools/fetch_vad.py 按 SHA-256 拉取，打包进 release，不提交入 git
+resources/vad/*.onnx
+resources/vad/*.tmp

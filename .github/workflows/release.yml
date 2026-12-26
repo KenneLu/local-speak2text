@@ -47,11 +47,16 @@ jobs:
           Copy-Item sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/model.int8.onnx asr-modules/sensevoice-small-int8/
           Copy-Item sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/tokens.txt asr-modules/sensevoice-small-int8/
           Copy-Item sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/test_wavs/zh.wav asr-modules/test_zh.wav
+          Remove-Item -Force -ErrorAction SilentlyContinue sv.tar.bz2
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17
+
+      - name: Fetch and verify bundled Silero VAD model
+        run: python tools/fetch_vad.py
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy sherpa-onnx sounddevice pystray pillow pyperclip pyinstaller
+          pip install numpy "sherpa-onnx>=2.0.4,<3" sounddevice pystray pillow pyperclip pyinstaller
 
       - name: Read version from app_params.py
         id: version

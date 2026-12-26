@@ -510,9 +510,13 @@ try:
         shutil.rmtree(M.temp_kit.temp_root() / "crash", ignore_errors=True)
 
     # D3：--smoke 结果文件写不出时不抛，成功/失败退出码照旧。
+    _orig_init_vad = M.pipeline.init_vad_runtime
     M.tray_kit.mutex_name_is_valid = lambda *_a, **_k: True
     M.load_config = lambda: None
     M.pipeline.MODEL_DIR = _TMP
+    M.pipeline.init_vad_runtime = lambda *a, **k: types.SimpleNamespace(
+        active_engine="silero", fallback_reason=None
+    )
     M.AsrEngine = lambda *a, **k: types.SimpleNamespace(model_type="stub")
     bad_path = str(Path(_TMP) / "no-such-dir" / "deeper" / "smoke.log")
     good_path = str(Path(_TMP) / "smoke-result.log")
@@ -541,6 +545,7 @@ try:
     M.load_config = _SAVED["load_config"]
     M._smoke_log_path = _SAVED["smoke_path"]
     M.pipeline.MODEL_DIR = _SAVED["pipeline_model_dir"]
+    M.pipeline.init_vad_runtime = _orig_init_vad
     M.AsrEngine = _SAVED["engine"]
 
     # D4：threading.excepthook 记录最近一次崩溃（托盘线程异步失败的详情来源）并落盘。

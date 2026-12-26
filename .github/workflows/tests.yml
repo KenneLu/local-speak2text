@@ -34,14 +34,17 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install numpy sherpa-onnx sounddevice pystray pillow pyperclip
+          pip install numpy "sherpa-onnx>=2.0.4,<3" sounddevice pystray pillow pyperclip
+
+      - name: Fetch and verify bundled Silero VAD model
+        run: python tools/fetch_vad.py
 
       # The full pipeline selftest and benchmark suites need local ASR models,
       # which are not committed to git (2GB). Compile, unit suites, i18n, icon
       # generation and local OTA checks run everywhere; model-dependent checks
       # run when asr-modules/ is present.
       - name: Compile check
-        run: python -m py_compile src/main.py src/pipeline.py src/hotkeys.py src/template/i18n/i18n.py src/icons.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py
+        run: python -m py_compile src/main.py src/pipeline.py src/vad.py src/hotkeys.py src/template/i18n/i18n.py src/icons.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py
 
       - name: Temp-dir gate self-check (temp_kit)
         run: python -u tests/temp_gate_selfcheck.py

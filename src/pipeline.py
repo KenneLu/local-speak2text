@@ -1,14 +1,20 @@
 # -*- coding: utf-8 -*-
-"""识别流水线：录音缓冲 + VAD 断句 + 滑动窗口实时识别。
+"""识别流水线：录音缓冲 + 神经 VAD 断句（Silero/TEN，自动降级 RMS）+ 多拍实时识别。
 
 与界面/热键解耦，事件通过 sink.put((类型, 参数)) 对外通知：
-    ("live",   seg_id, 文本)  当前片段的最新实时结果
-    ("commit", seg_id, 文本)  某个片段已定稿（断句完成/最终结果）
-    ("finish", 是否取消)       整个会话结束，所有文本已提交完
-    ("error",  消息)          录音启动失败等错误
+    ("speech_detected", seg_id)  当前片段首次检出人声（供浮窗即时状态反馈）
+    ("live",            seg_id, 文本)  当前片段的最新实时结果
+    ("commit",          seg_id, 文本)  某个片段已定稿（断句完成/最终结果）
+    ("recognizing",)             松手收尾且存在待解码语音片段
+    ("clear_live",)              纯静音或噪声过滤结束前清空残留预览
+    ("finish",          是否取消) 整个会话结束，所有文本已提交完
+    ("error",           消息)     录音启动失败或识别/VAD 异常
 """
+from collections import deque
+import itertools
 import json
 import logging
+import math
 import os
 import queue
 import sys
@@ -21,20 +27,34 @@ import sherpa_onnx
 
 from template.appconfig import APP_ID
 from template.paths import APP_DIR, CONFIG_PATH as _USER_CONFIG_PATH, seed_config
+import vad as vad_mod
 
 SAMPLE_RATE = 16000
 NUM_THREADS = 8                # ONNX 解码线程数（config.json 可覆盖；实测本机 8 最优）
 MAX_NEW_TOKENS = 384          # 单片段最多生成的 token 数（约 40 秒中文）
 
-# VAD 参数
-FRAME_SECONDS = 0.02          # 每帧 20ms
-START_DEBOUNCE = 0.15         # 连续有声多久才认为开始说话
-SILENCE_END = 1.00            # 静音多久断句
-MAX_SEGMENT_SECONDS = 30.0    # 单片段硬上限（秒），超时强制断句
-MIN_SEGMENT = 0.30            # 短于该时长且无结果的片段丢弃
-PARTIAL_INTERVAL = 1.2        # 实时结果的刷新间隔（秒）
-SEGMENT_PADDING = 0.15        # 断句前后各多留的余量（秒），避免吞掉轻声首尾
-VAD_FLOOR = 0.005             # VAD 绝对音量下限（降低可捕获更轻的声音）
+# VAD 与实时预览参数（配置缺省时的出厂默认值）
+FRAME_SECONDS = 0.02          # RMS 兜底每帧 20ms
+START_DEBOUNCE = 0.15         # RMS 兜底连续有声去抖时长
+SILENCE_END = 0.70            # 静音多久断句（与 MIN_SILENCE_SECONDS 同步）
+MAX_SEGMENT_SECONDS = 30.0    # 单片段硬上限（秒）
+MIN_SEGMENT = 0.30            # RMS 兜底短于该时长的片段丢弃
+FIRST_PARTIAL_INTERVAL = 0.7  # 首拍实时预览间隔（秒，缩短起口盲窗）
+PARTIAL_INTERVAL = 1.0        # 后续实时预览基础间隔（秒）
+PARTIAL_ADAPTIVE_FACTOR = 2.5 # 慢模型自适应退避倍率（max(1.0, last_decode_s * 2.5)）
+PARTIAL_MIN_AUDIO_SEC = 0.15  # 触发预览的最短语音时长（秒）
+SEGMENT_PADDING = 0.15        # RMS 兜底断句前后余量（秒）
+VAD_FLOOR = 0.005             # RMS 兜底绝对音量下限
+
+# 神经 VAD 配置项（老配置缺省自动走内置 Silero）
+VAD_ENGINE = vad_mod.DEFAULT_VAD_ENGINE
+VAD_MODEL_PATH = ""
+VAD_THRESHOLD = vad_mod.DEFAULT_VAD_THRESHOLD
+MIN_SILENCE_SECONDS = vad_mod.DEFAULT_MIN_SILENCE_SECONDS
+MIN_SPEECH_SECONDS = vad_mod.DEFAULT_MIN_SPEECH_SECONDS
+VAD_ONSET_PADDING_SECONDS = vad_mod.DEFAULT_VAD_ONSET_PADDING_SECONDS
+ASR_LANGUAGE = "auto"
+VALID_ASR_LANGUAGES = frozenset({"auto", "zh", "en", "yue", "ja", "ko"})
 
 # 自动音量增益（AGC）：识别前把低音量音频放大到正常水平
 AUTO_GAIN_TARGET_RMS = 0.08   # 目标音量（RMS）
@@ -52,22 +72,90 @@ if os.path.isdir(LEGACY_MODELS_DIR) and not os.path.isdir(MODELS_DIR):
 DEFAULT_MODEL_DIR = os.path.join(MODELS_DIR, "sensevoice-small-int8")   # 默认模型：更轻、RTF 更低（1.4.0 起）
 MODEL_DIR = DEFAULT_MODEL_DIR
 MODEL_NAME = os.path.basename(MODEL_DIR)
-# 模型目录的**来源**（见 `_find_existing_model_dir`）：default / config / fallback / missing。
-# 之所以要显式记着它：现在的门禁只靠"向上查找回退"才绿，来源不打印出来就查不到这件事。
 MODEL_DIR_CONFIGURED = DEFAULT_MODEL_DIR   # 配置里写的（未回退前）的值
 MODEL_DIR_SOURCE = "default"
 
 AUTO_GAIN = True
 NUM_THREADS_CFG = NUM_THREADS  # config.json 可覆盖
 
+_VAD_RUNTIME = vad_mod.VadRuntime()
+
+
+def _is_ascii_alnum(ch):
+    return ("0" <= ch <= "9") or ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+
+
+_WESTERN_SPACE_AFTER = frozenset(",.;:!?)]}")
+
+
+def needs_segment_space(left, right):
+    """判断两段非空文本拼接时是否需要补一个半角空格。
+
+    规则：仅当左段末尾与右段开头均为 ASCII 字母/数字，或左段末尾为西文标点且右段开头为
+    ASCII 字母/数字时补空格；中文、中文标点及中英交界直接拼接。
+    """
+    a = (left or "").rstrip()
+    b = (right or "").lstrip()
+    if not a or not b:
+        return False
+    prev = a[-1]
+    nxt = b[0]
+    return (_is_ascii_alnum(prev) and _is_ascii_alnum(nxt)) or (
+        prev in _WESTERN_SPACE_AFTER and _is_ascii_alnum(nxt)
+    )
+
+
+def join_segments(parts):
+    """全工具唯一段间拼接函数（浮窗显示、收尾粘贴、selftest 与后续分句表共用）。"""
+    out = ""
+    for raw in parts:
+        seg = (raw or "").strip()
+        if not seg:
+            continue
+        if not out:
+            out = seg
+            continue
+        if needs_segment_space(out, seg):
+            out += " " + seg
+        else:
+            out += seg
+    return out
+
+
+def current_vad_settings():
+    """基于当前模块配置快照构造不可变 VadSettings。"""
+    return vad_mod.VadSettings(
+        engine=VAD_ENGINE,
+        model_path=VAD_MODEL_PATH,
+        threshold=VAD_THRESHOLD,
+        min_silence_seconds=MIN_SILENCE_SECONDS,
+        min_speech_seconds=MIN_SPEECH_SECONDS,
+        onset_padding_seconds=VAD_ONSET_PADDING_SECONDS,
+        max_segment_seconds=MAX_SEGMENT_SECONDS,
+        sample_rate=SAMPLE_RATE,
+        num_threads=vad_mod.DEFAULT_VAD_NUM_THREADS,
+        vad_floor=VAD_FLOOR,
+        segment_padding=SEGMENT_PADDING,
+        min_segment=MIN_SEGMENT,
+    )
+
+
+def init_vad_runtime(log=None):
+    """启动期或配置变更后显式初始化并预热 VAD 运行时（返回 VadRuntime）。"""
+    return _VAD_RUNTIME.initialize(current_vad_settings(), log=log or perf_log)
+
+
+def get_vad_runtime():
+    return _VAD_RUNTIME
+
+
+def create_vad_session(log=None):
+    """分配一个独立的 VAD 会话实例（优先复用已预热池，并发时独立新建）。"""
+    return _VAD_RUNTIME.create_session(current_vad_settings(), log=log or perf_log)
+
 
 def _engine_default_model_dir():
-    """`AsrEngine()` 不带参数时，**此刻**会用的模型目录。
-
-    单独提出来，是为了让 `AsrEngine.__init__` 与 `describe_model_resolution()` 共用
-    **同一条取值规则**。两边各写一遍正是这个问题的成因：一边在定义时求值、一边在调用时
-    求值，于是"打印出来的目录"和"真正加载的目录"可以长期不一致，而谁也看不出来。
-    """
+    """`AsrEngine()` 不带参数时，**此刻**会用的模型目录（与 `__init__` 共用同一规则）。"""
     return MODEL_DIR
 
 
@@ -80,14 +168,7 @@ def _resolve_model_dir(value):
 
 
 def _find_existing_model_dir(configured):
-    """模型目录解析：配置值优先；不存在则向上层目录查找（release 包在仓库内时，
-    配置的相对 models/ 在 exe 旁不存在，但仓库根有）。最后回退内置两个已知模型。
-
-    返回 `(实际使用的目录, 来源)`，来源 ∈ {`"config"`, `"fallback"`, `"missing"`}。
-    **为什么要返回来源**：本仓当前的状态是"配置里那个 `models\\…` 早已改名成
-    `asr-modules\\…`"，于是**运行时**只是靠回退才绿。把回退暴露成可打印的事实，
-    等于让"绿灯的原因"可见——和 GATE 3 从"不崩就绿"升级为文本断言是同一条思路。
-    """
+    """模型目录解析：配置值优先；不存在则向上层目录查找；返回 `(目录, 来源)`。"""
     candidates = [configured]
     here = Path(BASE_DIR)
     for parent in [here] + list(here.parents)[:3]:
@@ -109,40 +190,22 @@ MODEL_SOURCE_LABEL = {
 
 
 def describe_model_resolution():
-    """**只读**地描述模型目录解析，供 GATE 3 打印"绿灯的原因"。不改任何全局。
-
-    三件事必须分开报，因为它们**不保证是同一个路径**——这正是要看见的东西：
-      `engine`     `AsrEngine()` 此刻实际会加载的目录（走 `_engine_default_model_dir`，
-                   与 `__init__` 同一条规则）。修复前它是**导入期快照**，与
-                   `resolved` 长期可以不一致；现在两者同源，若仍然不等，说明
-                   `load_config()` 没在配置改动后重跑过（`MODEL_DIR` 是陈旧的）。
-      `configured` 配置文件里 `model_dir` 解析后的路径（相对路径按 `BASE_DIR` 展开）。
-      `resolved`   走完 `_find_existing_model_dir` 的路径与来源（config/fallback/missing）。
-      `live_*`     **常驻实例**那份配置（`%LOCALAPPDATA%\\<APP_ID>\\config.json`）的状态。
-
-    为什么还要单列 `live_*`：构建期把 `<APP>_DATA_DIR` 钉到 `build/` 之后，`CONFIG_PATH`
-    会**跟着搬走**（它默认 = `USER_DATA_DIR/config.json`），而 `seed_config()` 会在新位置
-    播下一份**出厂** config（`model_dir` 是新路径）——于是"用户配置陈旧、只能靠回退"
-    这件事反而被遮住了。所以要单独、只读地去看常驻那份。
-    """
-    # `engine` = 此刻不带参数构造 `AsrEngine()` 会加载的目录。必须走**与 __init__ 同一条
-    # 取值规则**（`_engine_default_model_dir`）——旧写法读默认参数 `signature(...).default`
-    # 是把它当成"引擎实际会加载什么"的代理，而那个默认值恰恰是导入期快照。
+    """只读地描述模型目录解析，供 GATE 3 打印"绿灯的原因"。不改任何全局。"""
     engine_dir = str(_engine_default_model_dir())
 
     def _model_dir_of(path):
         try:
             with open(path, "r", encoding="utf-8-sig") as f:
-                return json.load(f).get("model_dir")
+                data = json.load(f)
+                return data.get("model_dir") if isinstance(data, dict) else None
         except Exception:
             return None
 
     raw = _model_dir_of(CONFIG_PATH)
     configured = _resolve_model_dir(raw)
     resolved, hit = _find_existing_model_dir(configured)
-    # 常驻配置：目录名 = APP_ID，与是否重定向数据根无关（重定向只换前缀，不换末级名）。
-    live_path = Path(os.environ.get("LOCALAPPDATA", "")) / os.path.basename(
-        os.path.dirname(str(_USER_CONFIG_PATH))) / "config.json"
+    # 常驻配置严格按 APP_ID 拼接，避免 CONFIG_PATH 指向嵌套隔离路径时拼错末级目录名
+    live_path = Path(os.environ.get("LOCALAPPDATA", "")) / APP_ID / "config.json"
     live_raw = _model_dir_of(str(live_path))
     live_configured = _resolve_model_dir(live_raw)
     return {
@@ -160,33 +223,156 @@ def describe_model_resolution():
     }
 
 
-def load_config():
+def _cfg_bool(cfg, key, default, warn):
+    if key not in cfg:
+        return default
+    val = cfg[key]
+    if isinstance(val, bool):
+        return val
+    warn(f"config {key}={val!r} is not bool; using default {default!r}")
+    return default
+
+
+def _cfg_float(cfg, key, default, lo, hi, warn):
+    if key not in cfg:
+        return default
+    val = cfg[key]
+    if isinstance(val, bool):
+        warn(f"config {key}={val!r} is bool; using default {default}")
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        warn(f"config {key}={val!r} invalid float; using default {default}")
+        return default
+    if not math.isfinite(num):
+        warn(f"config {key}={val!r} non-finite; using default {default}")
+        return default
+    clamped = max(lo, min(hi, num))
+    if clamped != num:
+        warn(f"config {key}={num} clamped to [{lo}, {hi}] -> {clamped}")
+    return clamped
+
+
+def _cfg_int(cfg, key, default, lo, hi, warn):
+    if key not in cfg:
+        return default
+    val = cfg[key]
+    if isinstance(val, bool):
+        warn(f"config {key}={val!r} is bool; using default {default}")
+        return default
+    try:
+        if isinstance(val, float):
+            if not math.isfinite(val):
+                raise ValueError("non-finite")
+            num = int(round(val))
+        else:
+            num = int(val)
+    except (TypeError, ValueError, OverflowError):
+        warn(f"config {key}={val!r} invalid int; using default {default}")
+        return default
+    clamped = max(lo, min(hi, num))
+    if clamped != num:
+        warn(f"config {key}={num} clamped to [{lo}, {hi}] -> {clamped}")
+    return clamped
+
+
+def _cfg_choice(cfg, key, default, valid, warn):
+    if key not in cfg:
+        return default
+    val = cfg[key]
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in valid:
+            return norm
+    warn(f"config {key}={val!r} unsupported (allowed: {sorted(valid)}); using default {default!r}")
+    return default
+
+
+def _cfg_str(cfg, key, default, warn):
+    if key not in cfg:
+        return default
+    val = cfg[key]
+    if val is None:
+        return default
+    if isinstance(val, str):
+        return val.strip()
+    warn(f"config {key}={val!r} is not string; using default {default!r}")
+    return default
+
+
+def load_config(log=None):
+    """逐字段解析、边界钳位并记录告警，确保单个非法字段绝不丢弃 model_dir 等有效配置。"""
     global AUTO_GAIN, SEGMENT_PADDING, VAD_FLOOR, MODEL_DIR, MODEL_NAME, NUM_THREADS_CFG
     global MODEL_DIR_CONFIGURED, MODEL_DIR_SOURCE
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
-            cfg = json.load(f)
-        AUTO_GAIN = bool(cfg.get("auto_gain", True))
-        SEGMENT_PADDING = float(cfg.get("segment_padding", 0.15))
-        VAD_FLOOR = float(cfg.get("vad_floor", 0.005))
-        raw = cfg.get("model_dir")
-        configured = _resolve_model_dir(raw)
-        MODEL_DIR, hit = _find_existing_model_dir(configured)
-        MODEL_DIR_CONFIGURED = configured
-        # 来源要区分"配置没写"与"配置写了但没命中"——否则内置默认会被误报成"来自配置"。
-        if not raw:
-            MODEL_DIR_SOURCE = "default"
-        else:
-            MODEL_DIR_SOURCE = hit
-        MODEL_NAME = os.path.basename(os.path.normpath(MODEL_DIR))
-        NUM_THREADS_CFG = max(1, int(cfg.get("num_threads", NUM_THREADS)))
-    except Exception:
-        pass
+    global VAD_ENGINE, VAD_MODEL_PATH, VAD_THRESHOLD, MIN_SILENCE_SECONDS
+    global MIN_SPEECH_SECONDS, VAD_ONSET_PADDING_SECONDS, MAX_SEGMENT_SECONDS
+    global SILENCE_END, ASR_LANGUAGE
+
+    warn = log or perf_log
+    cfg = {}
+    if os.path.isfile(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
+                raw_cfg = json.load(f)
+            if isinstance(raw_cfg, dict):
+                cfg = raw_cfg
+            else:
+                warn("config.json root is not an object; using defaults")
+        except Exception as exc:
+            warn(f"failed to read config.json ({exc}); using defaults")
+
+    AUTO_GAIN = _cfg_bool(cfg, "auto_gain", True, warn)
+    SEGMENT_PADDING = _cfg_float(cfg, "segment_padding", vad_mod.DEFAULT_SEGMENT_PADDING, 0.0, 1.0, warn)
+    VAD_FLOOR = _cfg_float(cfg, "vad_floor", vad_mod.DEFAULT_VAD_FLOOR, 0.0005, 0.2, warn)
+    NUM_THREADS_CFG = _cfg_int(cfg, "num_threads", NUM_THREADS, 1, 64, warn)
+
+    # 神经 VAD 配置（老配置缺省全部安全回落 Silero 默认值且不覆写用户磁盘文件）
+    VAD_ENGINE = _cfg_choice(cfg, "vad_engine", vad_mod.DEFAULT_VAD_ENGINE, vad_mod.VALID_VAD_ENGINES, warn)
+    VAD_MODEL_PATH = _cfg_str(cfg, "vad_model_path", "", warn)
+    VAD_THRESHOLD = _cfg_float(cfg, "vad_threshold", vad_mod.DEFAULT_VAD_THRESHOLD, 0.05, 0.95, warn)
+    MIN_SILENCE_SECONDS = _cfg_float(
+        cfg, "min_silence_seconds", vad_mod.DEFAULT_MIN_SILENCE_SECONDS, 0.15, 5.0, warn
+    )
+    SILENCE_END = MIN_SILENCE_SECONDS
+    MIN_SPEECH_SECONDS = _cfg_float(
+        cfg, "min_speech_seconds", vad_mod.DEFAULT_MIN_SPEECH_SECONDS, 0.05, 2.0, warn
+    )
+    VAD_ONSET_PADDING_SECONDS = _cfg_float(
+        cfg, "vad_onset_padding_seconds", vad_mod.DEFAULT_VAD_ONSET_PADDING_SECONDS, 0.0, 1.0, warn
+    )
+    MAX_SEGMENT_SECONDS = _cfg_float(
+        cfg, "max_segment_seconds", vad_mod.DEFAULT_MAX_SEGMENT_SECONDS, 5.0, 60.0, warn
+    )
+    ASR_LANGUAGE = _cfg_choice(cfg, "asr_language", "auto", VALID_ASR_LANGUAGES, warn)
+
+    raw_model = cfg.get("model_dir")
+    if raw_model is not None and not isinstance(raw_model, str):
+        warn(f"config model_dir={raw_model!r} is not string; using default")
+        raw_model = None
+    configured = _resolve_model_dir(raw_model)
+    MODEL_DIR, hit = _find_existing_model_dir(configured)
+    MODEL_DIR_CONFIGURED = configured
+    if not raw_model:
+        MODEL_DIR_SOURCE = "default"
+    else:
+        MODEL_DIR_SOURCE = hit
+    MODEL_NAME = os.path.basename(os.path.normpath(MODEL_DIR))
 
 
 def set_auto_gain(enabled):
     global AUTO_GAIN
     AUTO_GAIN = bool(enabled)
+
+
+def perf_log(msg):
+    """性能日志：走标准 logging 通道与主日志共用轮转和锁，无可用处理器时静默。"""
+    try:
+        logger = logging.getLogger(APP_ID)
+        if logger.handlers:
+            logger.info(str(msg))
+    except Exception:
+        pass
 
 
 # 用户数据目录（config 迁移播种）要在首次读配置前完成
@@ -198,11 +384,12 @@ def apply_auto_gain(samples):
     """检测低音量并放大到目标水平；正常音量原样返回。"""
     if not AUTO_GAIN or samples is None or len(samples) == 0:
         return samples
-    rms = float(np.sqrt(np.mean(samples * samples)))
+    arr = np.asarray(samples, dtype=np.float32)
+    rms = float(np.sqrt(np.mean(arr * arr)))
     if rms <= 0.0 or rms >= AUTO_GAIN_TARGET_RMS:
-        return samples
+        return arr
     gain = min(AUTO_GAIN_TARGET_RMS / rms, AUTO_GAIN_MAX)
-    boosted = samples * gain
+    boosted = arr * gain
     peak = float(np.max(np.abs(boosted)))
     if peak > 0.99:
         boosted = boosted * (0.99 / peak)  # 防削波
@@ -284,12 +471,7 @@ def find_bench_audio(models_dir):
 
 
 def run_benchmark(models_dir, progress=lambda kind, name: None):
-    """性能检测核心（无 UI）：对 asr-modules 下每个模型测加载/短句/长音频。
-
-    progress(kind, name)  kind ∈ {"load", "decode"}
-    返回 {"audio_sec", "results": [...], "reco": 名或""}；无音频或音频格式不符时返回 {"error": ...}。
-    单模型加载或推理失败时记录该模型失败并继续检测其余模型。
-    """
+    """性能检测核心（无 UI）：对 asr-modules 下每个模型测加载/短句/长音频。"""
     import wave
 
     audio_path = find_bench_audio(models_dir)
@@ -354,31 +536,20 @@ def run_benchmark(models_dir, progress=lambda kind, name: None):
             "results": results, "reco": reco}
 
 
-def perf_log(msg):
-    """性能日志：走标准 logging 通道与主日志共用轮转和锁，无可用处理器时静默。"""
-    try:
-        logger = logging.getLogger(APP_ID)
-        if logger.handlers:
-            logger.info(str(msg))
-    except Exception:
-        pass
-
-
 class AsrEngine:
     """按模型目录自动选择 sherpa-onnx loader（qwen3_asr / sense_voice / fire_red_asr / paraformer）。"""
 
-    def __init__(self, model_dir=None, num_threads=None, model_type=None):
-        # `model_dir=None` 是 sentinel，不是"用一个默认目录"——真正的取值发生在**调用时**。
-        # 旧写法 `model_dir=MODEL_DIR` 的默认参数在**函数定义时**求值一次，即导入期的快照；
-        # `load_config()` 之后重绑模块级 MODEL_DIR 对它无效，于是"用户在托盘里换了模型目录、
-        # 引擎却还在加载老模型"（实测见 tests/test_engine_model_dir.py）。
-        # 紧挨着的 num_threads 本来就是 Sentinel + 体内取值，两者现在同形。
+    def __init__(self, model_dir=None, num_threads=None, model_type=None, asr_language=None):
         if model_dir is None:
             model_dir = _engine_default_model_dir()
         if num_threads is None:
             num_threads = NUM_THREADS_CFG
+        if asr_language is None:
+            asr_language = ASR_LANGUAGE
         self.model_dir = model_dir
         self.model_type = model_type or _detect_model_type(model_dir)
+        self.asr_language = asr_language
+        self.last_decode_seconds = 0.0
         self.recognizer = self._build(model_dir, num_threads)
 
     def _build(self, model_dir, num_threads):
@@ -390,7 +561,7 @@ class AsrEngine:
                 num_threads=num_threads,
                 sample_rate=SAMPLE_RATE,
                 decoding_method="greedy_search",
-                language="auto",
+                language=self.asr_language,
                 use_itn=True,
             )
         if t == "fire_red_asr":
@@ -429,9 +600,10 @@ class AsrEngine:
         t0 = time.perf_counter()
         samples = apply_auto_gain(samples)
         stream = self.recognizer.create_stream()
-        stream.accept_waveform(SAMPLE_RATE, samples.astype(np.float32))
+        stream.accept_waveform(SAMPLE_RATE, np.asarray(samples, dtype=np.float32))
         self.recognizer.decode_stream(stream)
         dt = time.perf_counter() - t0
+        self.last_decode_seconds = dt
         audio_sec = len(samples) / SAMPLE_RATE
         text = stream.result.text.strip()
         rtf = dt / audio_sec if audio_sec else 0.0
@@ -449,59 +621,96 @@ class AsrEngine:
 
 
 class DictationSession:
-    """一次录音会话：缓冲、VAD 状态、已定稿文本。"""
+    """一次录音会话：分块 ndarray 缓冲、单调段号与预览节流状态。"""
 
     def __init__(self, mode):
         self.mode = mode              # "hold" 或 "cont"
-        self.buf = []                 # 全部采样（float32 列表）
-        self.total = 0
+        self.buf = deque()            # 待 VAD 消费的 float32 ndarray 分块队列
+        self.total = 0                # 累计收到采样数
+        self.vad_pos = 0              # 已被 VAD 消费的采样数
         self.lock = threading.Lock()
 
-        # VAD 状态
-        self.vad_pos = 0              # 已扫描的采样位置
-        self.seg_start = None         # 当前语音片段的起始采样下标
-        self.lead_start = None        # 首次有声帧位置（去抖用）
-        self.speech_frames = 0
-        self.seg_state = "idle"       # idle / speaking
-        self.trailing = 0.0           # 已持续静音秒数
-        self.noise_rms = 0.01
+        # 单调片段号与实时预览节流状态（全部使用 time.monotonic）
         self.seg_id = 0
+        self.active_seg_id = 0
+        self.speech_started_at = 0.0
         self.last_partial = 0.0
+        self.last_partial_samples = 0
+        self.partial_count_in_seg = 0
         self.partial_pending = False
+        self.last_decode_s = 0.0
+
+        # 收尾与定稿计数（用于 Pipeline 主导纯静音静默收窗）
+        self.final_submitted = 0
+        self.final_completed = 0
+        self.last_final_seg = 0       # 最近已定稿的片段号（丢弃过期预览）
 
         self.finishing = False
         self.finish_posted = False
         self.finish_sent = False
         self.cancel = False
         self.done = False
-        self.last_final_seg = 0  # 最近已定稿的片段号（用于丢弃过期预览）
 
     def add(self, samples):
+        if samples is None or len(samples) == 0:
+            return
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1).copy()
+        if arr.size == 0:
+            return
         with self.lock:
-            self.buf.extend(float(x) for x in samples)
-            self.total += len(samples)
+            if self.cancel or self.done:
+                return
+            self.buf.append(arr)
+            self.total += arr.size
 
-    def slice_from(self, start, end=None):
+    def pop_pending(self):
+        """原子取出全部待处理音频块，供 _vad_loop 顺序喂给 VAD。"""
         with self.lock:
-            return np.asarray(
-                self.buf[start : end if end is not None else self.total],
-                dtype=np.float32,
-            )
+            if not self.buf:
+                return None
+            if len(self.buf) == 1:
+                chunk = self.buf.popleft()
+            else:
+                chunk = np.concatenate(list(self.buf))
+                self.buf.clear()
+            self.vad_pos += chunk.size
+            return chunk
+
+    def has_pending(self):
+        with self.lock:
+            return bool(self.buf)
+
+    def clear_buf(self):
+        with self.lock:
+            self.buf.clear()
+            self.total = 0
+            self.vad_pos = 0
 
 
 class Pipeline:
     """VAD 线程 + 识别线程。识别调用全部串行，保证同一片段内顺序。"""
 
-    def __init__(self, engine, sink, session_id=None):
+    def __init__(self, engine, sink, session_id=None, vad_session=None):
         self.engine = engine
         self.sink = sink
         self.session_id = session_id
+        self._injected_vad = vad_session
+        self.vad_session = None
+        self.vad_backend = None
         self.session = None
         self.audio = None
         self._audio_lock = threading.Lock()
         self.vad_thread = None
         self.recog_thread = None
         self.recog_q = queue.PriorityQueue()
+        self._seq = itertools.count(1)
+        self._seq_lock = threading.Lock()
+
+    def _put_recog(self, priority, seg_id, payload):
+        """三元组键入队，杜绝 PriorityQueue 在同优先级平局时比较 numpy.ndarray 崩溃。"""
+        with self._seq_lock:
+            seq = next(self._seq)
+        self.recog_q.put(((priority, seg_id, seq), payload))
 
     def _emit(self, *event):
         """发送流水线事件；附带 session_id 时外包会话标识，便于接收侧丢弃旧会话迟到事件。"""
@@ -546,6 +755,7 @@ class Pipeline:
     def start(self, mode, use_audio=True):
         self.session = DictationSession(mode)
         self.recog_q = queue.PriorityQueue()
+        self._seq = itertools.count(1)
         if use_audio:
             audio = open_mic_stream(self._on_audio)
             if audio is None:
@@ -563,6 +773,15 @@ class Pipeline:
                 self._emit("error", t("err_mic_start", e=e))
                 self.session = None
                 return False
+        try:
+            vad_sess = self._injected_vad if self._injected_vad is not None else create_vad_session()
+        except Exception as exc:
+            self._close_audio()
+            self._emit("error", str(exc))
+            self.session = None
+            return False
+        self.vad_session = vad_sess
+        self.vad_backend = getattr(vad_sess, "backend_name", "unknown")
         self.vad_thread = threading.Thread(target=self._vad_loop, daemon=True)
         self.recog_thread = threading.Thread(target=self._recog_loop, daemon=True)
         self.vad_thread.start()
@@ -570,7 +789,7 @@ class Pipeline:
         return True
 
     def add_samples(self, samples):
-        """外部喂入采样（自测用）。"""
+        """外部喂入采样（自测与单测用）。"""
         if self.session is not None:
             self.session.add(samples)
 
@@ -597,11 +816,8 @@ class Pipeline:
         if cancel:
             self._drain_recog_queue()
             # 高优退出哨兵：立即唤醒识别线程退出并释放采样缓冲
-            self.recog_q.put(((-1, 0), ("cancel_exit",)))
-            with s.lock:
-                s.buf.clear()
-                s.total = 0
-                s.vad_pos = 0
+            self._put_recog(-1, 0, ("cancel_exit",))
+            s.clear_buf()
             self._emit_finish_once(s, True)
 
     # ---------- 内部 ----------
@@ -610,121 +826,149 @@ class Pipeline:
         if self.session is not None:
             self.session.add(indata[:, 0])
 
+    def _submit_final_segment(self, s, seg_samples):
+        if seg_samples is None or len(seg_samples) == 0:
+            return
+        if s.active_seg_id != 0:
+            seg_id = s.active_seg_id
+            s.active_seg_id = 0
+        else:
+            s.seg_id += 1
+            seg_id = s.seg_id
+        with s.lock:
+            s.final_submitted += 1
+            s.partial_pending = False
+            s.partial_count_in_seg = 0
+            s.last_partial_samples = 0
+        self._put_recog(0, seg_id, ("final", seg_id, seg_samples))
+
+    def _maybe_schedule_partial(self, s, vad_sess, now):
+        if s.finishing or s.cancel or s.active_seg_id == 0 or not vad_sess.is_speech_active:
+            return
+        with s.lock:
+            if s.partial_pending:
+                return
+            count = s.partial_count_in_seg
+            last_dec = s.last_decode_s
+            last_t = s.last_partial
+            last_len = s.last_partial_samples
+
+        interval = (
+            FIRST_PARTIAL_INTERVAL
+            if count == 0
+            else max(PARTIAL_INTERVAL, last_dec * PARTIAL_ADAPTIVE_FACTOR)
+        )
+        if now - last_t < interval:
+            return
+
+        cur_samples = vad_sess.current_speech_samples()
+        if cur_samples is None or len(cur_samples) < int(SAMPLE_RATE * PARTIAL_MIN_AUDIO_SEC):
+            return
+        if len(cur_samples) <= last_len:
+            return
+
+        seg_id = s.active_seg_id
+        with s.lock:
+            if s.partial_pending or s.finishing or s.cancel:
+                return
+            s.partial_pending = True
+            s.last_partial = now
+            s.last_partial_samples = len(cur_samples)
+            s.partial_count_in_seg += 1
+        self._put_recog(1, seg_id, ("partial", seg_id, cur_samples))
+
     def _vad_loop(self):
         s = self.session
-        frame = int(SAMPLE_RATE * FRAME_SECONDS)
-        while not s.done:
-            now = time.time()
+        vad_sess = self.vad_session
+        normal_exit = False
+        try:
+            while not s.done:
+                if s.cancel:
+                    break
+                now = time.monotonic()
+                chunk = s.pop_pending()
+                if chunk is not None:
+                    completed = vad_sess.accept_samples(chunk)
+                    for seg_samples in completed:
+                        if s.cancel:
+                            break
+                        self._submit_final_segment(s, seg_samples)
+                    if s.cancel:
+                        break
+                    if vad_sess.is_speech_active:
+                        if s.active_seg_id == 0:
+                            s.seg_id += 1
+                            s.active_seg_id = s.seg_id
+                            s.speech_started_at = now
+                            with s.lock:
+                                s.last_partial = now
+                                s.last_partial_samples = 0
+                                s.partial_count_in_seg = 0
+                                s.partial_pending = False
+                            self._emit("speech_detected", s.seg_id)
+                    elif s.active_seg_id != 0:
+                        # 短突发未成段而恢复静默时复位活跃段号，防止残留脏态
+                        s.active_seg_id = 0
+                        with s.lock:
+                            s.partial_pending = False
+                            s.partial_count_in_seg = 0
+                            s.last_partial_samples = 0
+
+                if s.cancel:
+                    break
+
+                self._maybe_schedule_partial(s, vad_sess, now)
+
+                if chunk is None:
+                    # 严格先排空全部已到达采样（杜绝收尾丢 80~150ms 尾音），再 flush VAD
+                    if s.finishing and not s.finish_posted and not s.has_pending():
+                        tail_segs = vad_sess.flush()
+                        for seg_samples in tail_segs:
+                            if s.cancel:
+                                break
+                            self._submit_final_segment(s, seg_samples)
+                        s.active_seg_id = 0
+                        if not s.cancel:
+                            self._drop_stale_partials(s)
+                            with s.lock:
+                                total_finals = s.final_submitted
+                                pending_finals = s.final_submitted > s.final_completed
+                            if total_finals == 0:
+                                # 纯静音或仅含被过滤短噪声：不闪「识别中…」，清预览直接静默收窗
+                                self._emit("clear_live")
+                            elif pending_finals:
+                                self._emit("recognizing")
+                            self._put_recog(9, 0, ("finish",))
+                        s.finish_posted = True
+                        s.done = True
+                        normal_exit = True
+                        break
+                    time.sleep(0.004)
+            if s.cancel:
+                normal_exit = True
+        except Exception as exc:
+            perf_log("vad loop error (%s): %s" % (self.vad_backend, exc))
             with s.lock:
-                if s.vad_pos < s.total:
-                    end = min(s.vad_pos + frame, s.total)
-                    chunk = np.asarray(s.buf[s.vad_pos:end], dtype=np.float32)
-                    s.vad_pos = end
-                    got = True
-                else:
-                    got = False
-            if got:
-                rms = float(np.sqrt(np.mean(chunk * chunk))) if len(chunk) else 0.0
-                self._vad_frame(s, rms, now, len(chunk))
-            else:
-                time.sleep(0.004)
-            if s.finishing and not s.finish_posted:
-                self._force_finalize()
-                self.recog_q.put(((9, 0), ("finish",)))
-                s.finish_posted = True
                 s.done = True
+                already_sent = s.finish_sent
+                s.finish_sent = True
+            self._close_audio()
+            self._drain_recog_queue()
+            self._put_recog(-1, 0, ("cancel_exit",))
+            if not already_sent:
+                self._emit("error", str(exc))
+            normal_exit = True
+        finally:
+            try:
+                if vad_sess is not None:
+                    vad_sess.close()
+            except Exception:
+                pass
+            if not normal_exit and not s.finish_posted:
+                self._put_recog(-1, 0, ("cancel_exit",))
 
-    def _vad_frame(self, s, rms, now, frame_len):
-        thr = max(s.noise_rms * 2.2, VAD_FLOOR)
-        is_speech = rms > thr
-
-        if not is_speech:
-            s.noise_rms = 0.95 * s.noise_rms + 0.05 * rms
-
-        if s.seg_state == "idle":
-            if is_speech:
-                if s.lead_start is None:
-                    s.lead_start = s.vad_pos - frame_len
-                s.speech_frames += 1
-                if s.speech_frames * FRAME_SECONDS >= START_DEBOUNCE:
-                    s.seg_start = s.lead_start
-                    s.seg_state = "speaking"
-                    s.seg_id += 1
-                    s.trailing = 0.0
-                    s.last_partial = now
-                    s.partial_pending = False
-                    self._emit("live", s.seg_id, "")
-            else:
-                s.lead_start = None
-                s.speech_frames = 0
-            return
-
-        # speaking
-        if (s.vad_pos - s.seg_start) / SAMPLE_RATE >= MAX_SEGMENT_SECONDS:
-            self._finalize_segment(s)
-            return
-        if is_speech:
-            s.trailing = 0.0
-        else:
-            s.trailing += FRAME_SECONDS
-            if s.trailing >= SILENCE_END:
-                self._finalize_segment(s)
-                return
-
-        if (
-            s.seg_start is not None
-            and not s.partial_pending
-            and now - s.last_partial >= PARTIAL_INTERVAL
-        ):
-            s.last_partial = now
-            s.partial_pending = True
-            self.recog_q.put(((1, s.seg_id), ("partial", s.seg_id, self._padded_slice(s, s.seg_start, s.vad_pos))))
-
-    def _padded_slice(self, s, start, end):
-        """截取片段并前后各多留 SEGMENT_PADDING 秒，保护边界轻声。"""
-        pad = int(SAMPLE_RATE * SEGMENT_PADDING)
-        lo = max(0, start - pad)
-        hi = min(s.total, end + pad)
-        return s.slice_from(lo, hi)
-
-    def _finalize_segment(self, s):
-        if s.seg_start is None:
-            return
-        samples = self._padded_slice(s, s.seg_start, s.vad_pos)
-        if len(samples) / SAMPLE_RATE >= MIN_SEGMENT:
-            self.recog_q.put(((0, s.seg_id), ("final", s.seg_id, samples)))
-        s.seg_start = None
-        s.lead_start = None
-        s.speech_frames = 0
-        s.seg_state = "idle"
-        s.trailing = 0.0
-        s.partial_pending = False
-        s.last_partial = time.time()
-        self._maybe_compact(s)
-
-    def _maybe_compact(self, s):
-        """空闲时丢弃已处理的音频，防止长会话内存膨胀。"""
-        with s.lock:
-            if s.seg_state == "idle" and s.lead_start is None and s.vad_pos > SAMPLE_RATE * 10:
-                del s.buf[: s.vad_pos]
-                s.total -= s.vad_pos
-                s.vad_pos = 0
-
-    def _force_finalize(self):
-        """结束会话时，把未定稿的片段立即定稿；同时丢弃还没跑的过期预览任务。"""
-        s = self.session
-        if s.seg_start is not None:
-            samples = self._padded_slice(s, s.seg_start, s.vad_pos)
-            if len(samples) / SAMPLE_RATE >= MIN_SEGMENT:
-                self.recog_q.put(((0, s.seg_id), ("final", s.seg_id, samples)))
-            s.seg_start = None
-            s.seg_state = "idle"
-        self._drop_stale_partials()
-
-    def _drop_stale_partials(self):
-        """清掉队列里还在等待的 partial 任务（内容与马上要算的 final 重复）。"""
-        s = self.session
-        last_final_seg = s.seg_id if s.seg_start is None else s.seg_id - 1
+    def _drop_stale_partials(self, s):
+        """清掉队列里还在等待的 partial 任务（收尾阶段已无意义）。"""
         dropped = []
         try:
             while True:
@@ -732,9 +976,11 @@ class Pipeline:
         except queue.Empty:
             pass
         for pri, item in dropped:
-            if item[0] == "partial" and item[1] <= last_final_seg:
-                continue  # 该片段马上会有 final，预览已无意义
+            if item[0] == "partial":
+                continue
             self.recog_q.put((pri, item))
+        with s.lock:
+            s.partial_pending = False
 
     def _recog_loop(self):
         s = self.session
@@ -747,37 +993,64 @@ class Pipeline:
                     self._emit_finish_once(s, s.cancel)
                     break
                 if s.cancel:
+                    if job[0] == "partial":
+                        with s.lock:
+                            s.partial_pending = False
                     continue
                 kind, seg_id, samples = job
-                if kind == "partial" and (seg_id <= s.last_final_seg or s.finishing):
-                    # 过期预览：片段已定稿或正在收尾，直接丢掉，省一遍解码
-                    continue
-                try:
-                    text = self.engine.recognize(samples)
-                except Exception as exc:
-                    perf_log("recognize error (%s seg=%s): %s" % (kind, seg_id, exc))
-                    with s.lock:
-                        s.done = True
-                        already_sent = s.finish_sent
-                        s.finish_sent = True
-                    self._close_audio()
-                    self._drain_recog_queue()
-                    if not already_sent:
-                        self._emit("error", str(exc))
-                    break
-                if s.cancel:
-                    continue
                 if kind == "partial":
-                    self._emit("live", seg_id, text)
+                    try:
+                        if seg_id <= s.last_final_seg or s.finishing:
+                            continue
+                        t0 = time.perf_counter()
+                        text = self.engine.recognize(samples)
+                        dt = time.perf_counter() - t0
+                        with s.lock:
+                            s.last_decode_s = dt
+                            s.last_partial = time.monotonic()
+                        if s.cancel or s.finishing or seg_id <= s.last_final_seg:
+                            continue
+                        self._emit("live", seg_id, text)
+                    except Exception as exc:
+                        perf_log("recognize error (partial seg=%s): %s" % (seg_id, exc))
+                        with s.lock:
+                            s.done = True
+                            already_sent = s.finish_sent
+                            s.finish_sent = True
+                        self._close_audio()
+                        self._drain_recog_queue()
+                        if not already_sent:
+                            self._emit("error", str(exc))
+                        break
+                    finally:
+                        with s.lock:
+                            s.partial_pending = False
                 else:
+                    try:
+                        t0 = time.perf_counter()
+                        text = self.engine.recognize(samples)
+                        dt = time.perf_counter() - t0
+                        with s.lock:
+                            s.last_decode_s = dt
+                            s.final_completed += 1
+                    except Exception as exc:
+                        perf_log("recognize error (final seg=%s): %s" % (seg_id, exc))
+                        with s.lock:
+                            s.done = True
+                            already_sent = s.finish_sent
+                            s.finish_sent = True
+                        self._close_audio()
+                        self._drain_recog_queue()
+                        if not already_sent:
+                            self._emit("error", str(exc))
+                        break
+                    if s.cancel:
+                        continue
                     s.last_final_seg = max(s.last_final_seg, seg_id)
                     self._emit("commit", seg_id, text)
         finally:
             self._close_audio()
-            with s.lock:
-                s.buf.clear()
-                s.total = 0
-                s.vad_pos = 0
+            s.clear_buf()
 
 
 def open_mic_stream(callback, sample_rate=SAMPLE_RATE):
@@ -787,20 +1060,31 @@ def open_mic_stream(callback, sample_rate=SAMPLE_RATE):
     devices = sd.query_devices()
     hostapis = sd.query_hostapis()
     wasapi_host = next((i for i, h in enumerate(hostapis) if "WASAPI" in h["name"]), None)
-    default_in = sd.default.device[0]
-    default_in_name = devices[default_in].get("name", "") if default_in is not None else ""
+
+    default_pair = getattr(sd.default, "device", None)
+    raw_default_in = default_pair[0] if default_pair is not None and len(default_pair) >= 1 else None
+    if (
+        isinstance(raw_default_in, (int, np.integer))
+        and not isinstance(raw_default_in, bool)
+        and 0 <= int(raw_default_in) < len(devices)
+    ):
+        default_in = int(raw_default_in)
+        default_in_name = devices[default_in].get("name", "")
+    else:
+        default_in = None
+        default_in_name = ""
 
     wasapi_candidates = []
     if wasapi_host is not None:
         for i, d in enumerate(devices):
             if d.get("max_input_channels", 0) > 0 and d.get("hostapi") == wasapi_host:
                 wasapi_candidates.append(i)
-    wasapi_candidates.sort(key=lambda i: 0 if devices[i]["name"] == default_in_name else 1)
+    wasapi_candidates.sort(key=lambda i: 0 if devices[i].get("name", "") == default_in_name else 1)
 
     attempts = []
     for dev in wasapi_candidates:
         attempts.append((
-            f"WASAPI dev={dev}",
+            f"WASAPI dev={dev} ({devices[dev].get('name', '')})",
             dict(
                 samplerate=sample_rate,
                 channels=1,
@@ -813,7 +1097,7 @@ def open_mic_stream(callback, sample_rate=SAMPLE_RATE):
         ))
 
     attempts.append((
-        "MME 默认",
+        f"MME default ({default_in_name or 'system'})",
         dict(
             samplerate=sample_rate,
             channels=1,
@@ -824,7 +1108,7 @@ def open_mic_stream(callback, sample_rate=SAMPLE_RATE):
     ))
     if default_in is not None:
         attempts.append((
-            f"MME dev={default_in}",
+            f"MME dev={default_in} ({default_in_name})",
             dict(
                 device=default_in,
                 samplerate=sample_rate,
@@ -835,9 +1119,10 @@ def open_mic_stream(callback, sample_rate=SAMPLE_RATE):
             ),
         ))
 
-    for name, kw in attempts:
+    for desc, kw in attempts:
         try:
             stream = sd.InputStream(**kw)
+            perf_log("mic opened: %s" % desc)
             return stream
         except Exception:
             continue
@@ -845,15 +1130,7 @@ def open_mic_stream(callback, sample_rate=SAMPLE_RATE):
 
 
 def _similarity(actual, reference):
-    """两个字符串的**字符级重合率**（0..1）：`difflib` 的最长匹配块占比。
-
-    为什么不用"命中词数"：词表判据**只在输入被钉住时才成立**，而本门禁的测试 wav
-    并非仓库资产（本地 `asr-modules/` 与 CI 下载的是两句不同的话，见 `selftest` 里的长注释）。
-    重合率对"同一句话 + ASR 少量波动"给高分（>=0.9），对"另一句话/乱码"给低分（<0.4），
-    既保留"识别出乱码必须红"的判别力，又不把判据绑死在某一份 wav 上。
-
-    只做标点/空白归一化（标点有无是 ASR 的正常波动），不做分词——不引第三方依赖。
-    """
+    """两个字符串的字符级重合率（0..1）：`difflib` 的最长匹配块占比。"""
     import difflib
     import re as _re
     strip = lambda s: _re.sub(r"[\s，。、！？,.!?；;：:\"'“”‘’()]", "", s)
@@ -868,7 +1145,14 @@ def selftest(wav_path):
     import wave
 
     with wave.open(wav_path, "rb") as w:
-        assert w.getnchannels() == 1 and w.getsampwidth() == 2
+        nchannels = w.getnchannels()
+        sampwidth = w.getsampwidth()
+        framerate = w.getframerate()
+        if framerate != SAMPLE_RATE or nchannels != 1 or sampwidth != 2:
+            raise RuntimeError(
+                "自检输入音频格式不符（%s）：要求 %dHz 单声道 16-bit PCM，实际 %dHz %dch %d-bit"
+                % (wav_path, SAMPLE_RATE, framerate, nchannels, sampwidth * 8)
+            )
         data = w.readframes(w.getnframes())
     samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
 
@@ -887,8 +1171,6 @@ def selftest(wav_path):
             elif ev[0] == "commit":
                 print(f"[commit] {ev[2]}")
 
-    # 让"绿灯的原因"可见：模型目录从哪来、是否靠回退。
-    # 不判 FAIL —— 配置陈旧是用户侧状态，不是代码缺陷；最多 OUTPUT + WARN。
     info = describe_model_resolution()
     print("[selftest] engine  模型目录: %s" % info["engine"])
     print("[selftest] config  model_dir: %r -> %s (%s)"
@@ -899,7 +1181,6 @@ def selftest(wav_path):
     if info["source"] == "fallback":
         print("[WARN] 本次生效配置指定的模型目录不存在，靠向上查找回退才跑通；"
               "请更新配置里的 model_dir 以消除这条隐式依赖。")
-    # 常驻实例那份配置：**用户侧状态陈旧**，不是代码缺陷 → 只报 WARN，不判 FAIL。
     print("[selftest] 常驻配置: %s (%s)"
           % (info["live_config"], "存在" if info["live_config_exists"] else "不存在"))
     if info["live_config_exists"]:
@@ -913,15 +1194,17 @@ def selftest(wav_path):
         print("[WARN] AsrEngine() 此刻会加载的目录（%s）与解析结果（%s）不是同一个——"
               "两者已共用同一条取值规则，所以这通常意味着配置改过之后没有重跑 "
               "`load_config()`，模块级 MODEL_DIR 是陈旧的。" % (info["engine"], info["resolved"]))
-    # 回归探针：把"正确形态"直接钉成构建期可见的事实——默认参数必须是 None sentinel，
-    # 一旦有人改回 `model_dir=MODEL_DIR`（导入期快照），这里立刻说出来。
-    # 与本节其余条目同级：WARN，不判 FAIL（它说的是代码形态，但构建不该因此停下）。
     from inspect import signature as _sig
     _default = _sig(AsrEngine.__init__).parameters["model_dir"].default
     if _default is not None:
         print("[WARN] AsrEngine 的 model_dir 默认参数又内嵌了目录（%r）——"
               "那是定义时求值的导入期快照，改配置后引擎不会跟着换目录（回归）。"
               % (_default,))
+
+    vad_rt = init_vad_runtime(log=lambda m: print("[selftest] " + str(m)))
+    print("[selftest] VAD 引擎: %s (configured=%s)" % (vad_rt.active_engine, VAD_ENGINE))
+    if vad_rt.fallback_reason:
+        print("[WARN] VAD 降级: %s" % vad_rt.fallback_reason)
 
     print("加载模型…")
     engine = AsrEngine()
@@ -937,30 +1220,13 @@ def selftest(wav_path):
 
     time.sleep(0.5)
     pipe.finish()
-    # 返回值必须判：`Event.wait()` 超时返回 False，旧写法把它丢弃，
-    # "超时"与"正常完成"在输出上完全一样——这条门禁因此永远不会变红。
     if not finish_ev.wait(timeout=60):
         raise RuntimeError(
             "自检超时：60s 内没有收到 finish 事件（识别未完成或流水线卡住）")
 
-    committed = "".join(ev[2] for ev in sink.events if ev[0] == "commit")
+    committed = join_segments(ev[2] for ev in sink.events if ev[0] == "commit")
     print("=" * 40)
     print("定稿文本:", committed)
-    # 结果断言：旧写法只断言 wav 格式，识别出乱码也照样绿。
-    #
-    # ⚠ 本门禁的"期望文本"依赖一个仓库没有钉住的输入：
-    # 测试 wav 是本地 `asr-modules/`
-    # 里放的那一份，而 CI 的 release.yml 下载的是 **sensevoice 那个 release 自带的
-    # `test_wavs/zh.wav`**，两份**根本不是同一句话**。实测：
-    #   * 本机 wav（paraformer 那句）→「欢迎大家来体验达摩院推出的语音识别模型」
-    #   * CI 下载的 wav          →「开饭时间早上9点至下午5点。」
-    # 旧写法只认 `("欢迎","达摩院","语音")` ⇒ CI 上必红、本机必绿，且**与新代码毫无关系**
-    # （v1.4.0 发版时这条断言还不存在，所以"以前是绿的"）。
-    #
-    # 修法：把已知的两句都列为参照，用**字符级重合率**判定——容忍 ASR 的小波动，
-    # 但乱码/空输出仍然必红（乱码对哪一句的重合率都极低）。这比"钉词表"更贴合实际：
-    # **期望值必须跟着输入走，而输入此刻并未被仓库钉住**。
-    # 若哪天 CI/本机换成第三份 wav，报错会把识别文本和两个重合率一并打出来 —— 加一行参照即可。
     if not committed.strip():
         raise RuntimeError("自检失败：定稿文本为空（模型加载成功但没有任何输出）")
     _REFS = (
@@ -978,6 +1244,4 @@ def selftest(wav_path):
 
 
 if __name__ == "__main__":
-    import sys
-
     selftest(sys.argv[1] if len(sys.argv) > 1 else os.path.join(MODELS_DIR, "test_zh.wav"))

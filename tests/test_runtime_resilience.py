@@ -216,11 +216,11 @@ try:
     check("cancel emits finish event exactly once",
           _fin3 == [("finish", True)], repr(_fin3))
 
-    # 推理异常兜底：线程退出并发出 error 事件
+    # 推理异常兜底：线程退出并发出 error 事件（直流方波打桩走 RMS 后端专测 _recog_loop 异常兜底）
     _st4 = _FakeStream(fail_start=False)
     P.open_mic_stream = lambda cb: _st4
     _q4 = queue.Queue()
-    _p4 = P.Pipeline(_CrashEngine(), _q4)
+    _p4 = P.Pipeline(_CrashEngine(), _q4, vad_session=P.vad_mod.RmsVadSession(P.current_vad_settings()))
     assert _p4.start("hold", use_audio=True)
     _p4.add_samples([0.2] * int(P.SAMPLE_RATE * 0.6))
     time.sleep(0.08)

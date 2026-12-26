@@ -1,5 +1,5 @@
 numpy
-sherpa-onnx
+sherpa-onnx>=2.0.4,<3
 sounddevice
 pystray
 pillow
