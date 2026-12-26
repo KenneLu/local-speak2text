@@ -1601,11 +1601,12 @@ class Controller:
                     self._live_seg = 0
                 self._render_overlay_text()
                 with self._state_lock:
-                    is_cont_idle = self.active and not self.hold and not self.finishing
-                if is_cont_idle and not self.live and not self._recognizing_shown:
+                    is_still_listening = self.active and not self.finishing
+                    is_hold = self.hold
+                if is_still_listening and not self.live and not self._recognizing_shown:
                     self._speech_detected = False
                     self.overlay.set_status(
-                        self._listening_status_text("cont", speech_detected=False)
+                        self._listening_status_text("hold" if is_hold else "cont", speech_detected=False)
                     )
         elif kind == "error":
             with self._state_lock:

@@ -692,7 +692,7 @@ try:
           and pasted == ["Hello world"],
           f"statuses={ov.statuses} texts={ov.texts} pasted={pasted}")
 
-    # 8c. 持续模式段间定稿回落聆听态
+    # 8c. 持续模式与按住模式段间定稿均回落聆听态
     ov.statuses.clear()
     pasted.clear()
     ctrl.active = True
@@ -703,6 +703,19 @@ try:
     check("8c continuous mode returns to listening status after segment commit",
           ov.statuses[-2] == i18n.t("status_listening_cont_speech", toggle=toggle_lbl)
           and ov.statuses[-1] == i18n.t("status_listening_cont", toggle=toggle_lbl),
+          f"statuses={ov.statuses}")
+    ctrl._handle(("finish", True))
+
+    ov.statuses.clear()
+    pasted.clear()
+    ctrl.active = True
+    ctrl.hold = True
+    ctrl._handle(("show_ui", "hold"))
+    ctrl._handle(("speech_detected", 1))
+    ctrl._handle(("commit", 1, "第一句。"))
+    check("8c hold mode also returns to listening status after segment commit",
+          ov.statuses[-2] == i18n.t("status_listening_hold_speech", hold=hold_lbl)
+          and ov.statuses[-1] == i18n.t("status_listening_hold", hold=hold_lbl),
           f"statuses={ov.statuses}")
     ctrl._handle(("finish", True))
 finally:
