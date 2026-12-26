@@ -1061,8 +1061,11 @@ def open_mic_stream(callback, sample_rate=SAMPLE_RATE):
     hostapis = sd.query_hostapis()
     wasapi_host = next((i for i, h in enumerate(hostapis) if "WASAPI" in h["name"]), None)
 
-    default_pair = getattr(sd.default, "device", None)
-    raw_default_in = default_pair[0] if default_pair is not None and len(default_pair) >= 1 else None
+    # sounddevice.default.device 为 _InputOutputPair：支持 [0] 下标访问但无 __len__
+    try:
+        raw_default_in = sd.default.device[0]
+    except Exception:
+        raw_default_in = None
     if (
         isinstance(raw_default_in, (int, np.integer))
         and not isinstance(raw_default_in, bool)

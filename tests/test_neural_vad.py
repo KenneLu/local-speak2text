@@ -138,6 +138,16 @@ class _FakeInputStream:
         _opened_kw.append(kw)
 
 
+class _NoLenInputOutputPair:
+    """精确复刻真实 sounddevice._InputOutputPair：支持 [0] 下标但没有 __len__。"""
+
+    def __init__(self, inp, outp):
+        self._pair = (inp, outp)
+
+    def __getitem__(self, idx):
+        return self._pair[idx]
+
+
 _fake_sd.WasapiSettings = _FakeWasapiSettings
 _fake_sd.InputStream = _FakeInputStream
 _fake_sd.query_devices = lambda: [
@@ -148,11 +158,16 @@ _fake_sd.query_hostapis = lambda: [{"name": "Windows WASAPI"}, {"name": "MME"}]
 _saved_sd = sys.modules.get("sounddevice")
 sys.modules["sounddevice"] = _fake_sd
 try:
-    for label, bad_default in (("-1", (-1, -1)), ("out-of-range", (999, 0)), ("None", (None, None))):
+    for label, bad_default in (
+        ("valid 0 (no __len__)", _NoLenInputOutputPair(0, 1)),
+        ("-1 (no __len__)", _NoLenInputOutputPair(-1, -1)),
+        ("out-of-range (no __len__)", _NoLenInputOutputPair(999, 0)),
+        ("None (no __len__)", _NoLenInputOutputPair(None, None)),
+    ):
         _opened_kw.clear()
         _fake_sd.default = types.SimpleNamespace(device=bad_default)
         st = P.open_mic_stream(lambda *a: None)
-        # 严禁把 -1 当负索引命中 devices[-1]
+        # 严禁调用 len(sd.default.device)，且严禁把 -1 当负索引命中 devices[-1]
         used_devs = [k.get("device") for k in _opened_kw]
         check(f"3 open_mic_stream guards default_in={label} safely",
               st is not None and -1 not in used_devs and 999 not in used_devs,

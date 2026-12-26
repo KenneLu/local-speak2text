@@ -1037,6 +1037,12 @@ class Controller:
                     self.finish(cancel=cancel)
             except Exception as exc:
                 log("hotkey action %s failed: %s" % (kind, exc))
+                if kind == "start":
+                    with self._state_lock:
+                        if not self.active:
+                            self._cancel_hold_timer_locked()
+                            self._hold_state = _HOLD_IDLE
+                    self.ui_q.put(("error", str(exc)))
             finally:
                 if kind == "start":
                     with self._state_lock:
