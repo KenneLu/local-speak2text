@@ -16,6 +16,7 @@ from ctypes import wintypes
 import json
 import os
 import queue
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,7 +24,7 @@ import time
 import tkinter as tk
 import traceback
 from pathlib import Path
-from tkinter import filedialog, font as tkfont, messagebox
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 import pystray
 
@@ -37,6 +38,7 @@ from template.update_helper import (check_update, download_and_prepare,
                                    launch_pending_cmd, pending_cmd,
                                    pop_failed_update_note,
                                    sweep_stale_update_dirs, update_ready)
+import bench_suite
 import hotkeys
 from keyboard_hook import KeyboardHook
 # ⚠️ `MODEL_DIR` / `MODEL_NAME` 有意**不**在这里 from-import：`from ... import X` 绑的是
@@ -371,6 +373,65 @@ class Tray:
         )
         tray_icons.bind(self.icon, "idle")
 
+    def _models_dir(self):
+        ctrl = getattr(self, "controller", None)
+        if ctrl is not None and hasattr(ctrl, "_active_models_dir"):
+            return ctrl._active_models_dir()
+        return str(Path(RUN_DIR) / "asr-modules")
+
+    def _make_select_action(self, target_dir):
+        def _action(icon, item):
+            self._select_model(target_dir)
+        return _action
+
+    def _make_checked_fn(self, norm_path):
+        def _checked(_item):
+            return (
+                bool(getattr(pipeline, "MODEL_DIR", ""))
+                and os.path.normcase(os.path.abspath(pipeline.MODEL_DIR)) == norm_path
+            )
+        return _checked
+
+    def _build_model_submenu(self):
+        models = pipeline.list_models_cached(self._models_dir())
+        cur_dir = getattr(pipeline, "MODEL_DIR", "") or ""
+        cur_norm = os.path.normcase(os.path.abspath(cur_dir)) if cur_dir else ""
+        items = []
+        listed_norms = set()
+        if models:
+            for name, full_path, mtype in models:
+                norm_p = os.path.normcase(os.path.abspath(full_path))
+                listed_norms.add(norm_p)
+                label = "%s [%s]" % (name, pipeline.format_model_type(mtype))
+                items.append(
+                    pystray.MenuItem(
+                        label,
+                        self._make_select_action(full_path),
+                        checked=self._make_checked_fn(norm_p),
+                        radio=True,
+                    )
+                )
+        # 若当前通过「选择其他目录…」启用了外部模型目录，顶部补齐勾选状态避免菜单全空勾
+        if cur_norm and cur_norm not in listed_norms and os.path.isdir(cur_dir):
+            ext_type = pipeline._detect_model_type(cur_dir)
+            if ext_type in pipeline.MODEL_REQUIREMENTS:
+                ext_label = "%s [%s]" % (os.path.basename(os.path.normpath(cur_dir)), pipeline.format_model_type(ext_type))
+                items.insert(
+                    0,
+                    pystray.MenuItem(
+                        ext_label,
+                        self._make_select_action(cur_dir),
+                        checked=self._make_checked_fn(cur_norm),
+                        radio=True,
+                    ),
+                )
+        if not items:
+            items.append(pystray.MenuItem(i18n.t("menu_models_empty"), None, enabled=False))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem(i18n.t("menu_refresh_models"), self._refresh_models))
+        items.append(pystray.MenuItem(i18n.t("menu_choose_model"), self._choose_model))
+        return pystray.Menu(*items)
+
     def _build_menu(self):
         """house 标准八段式：信息 → 更新 → 默认入口 → 业务 → 打开 → 偏好 → 退出。"""
         return pystray.Menu(
@@ -395,8 +456,9 @@ class Tray:
                 self._toggle_gain,
                 checked=lambda item: bool(load_config_dict().get("auto_gain", True)),
             ),
-            pystray.MenuItem(i18n.t("menu_choose_model"), self._choose_model),
+            pystray.MenuItem(i18n.t("menu_select_model"), self._build_model_submenu()),
             pystray.MenuItem(i18n.t("menu_benchmark"), self._start_benchmark),
+            pystray.MenuItem(i18n.t("menu_edit_hotwords"), self._edit_hotwords),
             pystray.MenuItem(i18n.t("menu_copy_model_prompt"), self._copy_model_prompt),
             pystray.Menu.SEPARATOR,
             # ⑤ 打开区
@@ -425,11 +487,21 @@ class Tray:
 
     def _menu_signature(self):
         """菜单上会"显示出来"的状态；只有它变了才值得重建。"""
+        models_sig = tuple(
+            (name, mtype) for name, _p, mtype in pipeline.list_models_cached(self._models_dir())
+        )
+        cur_model = (
+            os.path.normcase(os.path.abspath(pipeline.MODEL_DIR))
+            if getattr(pipeline, "MODEL_DIR", "")
+            else ""
+        )
         return (
             i18n.current_lang(),
             update_ready() is not None and getattr(sys, "frozen", False),
             bool(load_config_dict().get("auto_gain", True)),
             is_autostart_enabled(),
+            models_sig,
+            cur_model,
             getattr(self, "status_text", ""),
         )
 
@@ -533,7 +605,12 @@ class Tray:
             log("save language failed: %s" % exc)
         ctrl = self.controller
         if ctrl is not None:
-            if ctrl.engine is not None:
+            if getattr(ctrl, "_model_switching", False):
+                self.set_title(
+                    i18n.t("tray_switching_model")
+                    % (APP_NAME, getattr(ctrl, "_model_switching_name", ""))
+                )
+            elif ctrl.engine is not None:
                 self.set_title(i18n.t("tray_ready") % (APP_NAME, ctrl.engine.model_type))
             elif getattr(ctrl, "_model_load_failed", False):
                 self.set_title(i18n.t("tray_load_failed") % APP_NAME)
@@ -573,6 +650,15 @@ class Tray:
             return
         # 统一更新弹窗在 Tk 线程上跑（Controller.poll 派发）；这里只投事件。
         self.controller.ui_q.put(("update_dialog", latest))
+
+    def _select_model(self, model_dir):
+        self.controller.ui_q.put(("select_model", model_dir))
+
+    def _refresh_models(self, icon, item):
+        self.controller.ui_q.put(("refresh_models",))
+
+    def _edit_hotwords(self, icon, item):
+        self.controller.ui_q.put(("edit_hotwords",))
 
     def _choose_model(self, icon, item):
         self.controller.ui_q.put(("choose_model",))
@@ -854,8 +940,15 @@ class Controller:
         self.tray = None
         self.quit_apply_update = True   # 退出确认框勾选项的最终值（默认沿用既有行为）
         self._model_load_failed = False
+        self._model_switching = False
+        self._model_switching_name = ""
+        self._model_switch_gen = 0
+        self._help_win = None
         self._bench_running = False
         self._bench_win = None
+        self._bench_result_win = None
+        self._bench_cancel_ev = None
+        self._bench_bg = False
         self._hotkeys_win = None
         self._hotkeys_capture_handler = None
         self._quit_dialog_open = False
@@ -1304,15 +1397,26 @@ class Controller:
 
     def start(self, mode, use_audio=True):
         dprint(f"[ctrl] start mode={mode}")
+        switching_busy = False
         with self._state_lock:
-            if self.active or self.engine is None:
+            if self._model_switching:
+                if mode == "hold" and not self.active:
+                    self._cancel_hold_timer_locked()
+                    self._hold_state = _HOLD_IDLE
+                switching_busy = True
+            elif self.active or self.engine is None:
                 if mode == "hold" and not self.active:
                     self._cancel_hold_timer_locked()
                     self._hold_state = _HOLD_IDLE
                 return
-            self._session_id += 1
-            sid = self._session_id
-            pipe = Pipeline(self.engine, self.ui_q, session_id=sid)
+            else:
+                self._session_id += 1
+                sid = self._session_id
+                pipe = Pipeline(self.engine, self.ui_q, session_id=sid)
+        if switching_busy:
+            if self.notify:
+                self.notify(i18n.t("notify_model_switching_busy"))
+            return
         if not pipe.start(mode, use_audio=use_audio):
             with self._state_lock:
                 if mode == "hold" and self._session_id == sid and not self.active:
@@ -1678,6 +1782,14 @@ class Controller:
                         self._post_action("start", "hold", True)
         elif kind == "choose_model":
             self._choose_model_dir()
+        elif kind == "select_model":
+            self._switch_model_dir(ev[1])
+        elif kind == "refresh_models":
+            self._refresh_models()
+        elif kind == "edit_hotwords":
+            self._edit_hotwords()
+        elif kind == "model_switch_done":
+            self._on_model_switch_done(ev[1], ev[2], ev[3], ev[4])
         elif kind == "open_hotkeys":
             self._open_hotkeys_dialog()
         elif kind == "hotkey_capture":
@@ -1709,6 +1821,8 @@ class Controller:
             self._start_benchmark()
         elif kind == "benchmark_progress":
             self._bench_progress(ev[1], ev[2])
+        elif kind == "benchmark_detail":
+            self._bench_detail_progress(ev[1])
         elif kind == "benchmark_done":
             self._bench_done(ev[1])
         elif kind == "quit_confirm":
@@ -1765,21 +1879,56 @@ class Controller:
                 self._update_in_progress = False
 
     def _show_help_dialog(self):
+        existing = getattr(self, "_help_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except Exception:
+                pass
+            self._help_win = None
+
         hold_lbl, toggle_lbl = self.hotkey_labels()
         top = tk.Toplevel(self.overlay.root)
         top.title(i18n.t("help_title"))
-        top.geometry("660x520")
-        top.attributes("-topmost", True)
-        txt = tk.Text(top, wrap="word", font=("Microsoft YaHei", 10),
-                      bd=0, highlightthickness=0, insertwidth=0)
-        txt.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        top.geometry("680x560")
+        self._help_win = top
+
+        body_frame = tk.Frame(top)
+        body_frame.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        sb = ttk.Scrollbar(body_frame, orient="vertical")
+        txt = tk.Text(
+            body_frame, wrap="word", font=("Microsoft YaHei", 10),
+            bd=0, highlightthickness=0, insertwidth=0, yscrollcommand=sb.set,
+        )
+        sb.config(command=txt.yview)
+        sb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
         txt.insert("1.0", i18n.t("help_body", hold=hold_lbl, toggle=toggle_lbl))
         txt.config(state="disabled")
+
+        def _close(_ev=None):
+            self._help_win = None
+            try:
+                top.destroy()
+            except Exception:
+                pass
+
+        top.protocol("WM_DELETE_WINDOW", _close)
+        top.bind("<Escape>", _close)
+        top.bind("<Destroy>", lambda ev: setattr(self, "_help_win", None) if ev.widget is top else None)
         top.update_idletasks()
         sw, sh = top.winfo_screenwidth(), top.winfo_screenheight()
-        top.geometry("+%d+%d" % ((sw - 660) // 2, max(40, (sh - 520) // 3)))
-        btn = tk.Button(top, text=i18n.t("help_close"), command=top.destroy, width=12)
+        top.geometry("+%d+%d" % ((sw - 680) // 2, max(40, (sh - 560) // 3)))
+        btn = tk.Button(top, text=i18n.t("help_close"), command=_close, width=12)
         btn.pack(pady=(0, 10))
+        try:
+            top.focus_force()
+        except Exception:
+            pass
 
     def _open_hotkeys_dialog(self):
         """单实例「快捷键设置…」弹窗：支持录键期防自激、合法与冲突校验、毫秒微调与热生效。"""
@@ -2188,61 +2337,237 @@ class Controller:
         except Exception as e:
             self.notify(i18n.t("copy_prompt_fail") % e)
 
+    def cancel_benchmark(self):
+        """通知正在后台运行的模型测速线程协作中止。"""
+        ev = getattr(self, "_bench_cancel_ev", None)
+        if ev is not None:
+            try:
+                ev.set()
+            except Exception:
+                pass
+
     def _start_benchmark(self):
         if self._bench_running:
+            cancel_ev = getattr(self, "_bench_cancel_ev", None)
+            if cancel_ev is not None and cancel_ev.is_set():
+                if self.notify:
+                    self.notify(i18n.t("bench_cancelling"))
+                return
+            win = getattr(self, "_bench_win", None)
+            if win is not None:
+                try:
+                    if win.winfo_exists():
+                        self._bench_bg = False
+                        win.deiconify()
+                        win.lift()
+                        return
+                except Exception:
+                    pass
+            if self.notify:
+                self.notify(i18n.t("bench_already_running"))
             return
+        with self._state_lock:
+            rec_busy = (
+                self.active
+                or self._pending_mode is not None
+                or self._hold_state != _HOLD_IDLE
+            )
+        if rec_busy:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_recording"))
+            return
+        if getattr(self, "_model_switching", False):
+            if self.notify:
+                self.notify(i18n.t("notify_model_switching_busy"))
+            return
+
         self._bench_running = True
+        self._bench_bg = False
+        cancel_ev = threading.Event()
+        self._bench_cancel_ev = cancel_ev
+
         win = tk.Toplevel(self.overlay.root)
         win.title(i18n.t("bench_title"))
-        win.geometry("420x180")
-        win.attributes("-topmost", True)
-        lbl = tk.Label(win, text=i18n.t("bench_running"),
-                       font=("Microsoft YaHei", 10), justify="left", anchor="w")
-        lbl.pack(fill="both", expand=True, padx=14, pady=14)
+        win.geometry("500x215")
+        win.resizable(False, False)
+
+        step_var = tk.StringVar(value=i18n.t("bench_running"))
+        eta_var = tk.StringVar(value=i18n.t("bench_eta_preparing"))
+
+        step_lbl = tk.Label(
+            win, textvariable=step_var, font=("Microsoft YaHei", 10),
+            justify="left", anchor="w", wraplength=468,
+        )
+        step_lbl.pack(fill="x", padx=16, pady=(14, 8))
+
+        pbar = ttk.Progressbar(win, orient="horizontal", mode="determinate", maximum=100)
+        pbar.pack(fill="x", padx=16, pady=(0, 8))
+        pbar["value"] = 2
+
+        eta_lbl = tk.Label(
+            win, textvariable=eta_var, font=("Microsoft YaHei", 9),
+            fg="#3C4856", justify="left", anchor="w",
+        )
+        eta_lbl.pack(fill="x", padx=16, pady=(0, 6))
+
+        hint_lbl = tk.Label(
+            win, text=i18n.t("bench_hint_close_cancel"), font=("Microsoft YaHei", 8),
+            fg="#6B7682", justify="left", anchor="w", wraplength=468,
+        )
+        hint_lbl.pack(fill="x", padx=16, pady=(0, 10))
+
+        btn_bar = tk.Frame(win)
+        btn_bar.pack(fill="x", padx=16, pady=(0, 12))
+
+        def _run_in_bg():
+            if cancel_ev.is_set():
+                return
+            self._bench_bg = True
+            try:
+                win.withdraw()
+            except Exception:
+                pass
+
+        def _cancel_bench(_ev=None):
+            cancel_ev.set()
+            step_var.set(i18n.t("bench_cancelling"))
+            eta_var.set("")
+            for _b in (bg_btn, cancel_btn):
+                try:
+                    _b.config(state="disabled")
+                except Exception:
+                    pass
+            try:
+                win.withdraw()
+            except Exception:
+                pass
+
+        bg_btn = tk.Button(btn_bar, text=i18n.t("bench_bg_btn"), command=_run_in_bg, width=14)
+        bg_btn.pack(side="left")
+        cancel_btn = tk.Button(btn_bar, text=i18n.t("bench_cancel_btn"), command=_cancel_bench, width=12)
+        cancel_btn.pack(side="right")
+
+        win.protocol("WM_DELETE_WINDOW", _cancel_bench)
+        win.bind("<Escape>", _cancel_bench)
+        win._bench_state = {
+            "cancel_ev": cancel_ev,
+            "step_var": step_var,
+            "eta_var": eta_var,
+            "pbar": pbar,
+            "cancel": _cancel_bench,
+            "run_in_background": _run_in_bg,
+        }
         win.update_idletasks()
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        win.geometry("+%d+%d" % ((sw - 420) // 2, max(40, (sh - 180) // 3)))
+        win.geometry("+%d+%d" % ((sw - 500) // 2, max(40, (sh - 215) // 3)))
         self._bench_win = win
         models_dir = self._active_models_dir()
 
         def progress_cb(kind, name):
             self.ui_q.put(("benchmark_progress", kind, name))
 
+        def detail_cb(payload):
+            self.ui_q.put(("benchmark_detail", payload))
+
         def worker():
             try:
-                result = run_benchmark(models_dir, progress_cb)
+                result = run_benchmark(
+                    models_dir,
+                    progress_cb,
+                    cancel_event=cancel_ev,
+                    use_suite=True,
+                    on_detail_progress=detail_cb,
+                )
             except Exception as e:
                 result = {"error": str(e)}
             self.ui_q.put(("benchmark_done", result))
-        threading.Thread(target=worker, daemon=True).start()
+
+        threading.Thread(target=worker, name="asr-benchmark", daemon=True).start()
 
     def _bench_progress(self, kind, name):
-        if self._bench_win is not None and self._bench_win.winfo_exists():
+        win = getattr(self, "_bench_win", None)
+        if win is not None and win.winfo_exists():
+            # 进度窗已接入详细进度（_bench_detail_progress）时不再用旧单行文案覆写 step_var
+            if getattr(win, "_bench_state", None) is not None:
+                return
             try:
-                kids = self._bench_win.winfo_children()
+                kids = win.winfo_children()
                 if kids:
                     kids[0].config(text=i18n.t("bench_working") % name)
             except Exception:
                 pass
 
+    def _bench_detail_progress(self, payload):
+        win = getattr(self, "_bench_win", None)
+        if win is None:
+            return
+        try:
+            if not win.winfo_exists():
+                return
+        except Exception:
+            return
+        st = getattr(win, "_bench_state", None)
+        if st is None or st["cancel_ev"].is_set():
+            return
+        phase = payload.get("phase", "")
+        frac = float(payload.get("fraction") or 0.0)
+        st["pbar"]["value"] = max(2, min(100, int(round(frac * 100))))
+        elapsed = int(round(float(payload.get("elapsed_s") or 0.0)))
+        eta = payload.get("eta_s")
+        if phase == "suite":
+            st["step_var"].set(i18n.t("bench_running"))
+            st["eta_var"].set(i18n.t("bench_eta_preparing"))
+        elif phase == "load":
+            st["step_var"].set(
+                i18n.t("bench_step_load")
+                % (payload.get("model_idx", 1), max(1, payload.get("model_total", 1)), payload.get("model_name", ""))
+            )
+            if eta is not None:
+                st["eta_var"].set(i18n.t("bench_eta_line") % (elapsed, max(1, int(round(float(eta))))))
+        elif phase == "case":
+            cur_lang = i18n.current_lang()
+            case_lbl = (
+                payload.get("case_label_zh")
+                if cur_lang == "zh"
+                else payload.get("case_label_en")
+            ) or payload.get("case_label", "")
+            st["step_var"].set(
+                i18n.t("bench_step_case")
+                % (
+                    payload.get("model_idx", 1),
+                    max(1, payload.get("model_total", 1)),
+                    payload.get("model_name", ""),
+                    payload.get("case_idx", 1),
+                    max(1, payload.get("case_total", 1)),
+                    case_lbl,
+                )
+            )
+            if eta is not None:
+                st["eta_var"].set(i18n.t("bench_eta_line") % (elapsed, max(0, int(round(float(eta))))))
+
     def _bench_done(self, result):
         self._bench_running = False
+        self._bench_bg = False
+        cancel_ev = self._bench_cancel_ev
+        self._bench_cancel_ev = None
+        was_cancelled = bool(result.get("cancelled")) or (cancel_ev is not None and cancel_ev.is_set())
         win = self._bench_win
-        was_open = False
         if win is not None:
             try:
-                was_open = bool(win.winfo_exists())
-                if was_open:
+                if win.winfo_exists():
                     win.destroy()
             except Exception:
-                was_open = False
+                pass
             self._bench_win = None
+        if was_cancelled:
+            log("benchmark cancelled by user")
+            return
         if result.get("error"):
             self._bench_show_error(result)
             return
-        if not was_open:
-            # 用户提前关了进度窗：完成后主动弹出结果窗（需求明确要求）
-            pass
+        if not result.get("results"):
+            messagebox.showinfo(i18n.t("bench_title"), i18n.t("bench_no_models"))
+            return
         self._show_bench_result(result)
 
     def _bench_show_error(self, result):
@@ -2253,51 +2578,276 @@ class Controller:
                                  i18n.t("bench_failed") % result.get("error"))
 
     def _show_bench_result(self, result):
+        prev = getattr(self, "_bench_result_win", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except Exception:
+                pass
+            self._bench_result_win = None
+
+        rows = list(result.get("results") or [])
+        has_acc = bool(result.get("has_accuracy"))
+        lang = i18n.current_lang()
+
         top = tk.Toplevel(self.overlay.root)
         top.title(i18n.t("bench_result_title"))
-        top.attributes("-topmost", True)
-        cols = ("model", "type", "load", "rtf_short", "rtf_long", "verdict")
-        heads = (i18n.t("bench_col_model"), i18n.t("bench_col_type"),
-                 i18n.t("bench_col_load"), i18n.t("bench_col_rtf_short"),
-                 i18n.t("bench_col_rtf_long"), i18n.t("bench_col_verdict"))
+        self._bench_result_win = top
+
+        def _close(_ev=None):
+            self._bench_result_win = None
+            try:
+                top.destroy()
+            except Exception:
+                pass
+
+        top.protocol("WM_DELETE_WINDOW", _close)
+        top.bind("<Escape>", _close)
+        top.bind("<Destroy>", lambda ev: setattr(self, "_bench_result_win", None) if ev.widget is top else None)
+
+        tree = None
+        detail_hdr_var = tk.StringVar(value=i18n.t("bench_detail_empty"))
+        detail_txt = None
+        selected_row = {"row": None}
+
+        if has_acc:
+            cols = ("model", "type", "load", "speed", "accuracy", "punct")
+            heads = (
+                i18n.t("bench_col_model"),
+                i18n.t("bench_col_type"),
+                i18n.t("bench_col_load"),
+                i18n.t("bench_col_speed"),
+                i18n.t("bench_col_accuracy"),
+                i18n.t("bench_col_punct"),
+            )
+            widths = (240, 105, 65, 165, 85, 85)
+        else:
+            cols = ("model", "type", "load", "rtf_short", "rtf_long", "verdict")
+            heads = (
+                i18n.t("bench_col_model"),
+                i18n.t("bench_col_type"),
+                i18n.t("bench_col_load"),
+                i18n.t("bench_col_rtf_short"),
+                i18n.t("bench_col_rtf_long"),
+                i18n.t("bench_col_verdict"),
+            )
+            widths = (220, 100, 70, 85, 85, 85)
+
+        row_map = {}
         try:
-            from tkinter import ttk
             frame = tk.Frame(top)
-            frame.pack(fill="both", expand=True, padx=10, pady=(10, 4))
-            tree = ttk.Treeview(frame, columns=cols, show="headings", height=len(result["results"]))
-            for cid, head in zip(cols, heads):
+            frame.pack(fill="x", padx=12, pady=(12, 6))
+            tree_sb = ttk.Scrollbar(frame, orient="vertical")
+            tree = ttk.Treeview(
+                frame, columns=cols, show="headings",
+                height=min(max(len(rows), 2), 8), selectmode="browse",
+                yscrollcommand=tree_sb.set,
+            )
+            tree_sb.config(command=tree.yview)
+            for cid, head, w in zip(cols, heads, widths):
                 tree.heading(cid, text=head)
-            widths = (200, 90, 70, 80, 80, 80)
-            for cid, w in zip(cols, widths):
                 tree.column(cid, width=w, anchor="w")
-            for r in result["results"]:
-                if not r["ok"]:
-                    verdict = i18n.t("bench_verdict_fail")
-                elif r["rtf_long"] >= 1.0:
-                    verdict = i18n.t("bench_verdict_slow")
+            for idx, r in enumerate(rows):
+                iid = "r%d" % idx
+                row_map[iid] = r
+                if has_acc:
+                    tier_key = r.get("speed_tier") or bench_suite.speed_tier_key(r.get("rtf_long", 0), r.get("ok", False))
+                    tier_txt = i18n.t(tier_key)
+                    speed_cell = (
+                        "%s (RTF %.2f)" % (tier_txt, float(r.get("rtf_long", 0.0)))
+                        if r.get("ok")
+                        else tier_txt
+                    )
+                    acc_cell = (
+                        "%.1f%%" % float(r["accuracy_pct"])
+                        if r.get("ok") and r.get("accuracy_pct") is not None
+                        else "-"
+                    )
+                    punct_cell = (
+                        "%.1f%%" % float(r["punct_pct"])
+                        if r.get("ok") and r.get("punct_pct") is not None
+                        else "-"
+                    )
+                    vals = (r["name"], pipeline.format_model_type(r["type"]), r["load_s"], speed_cell, acc_cell, punct_cell)
                 else:
-                    verdict = i18n.t("bench_verdict_ok")
-                tree.insert("", "end", values=(
-                    r["name"], r["type"], r["load_s"],
-                    r["rtf_short"], r["rtf_long"], verdict))
-            tree.pack(fill="both", expand=True)
+                    if not r.get("ok"):
+                        verdict = i18n.t("bench_verdict_fail")
+                    elif r.get("rtf_long", 0) >= 1.0:
+                        verdict = i18n.t("bench_verdict_slow")
+                    else:
+                        verdict = i18n.t("bench_verdict_ok")
+                    vals = (r["name"], pipeline.format_model_type(r["type"]), r["load_s"], r["rtf_short"], r["rtf_long"], verdict)
+                tree.insert("", "end", iid=iid, values=vals)
+            tree_sb.pack(side="right", fill="y")
+            tree.pack(side="left", fill="x", expand=True)
         except Exception:
-            pass
-        info = i18n.t("bench_audio_info") % (result.get("audio_sec", 0), result.get("long_sec", 0))
-        if result.get("reco"):
+            tree = None
+
+        if result.get("suite_version"):
+            info = i18n.t("bench_audio_info") % (
+                result.get("suite_version", ""),
+                int(result.get("case_count", 0)),
+                float(result.get("audio_sec", 0)),
+                float(result.get("long_sec", 0)),
+            )
+        else:
+            info = i18n.t("bench_audio_info_legacy") % (
+                float(result.get("audio_sec", 0)),
+                float(result.get("long_sec", 0)),
+            )
+        reco_fast = result.get("reco_fast") or ""
+        reco_acc = result.get("reco_accurate") or ""
+        if has_acc and (reco_fast or reco_acc):
+            if reco_fast and reco_acc and reco_fast == reco_acc:
+                info += "\n" + i18n.t("bench_reco_both_same") % reco_fast
+            elif reco_fast and reco_acc:
+                info += "\n" + i18n.t("bench_reco_split") % (reco_fast, reco_acc)
+            else:
+                info += "\n" + i18n.t("bench_reco") % (reco_fast or reco_acc)
+        elif result.get("reco"):
             info += "\n" + i18n.t("bench_reco") % result["reco"]
         else:
             info += "\n" + i18n.t("bench_reco_none")
-        lbl = tk.Label(top, text=info, font=("Microsoft YaHei", 10), justify="left", anchor="w")
-        lbl.pack(fill="x", padx=10)
-        expl = tk.Label(top, text=i18n.t("bench_explain"), font=("Microsoft YaHei", 9),
-                        fg="#5F6B76", justify="left", anchor="w")
-        expl.pack(fill="x", padx=10, pady=(6, 2))
-        btn = tk.Button(top, text=i18n.t("help_close"), command=top.destroy, width=12)
-        btn.pack(pady=(2, 10))
+
+        lbl = tk.Label(top, text=info, font=("Microsoft YaHei", 10, "bold"), justify="left", anchor="w")
+        lbl.pack(fill="x", padx=12, pady=(2, 4))
+
+        if has_acc:
+            hdr_lbl = tk.Label(
+                top, textvariable=detail_hdr_var, font=("Microsoft YaHei", 9),
+                fg="#1F3A5F", justify="left", anchor="w",
+            )
+            hdr_lbl.pack(fill="x", padx=12, pady=(4, 2))
+            det_frame = tk.Frame(top)
+            det_frame.pack(fill="both", expand=True, padx=12, pady=(0, 6))
+            det_sb = ttk.Scrollbar(det_frame, orient="vertical")
+            detail_txt = tk.Text(
+                det_frame, height=11, wrap="word", font=("Microsoft YaHei", 9),
+                bg="#FAFAFB", fg="#1F1F1F", bd=1, relief="solid",
+                yscrollcommand=det_sb.set, state="disabled",
+            )
+            det_sb.config(command=detail_txt.yview)
+            det_sb.pack(side="right", fill="y")
+            detail_txt.pack(side="left", fill="both", expand=True)
+            detail_txt.tag_configure("case_hdr", foreground="#1F3A5F", font=("Microsoft YaHei", 9, "bold"))
+            detail_txt.tag_configure("diff", foreground="#C0392B", background="#FDECEC")
+            detail_txt.tag_configure("muted", foreground="#5F6B76")
+
+        expl = tk.Label(
+            top, text=i18n.t("bench_explain"), font=("Microsoft YaHei", 9),
+            fg="#5F6B76", justify="left", anchor="w", wraplength=740,
+        )
+        expl.pack(fill="x", padx=12, pady=(2, 6))
+
+        btn_bar = tk.Frame(top)
+        btn_bar.pack(fill="x", padx=12, pady=(2, 12))
+
+        def _switch_selected():
+            row = selected_row["row"]
+            if not row or not row.get("path"):
+                return
+            target = row["path"]
+            if self._switch_model_dir(target):
+                _close()
+
+        switch_btn = tk.Button(
+            btn_bar, text=i18n.t("bench_switch_btn"),
+            command=_switch_selected, state="disabled", width=22,
+        )
+        switch_btn.pack(side="left")
+        close_btn = tk.Button(btn_bar, text=i18n.t("help_close"), command=_close, width=12)
+        close_btn.pack(side="right")
+
+        def _render_detail(row):
+            selected_row["row"] = row
+            can_switch = bool(row and row.get("ok") and row.get("path") and os.path.isdir(row.get("path", "")))
+            try:
+                switch_btn.config(state="normal" if can_switch else "disabled")
+            except Exception:
+                pass
+            if detail_txt is None:
+                return
+            detail_txt.config(state="normal")
+            detail_txt.delete("1.0", "end")
+            if not row:
+                detail_hdr_var.set(i18n.t("bench_detail_empty"))
+                detail_txt.config(state="disabled")
+                return
+            detail_hdr_var.set(i18n.t("bench_detail_header") % row["name"])
+            cases = row.get("cases") or []
+            if not cases:
+                err_msg = row.get("error") or i18n.t("bench_verdict_fail")
+                detail_txt.insert("end", str(err_msg) + "\n", "diff")
+            for c in cases:
+                cname = c.get("label_zh") if lang == "zh" else c.get("label_en")
+                acc_s = ("%.1f%%" % c["accuracy_pct"]) if c.get("accuracy_pct") is not None else "-"
+                pnc_s = ("%.1f%%" % c["punct_pct"]) if c.get("punct_pct") is not None else "-"
+                detail_txt.insert(
+                    "end",
+                    "[%s] RTF %.2f | %s %s | %s %s\n"
+                    % (cname or c.get("id", ""), float(c.get("rtf", 0.0)),
+                       i18n.t("bench_col_accuracy"), acc_s,
+                       i18n.t("bench_col_punct"), pnc_s),
+                    "case_hdr",
+                )
+                ref = c.get("ref", "")
+                hyp = c.get("hyp", "")
+                if ref and hyp:
+                    ref_spans, hyp_spans = bench_suite.diff_transcript_spans(ref, hyp)
+                    detail_txt.insert("end", "  " + i18n.t("bench_detail_ref"), "muted")
+                    for tag, seg_txt in ref_spans:
+                        detail_txt.insert("end", seg_txt, "diff" if tag == "diff" else "")
+                    detail_txt.insert("end", "\n")
+                    detail_txt.insert("end", "  " + i18n.t("bench_detail_hyp"), "muted")
+                    for tag, seg_txt in hyp_spans:
+                        detail_txt.insert("end", seg_txt, "diff" if tag == "diff" else "")
+                    detail_txt.insert("end", "\n\n")
+                else:
+                    detail_txt.insert("end", "  " + i18n.t("bench_detail_ref"), "muted")
+                    detail_txt.insert("end", ref + "\n")
+                    detail_txt.insert("end", "  " + i18n.t("bench_detail_hyp"), "muted")
+                    detail_txt.insert("end", (hyp or "-") + "\n\n", "diff" if not hyp else "")
+            detail_txt.config(state="disabled")
+
+        def _select_row(iid):
+            if tree is not None and iid in row_map:
+                tree.selection_set(iid)
+                tree.focus(iid)
+                _render_detail(row_map[iid])
+
+        if tree is not None:
+            def _on_select(_ev=None):
+                sel = tree.selection()
+                if sel and sel[0] in row_map:
+                    _render_detail(row_map[sel[0]])
+            tree.bind("<<TreeviewSelect>>", _on_select)
+            # 默认选中推荐模型（或第一行），打开即能直接看到差异明细
+            default_iid = None
+            target_name = result.get("reco_fast") or result.get("reco") or ""
+            for iid, r in row_map.items():
+                if target_name and r.get("name") == target_name:
+                    default_iid = iid
+                    break
+            if default_iid is None and row_map:
+                default_iid = next(iter(row_map))
+            if default_iid is not None:
+                _select_row(default_iid)
+
+        top._result_state = {
+            "tree": tree,
+            "detail_text": detail_txt,
+            "rows": rows,
+            "row_map": row_map,
+            "select_row": _select_row,
+            "switch_selected": _switch_selected,
+            "close": _close,
+        }
         top.update_idletasks()
         sw, sh = top.winfo_screenwidth(), top.winfo_screenheight()
-        top.geometry("+%d+%d" % ((sw - 640) // 2, max(30, (sh - 480) // 3)))
+        ww = max(760 if has_acc else 660, top.winfo_reqwidth())
+        wh = max(560 if has_acc else 340, top.winfo_reqheight())
+        top.geometry("%dx%d+%d+%d" % (min(ww, sw - 40), min(wh, sh - 80), max(20, (sw - ww) // 2), max(30, (sh - wh) // 3)))
 
     def _confirm_quit(self):
         """退出二次确认（tray_kit.confirm_quit_dialog）。
@@ -2373,6 +2923,162 @@ class Controller:
         if self.on_state_change:
             self.on_state_change(recording)
 
+    def _refresh_models(self):
+        pipeline.invalidate_models_cache()
+        models = pipeline.list_models_cached(self._active_models_dir(), force=True)
+        tray = getattr(self, "tray", None)
+        if tray is not None and hasattr(tray, "refresh"):
+            tray.refresh()
+        if getattr(self, "notify", None):
+            self.notify(i18n.t("notify_models_refreshed") % len(models))
+
+    def _edit_hotwords(self):
+        try:
+            hw_path = pipeline.ensure_hotwords_template(lang=i18n.current_lang())
+            try:
+                os.startfile(str(hw_path))
+            except Exception:
+                subprocess.Popen(["notepad.exe", str(hw_path)])
+            if getattr(self, "notify", None):
+                msg = i18n.t("notify_hotwords_opened")
+                eng = getattr(self, "engine", None)
+                if eng is not None and not pipeline.model_supports_native_hotwords(eng.model_type):
+                    msg += "\n" + i18n.t("notify_hotwords_no_native") % eng.model_type
+                self.notify(msg)
+        except Exception as exc:
+            log("open hotwords failed: %s" % exc)
+            if getattr(self, "notify", None):
+                self.notify(str(exc))
+
+    def _commit_switched_engine(self, chosen, new_engine):
+        cfg = load_config_dict()
+        cfg["model_dir"] = os.path.normpath(chosen)
+        save_config_dict(cfg)
+        load_config()
+        pipeline.invalidate_models_cache()
+        self.engine = new_engine
+        self._model_load_failed = False
+        vad_rt = pipeline.get_vad_runtime()
+        vad_rt.ensure_initialized(pipeline.current_vad_settings(), log=log)
+        vad_fallback = vad_rt.consume_fallback_reason()
+        if not getattr(self, "hook_started", False):
+            start_hook_fn = getattr(self, "start_hook", None)
+            if callable(start_hook_fn):
+                start_hook_fn()
+            elif getattr(self, "hook", None) is not None:
+                self.hook_started = bool(self.hook.start())
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.set_title(i18n.t("tray_ready") % (APP_NAME, new_engine.model_type))
+        if getattr(self, "notify", None):
+            # 现取：通知里印的必须是刚生效的那个目录（`load_config()` 已在上面跑过）
+            msg = i18n.t("notify_model_updated") % (pipeline.MODEL_DIR, new_engine.model_type)
+            if vad_fallback:
+                msg += "\n" + i18n.t("notify_vad_fallback_rms")
+            if pipeline.load_hotwords() and not pipeline.model_supports_native_hotwords(new_engine.model_type):
+                msg += "\n" + i18n.t("notify_hotwords_no_native") % new_engine.model_type
+            self.notify(msg)
+
+    def _on_model_switch_done(self, gen, chosen, new_engine, error):
+        lock = getattr(self, "_state_lock", None)
+        if lock is not None:
+            with lock:
+                if gen != getattr(self, "_model_switch_gen", 0):
+                    return
+                self._model_switching = False
+                self._model_switching_name = ""
+        else:
+            if gen != getattr(self, "_model_switch_gen", 0):
+                return
+            self._model_switching = False
+            self._model_switching_name = ""
+        if error or new_engine is None:
+            tray = getattr(self, "tray", None)
+            if tray is not None:
+                if getattr(self, "engine", None) is not None:
+                    tray.set_title(i18n.t("tray_ready") % (APP_NAME, self.engine.model_type))
+                elif getattr(self, "_model_load_failed", False):
+                    tray.set_title(i18n.t("tray_load_failed") % APP_NAME)
+                else:
+                    tray.set_title(i18n.t("tray_idle") % APP_NAME)
+            if getattr(self, "notify", None):
+                self.notify(i18n.t("notify_model_failed") % (error or "unknown"))
+            return
+        Controller._commit_switched_engine(self, chosen, new_engine)
+
+    def _switch_model_dir(self, chosen):
+        if not chosen:
+            return False
+        ui_q = getattr(self, "ui_q", None)
+        lock = getattr(self, "_state_lock", None)
+        busy_key = None
+        gen = 0
+        target_name = os.path.basename(os.path.normpath(chosen))
+        if lock is not None:
+            with lock:
+                if (
+                    getattr(self, "active", False)
+                    or getattr(self, "_pending_mode", None) is not None
+                    or getattr(self, "_hold_state", _HOLD_IDLE) != _HOLD_IDLE
+                ):
+                    busy_key = "notify_busy_recording"
+                elif getattr(self, "_bench_running", False):
+                    busy_key = "notify_busy_benchmark"
+                elif getattr(self, "_model_switching", False):
+                    busy_key = "notify_model_switching_busy"
+                elif ui_q is not None:
+                    self._model_switching = True
+                    self._model_switching_name = target_name
+                    self._model_switch_gen = getattr(self, "_model_switch_gen", 0) + 1
+                    gen = self._model_switch_gen
+        else:
+            if (
+                getattr(self, "active", False)
+                or getattr(self, "_pending_mode", None) is not None
+                or getattr(self, "_hold_state", _HOLD_IDLE) != _HOLD_IDLE
+            ):
+                busy_key = "notify_busy_recording"
+            elif getattr(self, "_bench_running", False):
+                busy_key = "notify_busy_benchmark"
+            elif getattr(self, "_model_switching", False):
+                busy_key = "notify_model_switching_busy"
+            elif ui_q is not None:
+                self._model_switching = True
+                self._model_switching_name = target_name
+                self._model_switch_gen = getattr(self, "_model_switch_gen", 0) + 1
+                gen = self._model_switch_gen
+
+        if busy_key is not None:
+            if getattr(self, "notify", None):
+                self.notify(i18n.t(busy_key))
+            return False
+
+        if ui_q is None:
+            # 无头/单测最小桩对象没有 ui_q：同步加载以保持向后兼容
+            try:
+                new_engine = AsrEngine(model_dir=chosen)
+            except Exception as e:
+                if getattr(self, "notify", None):
+                    self.notify(i18n.t("notify_model_failed") % e)
+                return False
+            Controller._commit_switched_engine(self, chosen, new_engine)
+            return True
+
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.set_title(i18n.t("tray_switching_model") % (APP_NAME, target_name))
+
+        def _worker():
+            try:
+                eng = AsrEngine(model_dir=chosen)
+                ui_q.put(("model_switch_done", gen, chosen, eng, None))
+            except Exception as exc:
+                log("background model switch failed (%s): %s" % (chosen, exc))
+                ui_q.put(("model_switch_done", gen, chosen, None, str(exc)))
+
+        threading.Thread(target=_worker, name="model-switch", daemon=True).start()
+        return True
+
     def _choose_model_dir(self):
         if (
             getattr(self, "active", False)
@@ -2381,6 +3087,14 @@ class Controller:
         ):
             if getattr(self, "notify", None):
                 self.notify(i18n.t("notify_busy_recording"))
+            return
+        if getattr(self, "_bench_running", False):
+            if getattr(self, "notify", None):
+                self.notify(i18n.t("notify_busy_benchmark"))
+            return
+        if getattr(self, "_model_switching", False):
+            if getattr(self, "notify", None):
+                self.notify(i18n.t("notify_model_switching_busy"))
             return
         if getattr(self, "_choose_model_open", False):
             return
@@ -2392,36 +3106,7 @@ class Controller:
             chosen = filedialog.askdirectory(title=i18n.t("menu_choose_model_title"), initialdir=initial)
             if not chosen:
                 return
-            try:
-                new_engine = AsrEngine(model_dir=chosen)
-            except Exception as e:
-                if self.notify:
-                    self.notify(i18n.t("notify_model_failed") % e)
-                return
-            cfg = load_config_dict()
-            cfg["model_dir"] = os.path.normpath(chosen)
-            save_config_dict(cfg)
-            load_config()
-            self.engine = new_engine
-            self._model_load_failed = False
-            vad_rt = pipeline.get_vad_runtime()
-            vad_rt.ensure_initialized(pipeline.current_vad_settings(), log=log)
-            vad_fallback = vad_rt.consume_fallback_reason()
-            if not self.hook_started:
-                start_hook_fn = getattr(self, "start_hook", None)
-                if callable(start_hook_fn):
-                    start_hook_fn()
-                elif self.hook is not None:
-                    self.hook_started = bool(self.hook.start())
-            tray = getattr(self, "tray", None)
-            if tray is not None:
-                tray.set_title(i18n.t("tray_ready") % (APP_NAME, new_engine.model_type))
-            if self.notify:
-                # 同上：通知里印的必须是刚生效的那个目录（`load_config()` 已在上面跑过）
-                msg = i18n.t("notify_model_updated") % (pipeline.MODEL_DIR, new_engine.model_type)
-                if vad_fallback:
-                    msg += "\n" + i18n.t("notify_vad_fallback_rms")
-                self.notify(msg)
+            Controller._switch_model_dir(self, chosen)
         finally:
             self._choose_model_open = False
 
@@ -2652,6 +3337,8 @@ def main():
         ready_msg = ctrl._ready_notify_text(engine.model_type)
         if vad_fallback:
             ready_msg += "\n" + i18n.t("notify_vad_fallback_rms")
+        if pipeline.load_hotwords() and not pipeline.model_supports_native_hotwords(engine.model_type):
+            ready_msg += "\n" + i18n.t("notify_hotwords_no_native") % engine.model_type
         tray.notify(ready_msg)
         log("model ready: %s (vad=%s)" % (engine.model_type, vad_rt.active_engine))
 
@@ -2686,6 +3373,7 @@ def main():
                     tray.notify(i18n.t("update_launch_failed"), APP_NAME)
                 except Exception:
                     pass
+        ctrl.cancel_benchmark()
         ctrl.hook.stop()
         ctrl.stop_worker()
         ctrl.finish(cancel=True)

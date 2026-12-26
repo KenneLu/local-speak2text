@@ -2,14 +2,14 @@
 
 [English](README.md) | **简体中文**
 
-Windows 上的本地离线语音转文字听写工具：按住热键说话，松手文字就落在光标处。多引擎 ASR（Qwen3 / SenseVoice / FireRedASR / Paraformer）自动识别，全程本机运行。
+Windows 上的本地离线语音转文字听写工具：按住热键说话，松手文字就落在光标处。多引擎 ASR（SenseVoice / x-asr-zipformer / Qwen3-ASR / FireRedASR2-CTC 与 AED / Fun-ASR-Nano / Paraformer）通过 ONNX 元数据自动识别，内置 Silero 神经 VAD 断句，全程本机运行。
 
-一个小巧的 Windows 托盘工具：默认按住**右 Ctrl** 说话——浮窗里实时出字，松手后文字自动键入你正在用的窗口；默认**左 Ctrl+空格** 切换持续模式（均可在托盘「快捷键设置…」中自由修改，并内置轻碰防误触与松手瞬断续录）。语音不离开本机。同一时间只运行一个实例：再次启动不会弹出报错框，只会请常驻实例弹一个托盘气泡提醒你。
+一个小巧的 Windows 托盘工具：默认按住**右 Ctrl** 说话——浮窗里实时出字，松手后文字自动键入你正在用的窗口；默认**左 Ctrl+空格** 切换持续模式（均可在托盘「快捷键设置…」中自由修改、清除或恢复默认，并内置轻碰防误触与松手瞬断续录）。语音不离开本机。同一时间只运行一个实例：再次启动不会弹出报错框，只会请常驻实例弹一个托盘气泡提醒你。
 
 ## 安装
 
 1. 从 [Releases](../../releases) 下载 `local-speak2text-<版本>-windows-x64.zip`，解压到任意目录。
-2. 下载一个 ASR 模型（见[模型](#模型)），放到 `asr-modules\` 文件夹——或者用你自己的模型。默认加载 SenseVoice-Small（int8）。
+2. 下载 1～3 个 ASR 模型（见[模型](#模型)）放到 `asr-modules\` 文件夹——或者直接点托盘右键 → **复制 AI 一键导入模型提示词**，让 AI 助手先摸底你的电脑性能并给出 1～3 个优选方案，经你确认后自动下载并完成自测。
 3. 运行 `local-speak2text.exe`，它在托盘常驻。
 
 ## 热键
@@ -22,38 +22,48 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 | 左 Ctrl+空格（`lctrl+space`） | 切换持续模式：一直说话一直出字；再按一次结束并键入（不劫持 `Ctrl+Shift+Space` 等其他组合键） |
 | Esc | 取消本次内容（不键入，保留为全局取消键） |
 
-托盘菜单（右键图标）：开机自启、自动增益、**快捷键设置…**、**选择模型目录**、**Language 语言**（中英切换）、**使用指引**、**复制添加模型方式（交给 AI 执行）**、**检测模型性能**、检查更新/立即更新、退出。
+托盘菜单（右键图标）：**使用指引**、**自动增益**、**选择模型 ▸**（自动检测级联列表 + 后台无卡顿切换 + 刷新列表 / 选择其他目录）、**检测模型性能**、**编辑热词表…**、**复制 AI 一键导入模型提示词**、**打开日志目录**、**快捷键设置…**、**开机自启**、**English / 中文**、检查更新/立即更新、退出。
 
 ## 模型
 
-把模型文件夹放进 `asr-modules\` 下——按目录内文件布局自动识别类型，无需改配置：
+把模型文件夹放进 `asr-modules\` 下——按文件布局与零依赖 ONNX `metadata_props` 元数据自动识别（加载前拦截错配），无需改配置：
 
-| 目录内文件 | 识别为 |
-|---|---|
-| `conv_frontend.onnx` + `encoder*.onnx` + `tokenizer/` | Qwen3-ASR |
-| `model.int8.onnx` + `tokens.txt` | SenseVoice / Paraformer |
-| `encoder.int8.onnx` + `decoder.int8.onnx` + `tokens.txt` | FireRedASR |
-
-现成的 int8 包：[sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)。或者点托盘里的**复制添加模型方式（交给 AI 执行）**，把提示词交给 AI 助手代办——里面含各类型文件核对清单和下载地址。
-
-托盘里的**检测模型性能**会对 `asr-modules\` 下每个模型做真实识别测速，输出各模型 RTF、通俗结论和推荐。
-
-开发机实测（16.6 秒音频，纯 CPU）：
-
-| 模型 | 解码耗时 | RTF | 结论 |
+| 目录内文件 | 识别为 | 自带标点 / ITN | 原生 `hotwords.txt` |
 |---|---|---|---|
-| SenseVoice-Small int8 | **0.43s** | **0.026** | 默认之选，自带标点 |
-| Qwen3-ASR-0.6B int8 | 3.23s | 0.194 | 基准 |
-| FireRedASR2-AED int8 | 27.66s | 1.662 | CPU 上太慢（更准，但本机不可用） |
+| `model*.onnx` + `tokens.txt`（`sense_voice` 元数据） | SenseVoice | 标点 + 数字 ITN | 否 |
+| `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx` + `tokens.txt` | Zipformer Transducer（`x-asr-zipformer`） | 自带标点 | 是（自动 `modified_beam_search`） |
+| `conv_frontend*.onnx` + `encoder*.onnx` + `decoder*.onnx` + `tokenizer/` | Qwen3-ASR | 自带标点 | 是 |
+| `model*.onnx` + `tokens.txt`（`fire-red-asr-2-ctc` 元数据） | FireRedASR2-CTC | 可旁配 CT-Transformer | 否 |
+| `model*.onnx` + `tokens.txt`（`paraformer` 元数据） | Paraformer | 可旁配 CT-Transformer | 否 |
+| `encoder*.onnx` + `decoder*.onnx` + `tokens.txt` | FireRedASR2-AED | 无 | 否 |
+| `encoder_adaptor*.onnx` + `llm*.onnx` + `embedding*.onnx` + tokenizer 目录 | Fun-ASR-Nano | 标点 + ITN | 是 |
 
-RTF（实时率）= 处理耗时 ÷ 音频时长。低于 1.0 表示跟得上说话速度，越小越快。
+现成的 int8 包：[sherpa-onnx ASR 发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) 与 [标点模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models)。更推荐直接点托盘里的**复制 AI 一键导入模型提示词**交给 AI 助手——提示词强制要求先摸底本机 CPU/内存与目录、列出 1～3 个主流方案与估算性能并**暂停等你确认**后再下载，导入完成后自动做一遍自测汇报。
+
+托盘里的**检测模型性能**采用内置 6 类版本化离线标准测试集（调用 Windows `System.Speech` 程序化生成并做版本差分缓存，总计约 50.6 秒，零外网、零新增依赖），支持进度条与动态预计剩余时间（关闭进度窗即协作中止后台线程；点「后台运行」切至后台并在完成后自动弹窗），输出通俗速度档位（含 RTF）、中英混读参考匹配度、独立标点完整度、主从逐条红字差异对比、两档推荐与一键切换按钮。
+
+开发机同机实测（Intel Core i7-10700，纯 CPU 8 线程，标准测试集 v1.0.0 共 6 类 50.56 秒）：
+
+| 模型 | 磁盘体量 | 加载 | 内存增量 | RTF（短/长） | 参考匹配度 | 标点完整度 | 实测评价 |
+|---|---|---|---|---|---|---|---|
+| **SenseVoice-Small int8** | 228.5 MB | 1.31s | +347 MB | **0.024 / 0.023** | **99.5%** | **92.5%** | 默认综合首选，极快且自带标点与数字日期 ITN |
+| **x-asr-zipformer-zh-en-punct int8**（贪心） | 167.9 MB | 2.17s | +394 MB | **0.028 / 0.024** | 89.7%\* | 88.7% | 极轻极快，除 ITN 外其余 5 类 92.3%～100%（中英缩写略拆字母） |
+| **x-asr-zipformer-zh-en-punct int8**（束搜索+热词） | 167.9 MB | 2.07s | +395 MB | 0.040 / 0.040 | 90.5%\* | 88.7% | 除 ITN 外 5 类全 100%；原生热词精准修正 `VS Code`/`GitHub` |
+| Qwen3-ASR-0.6B int8 | 941.3 MB | 4.08s | +1858 MB | 0.209 / 0.239 | 90.5%\* | 84.1% | 裸测除 ITN 外 5 类即全 100%，但内存占用约 1.86 GB |
+| FireRedASR2-CTC + CT-Transformer int8 | 817.9 MB | 1.77s | +975 MB | 0.252 / 0.244 | 88.3%\* | 80.5% | 非自回归中文可用，英文技术词偏弱（88.0%），需兄弟目录旁配标点模型 |
+| FireRedASR2-AED int8 | 1177.5 MB | 3.97s | +1557 MB | 0.416 / 0.526 | 89.6%\* | 0.0% | 无标点且长句耗时高，不建议日常主力 |
+| Fun-ASR-Nano-2512 int8（`2025-12-30`） | 971.5 MB | 4.81s | +1189 MB | — | 0.0% | 4.8% | Windows `sherpa-onnx 2.0.4` 下存在上游 `u8u8` 量化空输出/复读缺陷，暂避开该 int8 包 |
+
+\* 不带原生 ITN 的模型在 `03_itn_numbers` 输出中文数字（如「二零二六年」），综合匹配度因此低约 9 个百分点；其中 `x-asr-zipformer（束搜索+热词）` 与 `Qwen3-ASR-0.6B` 其余 5 类均达 100%。RTF（实时率）= 处理耗时 ÷ 音频时长，低于 1.0 表示跟得上说话速度，越小越快。
 
 ## 配置与数据
 
 工具写入的一切都在 `%LOCALAPPDATA%\local-speak2text\`，不在解压目录里：
 
 ```text
-config.json    设置（模型目录、语言、热键调优）
+config.json    设置（模型目录、语言、热键调优、VAD 参数）
+hotwords.txt   热词表（每行一个词条，# 注释；托盘「编辑热词表…」一键打开）
+bench-suite\   程序化版本差分离线评测集缓存（按版本自动跳过/增量重生成）
 logs\          滚动运行日志与识别耗时指标（默认不记录口述全文）
 logs\crash\    崩溃日志（每次独立文件，保留最近 10 份；不可写时兜底至 %TEMP%\local-speak2text\crash\）
 ```

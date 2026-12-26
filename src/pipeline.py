@@ -11,12 +11,14 @@
     ("error",           消息)     录音启动失败或识别/VAD 异常
 """
 from collections import deque
+import gc
 import itertools
 import json
 import logging
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -26,7 +28,8 @@ import numpy as np
 import sherpa_onnx
 
 from template.appconfig import APP_ID
-from template.paths import APP_DIR, CONFIG_PATH as _USER_CONFIG_PATH, seed_config
+from template.paths import APP_DIR, CONFIG_PATH as _USER_CONFIG_PATH, USER_DATA_DIR, seed_config
+import bench_suite as bench_mod
 import vad as vad_mod
 
 SAMPLE_RATE = 16000
@@ -55,6 +58,15 @@ MIN_SPEECH_SECONDS = vad_mod.DEFAULT_MIN_SPEECH_SECONDS
 VAD_ONSET_PADDING_SECONDS = vad_mod.DEFAULT_VAD_ONSET_PADDING_SECONDS
 ASR_LANGUAGE = "auto"
 VALID_ASR_LANGUAGES = frozenset({"auto", "zh", "en", "yue", "ja", "ko"})
+PUNCT_MODEL_DIR = ""
+
+# 两级 mtime_ns 模型目录枚举缓存（供托盘「选择模型 ▸」高频签名检查零扫盘）
+_MODELS_CACHE_LOCK = threading.Lock()
+_MODELS_CACHE = {}
+
+# 支持原生解码热词的 ASR 引擎集合（其余如 SenseVoice / FireRedASR2-CTC 留交离线语义整理统一消化）
+NATIVE_HOTWORD_MODEL_TYPES = frozenset({"qwen3_asr", "funasr_nano", "zipformer"})
+NON_PUNCT_MODEL_TYPES = frozenset({"fire_red_asr_ctc", "paraformer"})
 
 # 自动音量增益（AGC）：识别前把低音量音频放大到正常水平
 AUTO_GAIN_TARGET_RMS = 0.08   # 目标音量（RMS）
@@ -307,7 +319,7 @@ def load_config(log=None):
     global MODEL_DIR_CONFIGURED, MODEL_DIR_SOURCE
     global VAD_ENGINE, VAD_MODEL_PATH, VAD_THRESHOLD, MIN_SILENCE_SECONDS
     global MIN_SPEECH_SECONDS, VAD_ONSET_PADDING_SECONDS, MAX_SEGMENT_SECONDS
-    global SILENCE_END, ASR_LANGUAGE
+    global SILENCE_END, ASR_LANGUAGE, PUNCT_MODEL_DIR
 
     warn = log or perf_log
     cfg = {}
@@ -345,6 +357,7 @@ def load_config(log=None):
         cfg, "max_segment_seconds", vad_mod.DEFAULT_MAX_SEGMENT_SECONDS, 5.0, 60.0, warn
     )
     ASR_LANGUAGE = _cfg_choice(cfg, "asr_language", "auto", VALID_ASR_LANGUAGES, warn)
+    PUNCT_MODEL_DIR = _cfg_str(cfg, "punct_model_dir", "", warn)
 
     raw_model = cfg.get("model_dir")
     if raw_model is not None and not isinstance(raw_model, str):
@@ -396,49 +409,465 @@ def apply_auto_gain(samples):
     return boosted
 
 
-def _detect_model_type(model_dir):
-    """根据目录内文件名识别模型类型，用于自动选择 sherpa-onnx loader。"""
+# ---------- 纯 Python 流式 ONNX metadata_props 解析（零依赖、跳过 GraphProto 仅 ~0.2ms） ----------
+
+def _pb_read_varint_stream(f):
+    val = 0
+    shift = 0
+    while shift <= 63:
+        b = f.read(1)
+        if not b:
+            return None
+        x = b[0]
+        val |= (x & 0x7F) << shift
+        if not (x & 0x80):
+            return val
+        shift += 7
+    raise ValueError("invalid protobuf varint")
+
+
+def _pb_parse_meta_entry_bytes(buf):
+    pos = 0
+    n = len(buf)
+    key = ""
+    val = ""
+    while pos < n:
+        tag = 0
+        sh = 0
+        while pos < n and sh <= 63:
+            b = buf[pos]
+            pos += 1
+            tag |= (b & 0x7F) << sh
+            if not (b & 0x80):
+                break
+            sh += 7
+        fn, wt = tag >> 3, tag & 0x07
+        if wt == 2:
+            length = 0
+            sh = 0
+            while pos < n and sh <= 63:
+                b = buf[pos]
+                pos += 1
+                length |= (b & 0x7F) << sh
+                if not (b & 0x80):
+                    break
+                sh += 7
+            if length < 0 or pos + length > n:
+                break
+            text = buf[pos : pos + length].decode("utf-8", errors="replace")
+            pos += length
+            if fn == 1:
+                key = text
+            elif fn == 2:
+                val = text
+        elif wt == 0:
+            while pos < n and (buf[pos] & 0x80):
+                pos += 1
+            pos += 1
+        elif wt == 1:
+            pos += 8
+        elif wt == 5:
+            pos += 4
+        else:
+            break
+    return key, val
+
+
+def read_onnx_metadata(path):
+    """流式读取 ONNX ModelProto 的 `metadata_props`（跳过数百 MB GraphProto，耗时 <1ms）。"""
+    meta = {}
     try:
-        files = {f.lower() for f in os.listdir(model_dir)}
+        size = os.path.getsize(path)
+        if size < 16:
+            return meta
+        with open(path, "rb") as f:
+            fields = 0
+            while f.tell() < size and fields < 4096:
+                tag = _pb_read_varint_stream(f)
+                if tag is None:
+                    break
+                fn, wt = tag >> 3, tag & 0x07
+                if fn == 0 or fn > 64:
+                    break
+                if wt == 0:
+                    if _pb_read_varint_stream(f) is None:
+                        break
+                elif wt == 1:
+                    f.seek(8, os.SEEK_CUR)
+                elif wt == 5:
+                    f.seek(4, os.SEEK_CUR)
+                elif wt == 2:
+                    length = _pb_read_varint_stream(f)
+                    if length is None or length < 0 or f.tell() + length > size:
+                        break
+                    if fn == 14 and 0 < length <= 65536:
+                        raw = f.read(length)
+                        k, v = _pb_parse_meta_entry_bytes(raw)
+                        if k:
+                            meta[k] = v
+                    else:
+                        f.seek(length, os.SEEK_CUR)
+                else:
+                    break
+                fields += 1
+    except Exception:
+        return {}
+    return meta
+
+
+# ---------- 热词公共轻量契约（%LOCALAPPDATA%\local-speak2text\hotwords.txt） ----------
+
+_HOTWORDS_TEMPLATE_ZH = """# local-speak2text 热词表（UTF-8，每行一个词条，# 开头为注释）
+# 说明：
+#   - Qwen3-ASR、Fun-ASR-Nano、x-asr-zipformer 原生支持本词表；
+#   - SenseVoice、FireRedASR2-CTC 不支持原生解码热词，后续将由离线语义整理统一消费本文件。
+# 示例（按需取消注释或直接追加）：
+# VS Code
+# PyInstaller
+# SenseVoice
+# sherpa-onnx
+"""
+
+_HOTWORDS_TEMPLATE_EN = """# local-speak2text hotwords (UTF-8, one phrase per line, lines starting with # are comments)
+# Notes:
+#   - Qwen3-ASR, Fun-ASR-Nano, and x-asr-zipformer consume this list natively during decoding;
+#   - SenseVoice and FireRedASR2-CTC do not support native hotwords (consumed later by offline semantic polish).
+# Examples (uncomment or add your own):
+# VS Code
+# PyInstaller
+# SenseVoice
+# sherpa-onnx
+"""
+
+
+def hotwords_path():
+    """热词表路径（紧随 CONFIG_PATH 所在用户数据目录，测试/CI 隔离时自动重定向）。"""
+    return Path(CONFIG_PATH).parent / "hotwords.txt"
+
+
+def load_hotwords(path=None):
+    """读取去重保序的纯文本热词列表；文件缺失返回空列表。"""
+    p = Path(path) if path is not None else hotwords_path()
+    if not p.is_file():
+        return []
+    try:
+        lines = p.read_text(encoding="utf-8-sig").splitlines()
     except OSError:
-        files = set()
-
-    def has(*names):
-        return all(any(f == n.lower() or f.startswith(n.lower()) for f in files) for n in names)
-
-    if has("conv_frontend.onnx", "encoder"):
-        return "qwen3_asr"
-    if has("model.int8.onnx", "tokens.txt"):
-        return "sense_voice"
-    if has("encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"):
-        return "fire_red_asr"
-    if any(f.startswith("model.int8.onnx") or f == "model.onnx" for f in files) and has("tokens.txt"):
-        return "paraformer"
-    return "qwen3_asr"
+        return []
+    seen = set()
+    out = []
+    for raw in lines:
+        item = raw.strip()
+        if not item or item.startswith("#"):
+            continue
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
-# 各类型模型必需的文件（用于严格校验，防止把不完整目录当 qwen3 默认类型）
+def ensure_hotwords_template(path=None, lang="zh"):
+    """首次点击「编辑热词表…」时若文件不存在则生成带示例的模板文件。"""
+    p = Path(path) if path is not None else hotwords_path()
+    if not p.is_file():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        body = _HOTWORDS_TEMPLATE_ZH if lang == "zh" else _HOTWORDS_TEMPLATE_EN
+        p.write_text(body, encoding="utf-8")
+    return p
+
+
+def model_supports_native_hotwords(model_type):
+    return str(model_type or "") in NATIVE_HOTWORD_MODEL_TYPES
+
+
+# ---------- 模型布局探测、ONNX 元数据区分、两级 mtime_ns 缓存 ----------
+
 MODEL_REQUIREMENTS = {
-    "qwen3_asr": ("conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx", "tokenizer"),
-    "sense_voice": ("model.int8.onnx", "tokens.txt"),
-    "fire_red_asr": ("encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"),
-    "paraformer": ("model.int8.onnx", "tokens.txt"),
+    "qwen3_asr": ("conv_frontend*.onnx", "encoder*.onnx", "decoder*.onnx", "tokenizer_dir"),
+    "funasr_nano": ("encoder_adaptor*.onnx", "llm*.onnx", "embedding*.onnx", "tokenizer_dir"),
+    "zipformer": ("encoder*.onnx", "decoder*.onnx", "joiner*.onnx", "tokens.txt"),
+    "fire_red_asr": ("encoder*.onnx", "decoder*.onnx", "tokens.txt"),
+    "fire_red_asr_ctc": ("model*.onnx", "tokens.txt"),
+    "sense_voice": ("model*.onnx", "tokens.txt"),
+    "paraformer": ("model*.onnx", "tokens.txt"),
 }
 
 
-def _model_dir_complete(model_dir, mtype):
-    """目录是否具备该类型必需的文件（qwen3 的 tokenizer 是子目录，单独判）。"""
+def _find_onnx_file(model_dir, prefix):
+    """按前缀动态查找 ONNX 文件，同前缀下优先选 int8 量化版。"""
     try:
-        files = {f.lower() for f in os.listdir(model_dir)}
+        names = sorted(os.listdir(model_dir))
     except OSError:
+        return None
+    pref = prefix.lower()
+    int8_hits = []
+    fp_hits = []
+    for name in names:
+        low = name.lower()
+        if not low.endswith(".onnx"):
+            continue
+        if not low.startswith(pref):
+            continue
+        full = os.path.join(model_dir, name)
+        if not os.path.isfile(full):
+            continue
+        if ".int8." in low:
+            int8_hits.append(full)
+        else:
+            fp_hits.append(full)
+    if int8_hits:
+        return int8_hits[0]
+    if fp_hits:
+        return fp_hits[0]
+    return None
+
+
+def _find_tokenizer_dir(model_dir):
+    """动态定位 tokenizer 目录：优先 tokenizer/，其次含 vocab.json 或 tokenizer_config.json 的子目录（如 Qwen3-0.6B/）。"""
+    try:
+        entries = sorted(os.listdir(model_dir))
+    except OSError:
+        return None
+    ordered = []
+    for name in entries:
+        if name.lower() == "tokenizer":
+            ordered.insert(0, name)
+        else:
+            ordered.append(name)
+    for name in ordered:
+        sub = os.path.join(model_dir, name)
+        if not os.path.isdir(sub):
+            continue
+        if (
+            name.lower() == "tokenizer"
+            or os.path.isfile(os.path.join(sub, "vocab.json"))
+            or os.path.isfile(os.path.join(sub, "tokenizer_config.json"))
+        ):
+            return sub
+    return None
+
+
+def _resolve_model_files(model_dir, mtype):
+    """解析该模型类型所需的全部文件路径，缺任一项返回 None。"""
+    tokens = os.path.join(model_dir, "tokens.txt")
+    has_tokens = os.path.isfile(tokens)
+
+    if mtype == "qwen3_asr":
+        cf = _find_onnx_file(model_dir, "conv_frontend")
+        enc = _find_onnx_file(model_dir, "encoder")
+        dec = _find_onnx_file(model_dir, "decoder")
+        tok = _find_tokenizer_dir(model_dir)
+        if cf and enc and dec and tok:
+            return {"conv_frontend": cf, "encoder": enc, "decoder": dec, "tokenizer": tok}
+        return None
+
+    if mtype == "funasr_nano":
+        ea = _find_onnx_file(model_dir, "encoder_adaptor")
+        llm = _find_onnx_file(model_dir, "llm")
+        emb = _find_onnx_file(model_dir, "embedding")
+        tok = _find_tokenizer_dir(model_dir)
+        if ea and llm and emb and tok:
+            return {"encoder_adaptor": ea, "llm": llm, "embedding": emb, "tokenizer": tok}
+        return None
+
+    if mtype == "zipformer":
+        enc = _find_onnx_file(model_dir, "encoder")
+        dec = _find_onnx_file(model_dir, "decoder")
+        joi = _find_onnx_file(model_dir, "joiner")
+        if enc and dec and joi and has_tokens:
+            return {"encoder": enc, "decoder": dec, "joiner": joi, "tokens": tokens}
+        return None
+
+    if mtype == "fire_red_asr":
+        enc = _find_onnx_file(model_dir, "encoder")
+        dec = _find_onnx_file(model_dir, "decoder")
+        if enc and dec and has_tokens:
+            return {"encoder": enc, "decoder": dec, "tokens": tokens}
+        return None
+
+    if mtype in ("sense_voice", "fire_red_asr_ctc", "paraformer"):
+        mdl = _find_onnx_file(model_dir, "model")
+        if mdl and has_tokens:
+            return {"model": mdl, "tokens": tokens}
+        return None
+
+    return None
+
+
+def _classify_single_model_onnx(model_dir, model_onnx):
+    """通过流式 ONNX metadata_props 精准区分 SenseVoice / FireRedASR2-CTC / Paraformer（根治同名冲突）。"""
+    meta = read_onnx_metadata(model_onnx)
+    mt = (meta.get("model_type") or "").strip().lower()
+    if mt:
+        if "punct" in mt or "ct-transformer" in mt or "ct_transformer" in mt:
+            return "punctuation"
+        if "sense_voice" in mt or "sensevoice" in mt:
+            return "sense_voice"
+        if "fire_red_asr" in mt or "fire-red-asr" in mt or "fireredasr" in mt:
+            return "fire_red_asr_ctc"
+        if "paraformer" in mt:
+            return "paraformer"
+    # 元数据缺失时（如单测桩文件或极旧导出）：按目录名特征兜底，默认保持兼容 sense_voice
+    folder = os.path.basename(os.path.normpath(model_dir)).lower()
+    if "punct" in folder or "ct-transformer" in folder:
+        return "punctuation"
+    if "paraformer" in folder:
+        return "paraformer"
+    if ("fire" in folder or "firered" in folder) and "ctc" in folder:
+        return "fire_red_asr_ctc"
+    return "sense_voice"
+
+
+def _detect_model_type(model_dir):
+    """结合文件布局与纯 Python ONNX metadata_props 精准识别 ASR 模型类型。"""
+    if not model_dir or not os.path.isdir(model_dir):
+        return "unknown"
+
+    if _find_onnx_file(model_dir, "conv_frontend") and _find_onnx_file(model_dir, "encoder"):
+        return "qwen3_asr"
+    if (
+        _find_onnx_file(model_dir, "encoder_adaptor")
+        and _find_onnx_file(model_dir, "llm")
+        and _find_onnx_file(model_dir, "embedding")
+    ):
+        return "funasr_nano"
+    has_tokens = os.path.isfile(os.path.join(model_dir, "tokens.txt"))
+    enc = _find_onnx_file(model_dir, "encoder")
+    dec = _find_onnx_file(model_dir, "decoder")
+    joi = _find_onnx_file(model_dir, "joiner")
+    if enc and dec and joi and has_tokens:
+        return "zipformer"
+    if enc and dec and has_tokens:
+        return "fire_red_asr"
+    mdl = _find_onnx_file(model_dir, "model")
+    if mdl and has_tokens:
+        return _classify_single_model_onnx(model_dir, mdl)
+    return "unknown"
+
+
+def _model_dir_complete(model_dir, mtype):
+    """目录是否具备该类型必需的文件。"""
+    if mtype not in MODEL_REQUIREMENTS:
         return False
-    for req in MODEL_REQUIREMENTS[mtype]:
-        if req == "tokenizer":
-            if "tokenizer" not in files:
-                return False
-        elif not any(f == req or f.startswith(req) for f in files):
-            return False
-    return True
+    return _resolve_model_files(model_dir, mtype) is not None
+
+
+_MODEL_TYPE_DISPLAY = {
+    "sense_voice": "SenseVoice",
+    "zipformer": "Zipformer",
+    "qwen3_asr": "Qwen3-ASR",
+    "fire_red_asr_ctc": "FireRedASR2-CTC",
+    "fire_red_asr": "FireRedASR2-AED",
+    "funasr_nano": "Fun-ASR-Nano",
+    "paraformer": "Paraformer",
+}
+
+
+def format_model_type(model_type):
+    return _MODEL_TYPE_DISPLAY.get(str(model_type or ""), str(model_type or "unknown"))
+
+
+def _verify_punctuation_onnx(model_onnx):
+    """核验 CT-Transformer 标点 ONNX 元数据，防止非标点 ONNX 触发 C++ _Exit(-1) 强杀。"""
+    if not model_onnx or not os.path.isfile(model_onnx):
+        raise ValueError("punctuation ONNX file missing: %s" % model_onnx)
+    try:
+        size = os.path.getsize(model_onnx)
+    except OSError as exc:
+        raise ValueError("cannot stat punctuation ONNX: %s" % exc) from exc
+    if size < 1024:
+        return
+    meta = read_onnx_metadata(model_onnx)
+    mt = (meta.get("model_type") or "").strip().lower()
+    if not mt or not any(h in mt for h in ("ct_transformer", "ct-transformer", "punct")):
+        raise ValueError(
+            "ONNX metadata model_type=%r is not a valid CT-Transformer punctuation model (%s)"
+            % (mt, os.path.basename(model_onnx))
+        )
+    if "punctuations" not in meta:
+        raise ValueError(
+            "punctuation ONNX missing 'punctuations' metadata (%s)" % os.path.basename(model_onnx)
+        )
+
+
+def _verify_model_onnx_compatible(model_dir, mtype, files):
+    """调用 sherpa_onnx C++ 构造器前核验 ONNX metadata_props，防止错配或无元数据 ONNX 触发 _Exit(-1) 强杀进程。"""
+    primary = files.get("model") or files.get("encoder") or files.get("encoder_adaptor")
+    if not primary or not os.path.isfile(primary):
+        return
+    try:
+        if os.path.getsize(primary) < 1024:
+            return
+    except OSError:
+        return
+    meta = read_onnx_metadata(primary)
+    mt = (meta.get("model_type") or "").strip().lower()
+    # qwen3_asr 的 encoder.onnx 在官方导出中不携带 model_type 键，其余 6 类均必带
+    if mtype == "qwen3_asr":
+        if mt and ("punct" in mt or "ct-transformer" in mt or "ct_transformer" in mt):
+            raise ValueError(f"ONNX metadata mismatch: {primary} is a punctuation model ({mt!r}), not {mtype}")
+        return
+    if not mt:
+        raise ValueError(
+            f"ONNX metadata missing required 'model_type' for loader {mtype!r} ({os.path.basename(model_dir)})"
+        )
+    if "punct" in mt or "ct-transformer" in mt or "ct_transformer" in mt:
+        raise ValueError(f"ONNX metadata mismatch: {primary} is a punctuation model ({mt!r}), not {mtype}")
+    if mtype == "fire_red_asr_ctc":
+        if not (any(h in mt for h in ("fire_red_asr", "fire-red-asr", "fireredasr")) and "ctc" in mt):
+            raise ValueError(
+                f"ONNX metadata model_type={mt!r} does not match CTC loader {mtype!r} ({os.path.basename(model_dir)})"
+            )
+        return
+    if mtype == "fire_red_asr":
+        if not any(h in mt for h in ("fire_red_asr", "fire-red-asr", "fireredasr")) or "ctc" in mt:
+            raise ValueError(
+                f"ONNX metadata model_type={mt!r} does not match AED loader {mtype!r} ({os.path.basename(model_dir)})"
+            )
+        return
+    expected_hints = {
+        "sense_voice": ("sense_voice", "sensevoice"),
+        "paraformer": ("paraformer",),
+        "zipformer": ("zipformer", "transducer", "conformer"),
+        "funasr_nano": ("encoder_adaptor", "funasr", "sense_voice"),
+    }.get(mtype)
+    if expected_hints and not any(h in mt for h in expected_hints):
+        raise ValueError(
+            f"ONNX metadata model_type={mt!r} does not match loader {mtype!r} ({os.path.basename(model_dir)})"
+        )
+
+
+def _find_punctuation_model(model_dir):
+    """为无标点模型（如 FireRedASR2-CTC）按配置或同级 asr-modules 兄弟目录查找经元数据核验的 CT-Transformer 标点模型。"""
+    candidates = []
+    if PUNCT_MODEL_DIR:
+        p = PUNCT_MODEL_DIR if os.path.isabs(PUNCT_MODEL_DIR) else os.path.normpath(os.path.join(BASE_DIR, PUNCT_MODEL_DIR))
+        candidates.append(p)
+    parent = os.path.dirname(os.path.normpath(model_dir))
+    if parent and os.path.isdir(parent):
+        try:
+            for name in sorted(os.listdir(parent)):
+                low = name.lower()
+                if "punct" in low or "ct-transformer" in low:
+                    candidates.append(os.path.join(parent, name))
+        except OSError:
+            pass
+    for d in candidates:
+        if not d or not os.path.isdir(d):
+            continue
+        mdl = _find_onnx_file(d, "model")
+        if not mdl or not (
+            os.path.isfile(os.path.join(d, "tokens.json"))
+            or os.path.isfile(os.path.join(d, "tokens.txt"))
+        ):
+            continue
+        try:
+            _verify_punctuation_onnx(mdl)
+        except ValueError as exc:
+            perf_log("skip non-punctuation candidate %s: %s" % (d, exc))
+            continue
+        return mdl
+    return None
 
 
 def iter_model_dirs(models_dir):
@@ -458,6 +887,41 @@ def iter_model_dirs(models_dir):
     return out
 
 
+def list_models_cached(models_dir, force=False):
+    """两级 mtime_ns 缓存的模型枚举（目录及子目录均未变时零 ONNX 读盘，供托盘高频刷新使用）。"""
+    if not models_dir or not os.path.isdir(models_dir):
+        return []
+    key = os.path.normcase(os.path.abspath(models_dir))
+    try:
+        parent_mtime = os.stat(models_dir).st_mtime_ns
+        sub_sig = []
+        with os.scandir(models_dir) as it:
+            for entry in sorted(it, key=lambda e: e.name):
+                try:
+                    if entry.is_dir():
+                        sub_sig.append((entry.name, entry.stat().st_mtime_ns))
+                except OSError:
+                    continue
+        stamp = (parent_mtime, tuple(sub_sig))
+    except OSError:
+        return []
+
+    with _MODELS_CACHE_LOCK:
+        cached = _MODELS_CACHE.get(key)
+        if not force and cached is not None and cached[0] == stamp:
+            return list(cached[1])
+
+    models = iter_model_dirs(models_dir)
+    with _MODELS_CACHE_LOCK:
+        _MODELS_CACHE[key] = (stamp, tuple(models))
+    return models
+
+
+def invalidate_models_cache():
+    with _MODELS_CACHE_LOCK:
+        _MODELS_CACHE.clear()
+
+
 def find_bench_audio(models_dir):
     """找一段测试音频：优先 models\\test_zh.wav，其次 models 下任意 .wav。"""
     first = os.path.join(models_dir, "test_zh.wav")
@@ -470,76 +934,410 @@ def find_bench_audio(models_dir):
     return None
 
 
-def run_benchmark(models_dir, progress=lambda kind, name: None):
-    """性能检测核心（无 UI）：对 asr-modules 下每个模型测加载/短句/长音频。"""
+def _load_wav_mono16k(audio_path):
     import wave
 
-    audio_path = find_bench_audio(models_dir)
-    if not audio_path:
-        return {"error": "no_audio"}
-    try:
-        with wave.open(audio_path, "rb") as w:
-            nchannels = w.getnchannels()
-            sampwidth = w.getsampwidth()
-            framerate = w.getframerate()
-            data = w.readframes(w.getnframes())
-    except Exception as exc:
-        return {"error": "invalid wav (%s): %s" % (os.path.basename(audio_path), exc)}
+    with wave.open(audio_path, "rb") as w:
+        nchannels = w.getnchannels()
+        sampwidth = w.getsampwidth()
+        framerate = w.getframerate()
+        data = w.readframes(w.getnframes())
     if framerate != SAMPLE_RATE or nchannels != 1 or sampwidth != 2:
-        return {
-            "error": (
-                "unsupported wav format (%s): expected %dHz mono 16-bit PCM, "
-                "got %dHz %dch %d-bit"
-            ) % (os.path.basename(audio_path), SAMPLE_RATE, framerate, nchannels, sampwidth * 8)
-        }
+        raise ValueError(
+            "unsupported wav format (%s): expected %dHz mono 16-bit PCM, "
+            "got %dHz %dch %d-bit"
+            % (os.path.basename(audio_path), SAMPLE_RATE, framerate, nchannels, sampwidth * 8)
+        )
     seg = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
     if len(seg) == 0:
-        return {"error": "empty wav audio: %s" % os.path.basename(audio_path)}
-    audio_sec = len(seg) / SAMPLE_RATE
-    long_audio = np.concatenate([seg] * 3) if audio_sec < 10 else seg
-    long_sec = len(long_audio) / SAMPLE_RATE
+        raise ValueError("empty wav audio: %s" % os.path.basename(audio_path))
+    return seg
+
+
+def run_benchmark(
+    models_dir,
+    progress=lambda kind, name: None,
+    cancel_event=None,
+    suite_dir=None,
+    manifest_path=None,
+    use_suite=None,
+    on_detail_progress=None,
+):
+    """准确度感知性能检测核心（无 UI）：支持 6 条版本差分标准评测集、实时进度/ETA 与协作取消。
+
+    参数：
+      cancel_event       可选 threading.Event，置位时在加载/用例间隙立即中止并返回 {"cancelled": True}
+      use_suite          True 强制使用 6 条程序化标准评测集；False 使用本地单 wav；
+                         None 时优先兼容已有单 wav（供既有单测），缺 wav 时自动切标准评测集
+      on_detail_progress 可选详细进度回调（接收包含 phase/model_idx/case_idx/fraction/elapsed_s/eta_s 的字典）
+    """
+    def _cancelled():
+        return cancel_event is not None and cancel_event.is_set()
+
+    def _emit_detail(payload):
+        if on_detail_progress is not None:
+            try:
+                on_detail_progress(payload)
+            except Exception:
+                pass
+
+    t_bench0 = time.perf_counter()
+    if _cancelled():
+        return {"cancelled": True, "results": []}
+
+    # 决定素材来源：标准 6 条版本化评测集 vs 本地单 WAV
+    want_suite = use_suite
+    legacy_audio_path = None
+    if want_suite is None:
+        legacy_audio_path = find_bench_audio(models_dir)
+        want_suite = (legacy_audio_path is None) or (suite_dir is not None) or (manifest_path is not None) or (on_detail_progress is not None)
+
+    suite_version = ""
+    has_accuracy = False
+    case_clips = []  # [{"id", "label_zh", "label_en", "ref_text", "is_long", "samples", "dur"}]
+    models = iter_model_dirs(models_dir)
+
+    if want_suite and not models:
+        return {
+            "audio_sec": 0.0,
+            "long_sec": 0.0,
+            "suite_version": "",
+            "has_accuracy": True,
+            "case_count": 0,
+            "results": [],
+            "reco": "",
+            "reco_fast": "",
+            "reco_accurate": "",
+        }
+
+    if want_suite:
+        _emit_detail({
+            "phase": "suite", "model_idx": 0, "model_total": 0,
+            "model_name": "", "model_type": "", "case_idx": 0, "case_total": 0,
+            "case_label": "", "fraction": 0.02, "elapsed_s": 0.0, "eta_s": None,
+        })
+        try:
+            suite_info = bench_mod.ensure_bench_suite(
+                suite_dir=suite_dir, manifest_path=manifest_path, cancel_event=cancel_event
+            )
+            if suite_info.get("cancelled"):
+                return {"cancelled": True, "results": []}
+            suite_version = suite_info["suite_version"]
+            has_accuracy = True
+            for c in suite_info["cases"]:
+                arr = _load_wav_mono16k(c["wav_path"])
+                case_clips.append({
+                    "id": c["id"],
+                    "category": c.get("category", ""),
+                    "label_zh": c.get("label_zh", c["id"]),
+                    "label_en": c.get("label_en", c["id"]),
+                    "ref_text": c["ref_text"],
+                    "is_long": bool(c.get("is_long", False)),
+                    "samples": arr,
+                    "dur": len(arr) / SAMPLE_RATE,
+                })
+        except Exception as exc:
+            perf_log("bench suite unavailable (%s); trying local wav fallback" % exc)
+            want_suite = False
+
+    if not want_suite:
+        audio_path = legacy_audio_path or find_bench_audio(models_dir)
+        if not audio_path:
+            return {"error": "no_audio"}
+        try:
+            seg = _load_wav_mono16k(audio_path)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        except Exception as exc:
+            return {"error": "invalid wav (%s): %s" % (os.path.basename(audio_path), exc)}
+        audio_sec_s = len(seg) / SAMPLE_RATE
+        long_audio = np.concatenate([seg] * 3) if audio_sec_s < 10 else seg
+        case_clips = [
+            {"id": "short", "category": "short", "label_zh": "短句", "label_en": "Short",
+             "ref_text": "", "is_long": False, "samples": seg, "dur": audio_sec_s},
+            {"id": "long", "category": "long", "label_zh": "长音频", "label_en": "Long",
+             "ref_text": "", "is_long": True, "samples": long_audio, "dur": len(long_audio) / SAMPLE_RATE},
+        ]
+
+    total_models = len(models)
+    total_cases = len(case_clips)
+    short_sec_total = sum(c["dur"] for c in case_clips if not c["is_long"]) or case_clips[0]["dur"]
+    long_sec_total = sum(c["dur"] for c in case_clips if c["is_long"]) or case_clips[-1]["dur"]
+    all_audio_sec = sum(c["dur"] for c in case_clips)
+
+    est_per_model = [bench_mod.estimate_model_seconds(mt, all_audio_sec) for _n, _d, mt in models]
+    est_total = max(1.0, sum(est_per_model))
+    completed_weight = 0.0
 
     results = []
-    for name, d, mtype in iter_model_dirs(models_dir):
+    for m_idx, (name, d, mtype) in enumerate(models, 1):
+        if _cancelled():
+            return {"cancelled": True, "results": results}
+
+        future_est = sum(est_per_model[m_idx:])
+        cur_model_est = est_per_model[m_idx - 1]
+        elapsed = time.perf_counter() - t_bench0
+        _emit_detail({
+            "phase": "load", "model_idx": m_idx, "model_total": total_models,
+            "model_name": name, "model_type": mtype,
+            "case_idx": 0, "case_total": total_cases, "case_label": "",
+            "fraction": min(0.98, completed_weight / est_total),
+            "elapsed_s": elapsed,
+            "eta_s": max(1.0, cur_model_est + future_est),
+        })
         progress("load", name)
+
         eng = None
         t0 = time.perf_counter()
         try:
             eng = AsrEngine(model_dir=d)
             load_s = time.perf_counter() - t0
+            if _cancelled():
+                return {"cancelled": True, "results": results}
+
             progress("decode", name)
-            eng.recognize(seg)  # 预热
-            t0 = time.perf_counter()
-            txt_short = eng.recognize(seg)
-            dt_short = time.perf_counter() - t0
-            t0 = time.perf_counter()
-            txt_long = eng.recognize(long_audio)
-            dt_long = time.perf_counter() - t0
+            # 用最短用例预热 ONNX 会话
+            eng.recognize(case_clips[0]["samples"])
+            if _cancelled():
+                return {"cancelled": True, "results": results}
+
+            short_decode = 0.0
+            long_decode = 0.0
+            total_chars = 0
+            total_hyp_tokens = 0
+            total_tok_denom = 0
+            total_edit_dist = 0
+            punct_scores = []
+            case_details = []
+            done_audio_in_model = 0.0
+            done_decode_in_model = 0.0
+
+            for c_idx, clip in enumerate(case_clips, 1):
+                if _cancelled():
+                    return {"cancelled": True, "results": results}
+
+                # 滚动 ETA：首条用例用粗估，之后按实测 RTF 动态更新本模型剩余耗时
+                rem_audio = max(0.0, all_audio_sec - done_audio_in_model)
+                if done_audio_in_model > 0:
+                    obs_rtf = done_decode_in_model / done_audio_in_model
+                    rem_this = rem_audio * obs_rtf
+                else:
+                    rem_this = max(0.5, cur_model_est - load_s)
+                elapsed = time.perf_counter() - t_bench0
+                cur_frac = (completed_weight + cur_model_est * ((c_idx - 0.5) / max(total_cases, 1))) / est_total
+                _emit_detail({
+                    "phase": "case", "model_idx": m_idx, "model_total": total_models,
+                    "model_name": name, "model_type": mtype,
+                    "case_idx": c_idx, "case_total": total_cases,
+                    "case_label": clip["label_zh"],
+                    "case_label_zh": clip["label_zh"],
+                    "case_label_en": clip["label_en"],
+                    "fraction": min(0.98, cur_frac),
+                    "elapsed_s": elapsed,
+                    "eta_s": max(0.5, rem_this + future_est),
+                })
+
+                tc0 = time.perf_counter()
+                hyp = eng.recognize(clip["samples"])
+                dt = time.perf_counter() - tc0
+
+                done_audio_in_model += clip["dur"]
+                done_decode_in_model += dt
+                total_chars += len(hyp)
+                if clip["is_long"]:
+                    long_decode += dt
+                else:
+                    short_decode += dt
+
+                item_detail = {
+                    "id": clip["id"],
+                    "label_zh": clip["label_zh"],
+                    "label_en": clip["label_en"],
+                    "dur": round(clip["dur"], 2),
+                    "rtf": round(dt / clip["dur"], 3) if clip["dur"] else 0.0,
+                    "ref": clip["ref_text"],
+                    "hyp": hyp,
+                }
+                if has_accuracy and clip["ref_text"]:
+                    sc = bench_mod.score_transcript(clip["ref_text"], hyp)
+                    total_hyp_tokens += sc["hyp_tokens"]
+                    total_tok_denom += max(sc["ref_tokens"], sc["hyp_tokens"], 1)
+                    total_edit_dist += sc["edit_distance"]
+                    punct_scores.append(sc["punct_pct"])
+                    item_detail["accuracy_pct"] = sc["accuracy_pct"]
+                    item_detail["punct_pct"] = sc["punct_pct"]
+                case_details.append(item_detail)
+
+            rtf_s = round(short_decode / short_sec_total, 3) if short_sec_total else 0.0
+            rtf_l = round(long_decode / long_sec_total, 3) if long_sec_total else 0.0
+            acc_pct = (
+                round(max(0.0, (1.0 - total_edit_dist / max(total_tok_denom, 1)) * 100.0), 1)
+                if has_accuracy
+                else None
+            )
+            punct_pct = (
+                round(sum(punct_scores) / max(len(punct_scores), 1), 1)
+                if has_accuracy and punct_scores
+                else None
+            )
+            # 防止仅吐孤立标点（如 "。"）、匹配度 0% 的失效模型被误判可用并标成「极快」
+            ok = (total_chars > 0) and (
+                not has_accuracy
+                or (total_hyp_tokens > 0 and acc_pct is not None and acc_pct >= 20.0)
+            )
             results.append({
-                "name": name, "type": mtype, "load_s": round(load_s, 1),
-                "rtf_short": round(dt_short / audio_sec, 3),
-                "rtf_long": round(dt_long / long_sec, 3),
-                "chars": len(txt_short), "ok": bool(txt_short.strip()),
+                "name": name,
+                "path": d,
+                "type": mtype,
+                "load_s": round(load_s, 1),
+                "rtf_short": rtf_s,
+                "rtf_long": rtf_l,
+                "speed_tier": bench_mod.speed_tier_key(rtf_l, ok),
+                "accuracy_pct": acc_pct,
+                "punct_pct": punct_pct,
+                "chars": len(case_details[0]["hyp"]) if case_details else 0,
+                "ok": ok,
+                "cases": case_details,
             })
         except Exception as exc:
             perf_log("benchmark model %s failed: %s" % (name, exc))
             results.append({
-                "name": name, "type": mtype, "load_s": round(time.perf_counter() - t0, 1),
-                "rtf_short": 0.0, "rtf_long": 0.0,
-                "chars": 0, "ok": False, "error": str(exc),
+                "name": name,
+                "path": d,
+                "type": mtype,
+                "load_s": round(time.perf_counter() - t0, 1),
+                "rtf_short": 0.0,
+                "rtf_long": 0.0,
+                "speed_tier": "bench_speed_fail",
+                "accuracy_pct": 0.0 if has_accuracy else None,
+                "punct_pct": 0.0 if has_accuracy else None,
+                "chars": 0,
+                "ok": False,
+                "error": str(exc),
+                "cases": [],
             })
         finally:
             eng = None
-    usable = [r for r in results if r["ok"] and r["rtf_long"] < 1.0]
-    reco = min(usable, key=lambda r: r["rtf_long"])["name"] if usable else ""
-    return {"audio_sec": round(audio_sec, 1), "long_sec": round(long_sec, 1),
-            "results": results, "reco": reco}
+            if _cancelled():
+                gc.collect()
+        completed_weight += cur_model_est
+
+    if _cancelled():
+        return {"cancelled": True, "results": results}
+
+    if has_accuracy:
+        recos = bench_mod.pick_recommendations(results)
+    else:
+        usable = [r for r in results if r["ok"] and r["rtf_long"] < 1.0]
+        fastest = min(usable, key=lambda r: r["rtf_long"])["name"] if usable else ""
+        recos = {"reco": fastest, "reco_fast": fastest, "reco_accurate": fastest}
+
+    _emit_detail({
+        "phase": "done", "model_idx": total_models, "model_total": total_models,
+        "model_name": "", "model_type": "", "case_idx": total_cases, "case_total": total_cases,
+        "case_label": "", "fraction": 1.0,
+        "elapsed_s": time.perf_counter() - t_bench0, "eta_s": 0.0,
+    })
+    return {
+        "audio_sec": round(short_sec_total if not has_accuracy else all_audio_sec, 1),
+        "long_sec": round(long_sec_total, 1),
+        "suite_version": suite_version,
+        "has_accuracy": has_accuracy,
+        "case_count": total_cases,
+        "results": results,
+        "reco": recos["reco"],
+        "reco_fast": recos["reco_fast"],
+        "reco_accurate": recos["reco_accurate"],
+    }
+
+
+def _encode_piece_greedy(text, tok_set):
+    res = []
+    i = 0
+    n = len(text)
+    while i < n:
+        matched = None
+        for j in range(min(n, i + 16), i, -1):
+            cand = text[i:j]
+            if cand in tok_set:
+                matched = cand
+                i = j
+                break
+        if matched is None:
+            return None
+        res.append(matched)
+    return res
+
+
+def _prepare_zipformer_hotwords_file(model_dir, hotwords):
+    """按目标模型 tokens.txt 真实词表（含 ▁/BPE 子词）将通用热词编码为合法 token 序列。"""
+    if not hotwords:
+        return "", ""
+    tokens_path = os.path.join(model_dir, "tokens.txt")
+    bpe_vocab = os.path.join(model_dir, "bpe.vocab")
+    tok_set = set()
+    try:
+        with open(tokens_path, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                parts = raw.strip().rsplit(" ", 1)
+                if len(parts) == 2 and parts[0]:
+                    tok_set.add(parts[0])
+    except OSError:
+        return "", ""
+
+    if not tok_set:
+        return "", ""
+
+    lines = []
+    for hw in hotwords:
+        s = hw.strip()
+        if not s:
+            continue
+        encoded = []
+        ok = True
+        for seg in re.findall(r"[A-Za-z0-9]+|[^\sA-Za-z0-9]", s):
+            if seg.isascii():
+                pieces = (
+                    _encode_piece_greedy("\u2581" + seg, tok_set)
+                    or _encode_piece_greedy("\u2581" + seg.upper(), tok_set)
+                    or _encode_piece_greedy("\u2581" + seg.lower(), tok_set)
+                    or _encode_piece_greedy(seg, tok_set)
+                    or _encode_piece_greedy(seg.upper(), tok_set)
+                )
+            else:
+                pieces = (
+                    _encode_piece_greedy("\u2581" + seg, tok_set)
+                    or _encode_piece_greedy(seg, tok_set)
+                )
+            if not pieces:
+                ok = False
+                break
+            encoded.extend(pieces)
+        if ok and encoded:
+            lines.append(" ".join(encoded))
+    if not lines:
+        return "", ""
+
+    cache_dir = Path(CONFIG_PATH).parent / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    hw_file = cache_dir / "zipformer_hotwords.txt"
+    tmp = cache_dir / "zipformer_hotwords.txt.tmp"
+    try:
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, hw_file)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    return str(hw_file), (bpe_vocab if os.path.isfile(bpe_vocab) else "")
 
 
 class AsrEngine:
-    """按模型目录自动选择 sherpa-onnx loader（qwen3_asr / sense_voice / fire_red_asr / paraformer）。"""
+    """多引擎离线 ASR（自动探测 SenseVoice / Qwen3 / FireRedASR2-AED / FireRedASR2-CTC / Zipformer / FunASR-Nano / Paraformer）。"""
 
-    def __init__(self, model_dir=None, num_threads=None, model_type=None, asr_language=None):
+    def __init__(self, model_dir=None, num_threads=None, model_type=None, asr_language=None, hotwords=None):
         if model_dir is None:
             model_dir = _engine_default_model_dir()
         if num_threads is None:
@@ -549,48 +1347,128 @@ class AsrEngine:
         self.model_dir = model_dir
         self.model_type = model_type or _detect_model_type(model_dir)
         self.asr_language = asr_language
+        self.hotwords = list(hotwords) if hotwords is not None else load_hotwords()
+        self.hotwords_active = bool(self.hotwords) and model_supports_native_hotwords(self.model_type)
+        self.punct = None
         self.last_decode_seconds = 0.0
         self.recognizer = self._build(model_dir, num_threads)
 
     def _build(self, model_dir, num_threads):
         t = self.model_type
+        files = _resolve_model_files(model_dir, t)
+        if files is None:
+            raise FileNotFoundError(
+                f"incomplete or unrecognized ASR model directory ({t}): {model_dir}"
+            )
+        _verify_model_onnx_compatible(model_dir, t, files)
+
         if t == "sense_voice":
             return sherpa_onnx.OfflineRecognizer.from_sense_voice(
-                model=os.path.join(model_dir, "model.int8.onnx"),
-                tokens=os.path.join(model_dir, "tokens.txt"),
+                model=files["model"],
+                tokens=files["tokens"],
                 num_threads=num_threads,
                 sample_rate=SAMPLE_RATE,
                 decoding_method="greedy_search",
                 language=self.asr_language,
                 use_itn=True,
             )
+        if t == "fire_red_asr_ctc":
+            rec = sherpa_onnx.OfflineRecognizer.from_fire_red_asr_ctc(
+                model=files["model"],
+                tokens=files["tokens"],
+                num_threads=num_threads,
+                decoding_method="greedy_search",
+            )
+            p_mdl = _find_punctuation_model(model_dir)
+            if p_mdl and hasattr(sherpa_onnx, "OfflinePunctuation"):
+                try:
+                    _verify_punctuation_onnx(p_mdl)
+                    pcfg = sherpa_onnx.OfflinePunctuationConfig(
+                        model=sherpa_onnx.OfflinePunctuationModelConfig(
+                            ct_transformer=p_mdl,
+                            num_threads=max(1, min(4, num_threads)),
+                        )
+                    )
+                    self.punct = sherpa_onnx.OfflinePunctuation(pcfg)
+                    perf_log("punctuation model attached: %s" % os.path.basename(os.path.dirname(p_mdl)))
+                except Exception as exc:
+                    perf_log("punctuation model skipped (%s): %s" % (p_mdl, exc))
+                    self.punct = None
+            return rec
         if t == "fire_red_asr":
             return sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
-                encoder=os.path.join(model_dir, "encoder.int8.onnx"),
-                decoder=os.path.join(model_dir, "decoder.int8.onnx"),
-                tokens=os.path.join(model_dir, "tokens.txt"),
+                encoder=files["encoder"],
+                decoder=files["decoder"],
+                tokens=files["tokens"],
                 num_threads=num_threads,
                 decoding_method="greedy_search",
             )
         if t == "paraformer":
-            return sherpa_onnx.OfflineRecognizer.from_paraformer(
-                paraformer=os.path.join(model_dir, "model.int8.onnx"),
-                tokens=os.path.join(model_dir, "tokens.txt"),
+            rec = sherpa_onnx.OfflineRecognizer.from_paraformer(
+                paraformer=files["model"],
+                tokens=files["tokens"],
                 num_threads=num_threads,
                 sample_rate=SAMPLE_RATE,
                 decoding_method="greedy_search",
             )
-        # qwen3_asr（默认）
+            p_mdl = _find_punctuation_model(model_dir)
+            if p_mdl and hasattr(sherpa_onnx, "OfflinePunctuation"):
+                try:
+                    _verify_punctuation_onnx(p_mdl)
+                    pcfg = sherpa_onnx.OfflinePunctuationConfig(
+                        model=sherpa_onnx.OfflinePunctuationModelConfig(
+                            ct_transformer=p_mdl,
+                            num_threads=max(1, min(4, num_threads)),
+                        )
+                    )
+                    self.punct = sherpa_onnx.OfflinePunctuation(pcfg)
+                except Exception:
+                    self.punct = None
+            return rec
+        if t == "zipformer":
+            kw = dict(
+                encoder=files["encoder"],
+                decoder=files["decoder"],
+                joiner=files["joiner"],
+                tokens=files["tokens"],
+                num_threads=num_threads,
+                sample_rate=SAMPLE_RATE,
+                decoding_method="greedy_search",
+            )
+            if self.hotwords:
+                hw_file, _bpe_v = _prepare_zipformer_hotwords_file(model_dir, self.hotwords)
+                if hw_file:
+                    kw["decoding_method"] = "modified_beam_search"
+                    kw["hotwords_file"] = hw_file
+                    kw["hotwords_score"] = 1.5
+                    kw["modeling_unit"] = ""
+                else:
+                    self.hotwords_active = False
+            return sherpa_onnx.OfflineRecognizer.from_transducer(**kw)
+        if t == "funasr_nano":
+            return sherpa_onnx.OfflineRecognizer.from_funasr_nano(
+                encoder_adaptor=files["encoder_adaptor"],
+                llm=files["llm"],
+                embedding=files["embedding"],
+                tokenizer=files["tokenizer"],
+                num_threads=num_threads,
+                sample_rate=SAMPLE_RATE,
+                decoding_method="greedy_search",
+                itn=True,
+                hotwords=",".join(self.hotwords),
+            )
+        # qwen3_asr
         return sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
-            conv_frontend=os.path.join(model_dir, "conv_frontend.onnx"),
-            encoder=os.path.join(model_dir, "encoder.int8.onnx"),
-            decoder=os.path.join(model_dir, "decoder.int8.onnx"),
-            tokenizer=os.path.join(model_dir, "tokenizer"),
+            conv_frontend=files["conv_frontend"],
+            encoder=files["encoder"],
+            decoder=files["decoder"],
+            tokenizer=files["tokenizer"],
             num_threads=num_threads,
             sample_rate=SAMPLE_RATE,
             feature_dim=128,
             decoding_method="greedy_search",
             max_new_tokens=MAX_NEW_TOKENS,
+            hotwords=",".join(self.hotwords),
         )
 
     def recognize(self, samples):
@@ -602,10 +1480,19 @@ class AsrEngine:
         stream = self.recognizer.create_stream()
         stream.accept_waveform(SAMPLE_RATE, np.asarray(samples, dtype=np.float32))
         self.recognizer.decode_stream(stream)
+        text = stream.result.text.strip()
+        if getattr(self, "model_type", "") == "zipformer" and text:
+            # 清理 SentencePiece ▁ 词表在中文全角标点后引入的多余空格
+            text = re.sub(r"([，。？！：；、])\s+", r"\1", text)
+        punct = getattr(self, "punct", None)
+        if punct is not None and text:
+            try:
+                text = punct.add_punctuation(text).strip()
+            except Exception as exc:
+                perf_log("punctuation failed: %s" % exc)
         dt = time.perf_counter() - t0
         self.last_decode_seconds = dt
         audio_sec = len(samples) / SAMPLE_RATE
-        text = stream.result.text.strip()
         rtf = dt / audio_sec if audio_sec else 0.0
         if os.environ.get("LST_DEBUG", "") == "1":
             perf_log(

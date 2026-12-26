@@ -1,0 +1,79 @@
+{
+  "suite_version": "1.0.0",
+  "sample_rate": 16000,
+  "description": "Standard 6-case offline ASR evaluation suite (~45-55s) inspired by AISHELL / WenetSpeech / SpeechIO dimensions.",
+  "cases": [
+    {
+      "id": "01_daily_cn",
+      "version": 1,
+      "category": "daily",
+      "label_zh": "日常中文陈述",
+      "label_en": "Daily Mandarin",
+      "gender": "female",
+      "rate": 2,
+      "is_long": false,
+      "speak_text": "今天上午的周会提前开始，请大家把各自进度整理好再发到群里。",
+      "ref_text": "今天上午的周会提前开始，请大家把各自进度整理好再发到群里。"
+    },
+    {
+      "id": "02_cn_en_tech",
+      "version": 1,
+      "category": "mixed_tech",
+      "label_zh": "中英混读技术词",
+      "label_en": "CN/EN Tech Terms",
+      "gender": "male",
+      "rate": 2,
+      "is_long": false,
+      "speak_text": "我在VS Code里写完Python脚本，顺手提交到GitHub，再测一下本地API接口。",
+      "ref_text": "我在VS Code里写完Python脚本，顺手提交到GitHub，再测一下本地API接口。"
+    },
+    {
+      "id": "03_itn_numbers",
+      "version": 1,
+      "category": "itn",
+      "label_zh": "数字日期与金额",
+      "label_en": "Numbers & ITN",
+      "gender": "female",
+      "rate": 2,
+      "is_long": false,
+      "speak_text": "二零二六年十二月二十六日下午三点半，本月营收增长百分之十二点五，预算三千八百元。",
+      "ref_text": "2026年12月26日下午3点半，本月营收增长12.5%，预算3800元。"
+    },
+    {
+      "id": "04_homophones",
+      "version": 1,
+      "category": "homophone",
+      "label_zh": "同音易混与语境",
+      "label_en": "Homophones & Context",
+      "gender": "male",
+      "rate": 2,
+      "is_long": false,
+      "speak_text": "这个方案需要仔细核对，确认没有遗漏之后再启动正式部署，避免返工。",
+      "ref_text": "这个方案需要仔细核对，确认没有遗漏之后再启动正式部署，避免返工。"
+    },
+    {
+      "id": "05_punctuation",
+      "version": 1,
+      "category": "punctuation",
+      "label_zh": "多句停顿与问感标点",
+      "label_en": "Multi-sentence & Punctuation",
+      "gender": "female",
+      "rate": 2,
+      "is_long": false,
+      "speak_text": "你觉得这个版本用起来顺手吗？如果没问题，我们就直接发布吧！真的省了不少事。",
+      "ref_text": "你觉得这个版本用起来顺手吗？如果没问题，我们就直接发布吧！真的省了不少事。"
+    },
+    {
+      "id": "06_long_continuous",
+      "version": 1,
+      "category": "long_speech",
+      "label_zh": "连续长句口述",
+      "label_en": "Long Continuous Speech",
+      "gender": "male",
+      "rate": 2,
+      "is_long": true,
+      "speak_text": "离线语音输入最大的好处是隐私安全且响应稳定，不需要等待云端往返。日常写文档或记笔记时，只要按住快捷键自然说话，松手文字就能直接落到光标位置，既准确又省心。",
+      "ref_text": "离线语音输入最大的好处是隐私安全且响应稳定，不需要等待云端往返。日常写文档或记笔记时，只要按住快捷键自然说话，松手文字就能直接落到光标位置，既准确又省心。"
+    }
+  ]
+}

@@ -2,14 +2,14 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Local, offline speech-to-text dictation for Windows. Hold a hotkey, speak, text lands at your cursor. Multi-engine ASR (Qwen3 / SenseVoice / FireRedASR / Paraformer) with auto-detection, 100% on-device.
+Local, offline speech-to-text dictation for Windows. Hold a hotkey, speak, text lands at your cursor. Multi-engine ASR (SenseVoice / x-asr-zipformer / Qwen3-ASR / FireRedASR2-CTC & AED / Fun-ASR-Nano / Paraformer) with ONNX metadata auto-detection and bundled Silero neural VAD, 100% on-device.
 
 A tiny Windows tray tool: by default, hold **Right-Ctrl** and speak — a floating window shows the text live; release and it is typed into whatever window you are in. **Left-Ctrl+Space** toggles continuous mode (both hotkeys and debounce timings are customizable via Tray > **Hotkey settings...**, with built-in mistouch and release-bounce protection). Audio never leaves the machine. Only one instance runs at a time: starting it again never shows an error dialog, it just asks the running instance to remind you with a tray balloon.
 
 ## Install
 
 1. Download `local-speak2text-<version>-windows-x64.zip` from [Releases](../../releases) and unpack it anywhere.
-2. Download an ASR model (see [Models](#models)) into an `asr-modules\` folder - or use your own. The default model is SenseVoice-Small (int8) when present.
+2. Download 1–3 ASR models (see [Models](#models)) into an `asr-modules\` folder — or click Tray > **Copy AI one-click model setup prompt** and let an AI assistant check your hardware, recommend options for your confirmation, download, and self-test them.
 3. Run `local-speak2text.exe`. It lives in the tray.
 
 ## Hotkeys
@@ -22,38 +22,48 @@ Default hotkeys below can be customized, cleared (disabled), or reset to default
 | Left-Ctrl+Space (`lctrl+space`) | Toggle continuous mode: speak and text keeps flowing. Press again to finish and type (does not hijack `Ctrl+Shift+Space` or other combos) |
 | Esc | Cancel the current utterance (nothing is typed; reserved globally) |
 
-Tray menu (right-click the icon): autostart, auto gain, **Hotkey settings...**, **choose model folder**, **Language** (中文/English), **Guide**, **Copy model-setup instructions**, **Benchmark models**, check for updates, quit.
+Tray menu (right-click the icon): **Guide**, **Auto gain**, **Select model ▸** (auto-detected cascading list + background non-blocking switch + Refresh / Choose other folder), **Benchmark models**, **Edit hotwords...**, **Copy AI one-click model setup prompt**, **Open log folder**, **Hotkey settings...**, **Start with Windows**, **Language** (中文/English), check for updates, quit.
 
 ## Models
 
-Drop a model folder under `asr-modules\` next to the exe — the type is auto-detected from the file layout, no config change needed:
+Drop a model folder under `asr-modules\` next to the exe — the type is auto-detected from file layout and zero-dependency ONNX `metadata_props` inspection (preventing loader mismatches), no config change needed:
 
-| Files in the folder | Detected as |
-|---|---|
-| `conv_frontend.onnx` + `encoder*.onnx` + `tokenizer/` | Qwen3-ASR |
-| `model.int8.onnx` + `tokens.txt` | SenseVoice / Paraformer |
-| `encoder.int8.onnx` + `decoder.int8.onnx` + `tokens.txt` | FireRedASR |
-
-Ready-made int8 packages: [sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models). Or click **Copy model-setup instructions** in the tray and hand the prompt to an AI assistant — it covers the per-type file checklist and where to download.
-
-**Benchmark models** (tray menu) runs a real recognition speed test on every model and prints RTF per model with a plain-language verdict and a recommendation.
-
-Measured on the dev machine (16.6 s clip, CPU-only):
-
-| Model | Decode | RTF | Verdict |
+| Files in the folder | Detected as | Built-in punct / ITN | Native `hotwords.txt` |
 |---|---|---|---|
-| SenseVoice-Small int8 | **0.43s** | **0.026** | default choice, built-in punctuation |
-| Qwen3-ASR-0.6B int8 | 3.23s | 0.194 | baseline |
-| FireRedASR2-AED int8 | 27.66s | 1.662 | too slow on CPU (more accurate, but unusable here) |
+| `model*.onnx` + `tokens.txt` (`sense_voice` metadata) | SenseVoice | Punct + ITN | No |
+| `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx` + `tokens.txt` | Zipformer Transducer (`x-asr-zipformer`) | Punct (model-dependent) | Yes (`modified_beam_search`) |
+| `conv_frontend*.onnx` + `encoder*.onnx` + `decoder*.onnx` + `tokenizer/` | Qwen3-ASR | Punct | Yes |
+| `model*.onnx` + `tokens.txt` (`fire-red-asr-2-ctc` metadata) | FireRedASR2-CTC | Optional sibling CT-Transformer | No |
+| `model*.onnx` + `tokens.txt` (`paraformer` metadata) | Paraformer | Optional sibling CT-Transformer | No |
+| `encoder*.onnx` + `decoder*.onnx` + `tokens.txt` | FireRedASR2-AED | No | No |
+| `encoder_adaptor*.onnx` + `llm*.onnx` + `embedding*.onnx` + tokenizer dir | Fun-ASR-Nano | Punct + ITN | Yes |
 
-RTF = processing time ÷ audio duration. Below 1.0 keeps up with your speech; lower is faster.
+Ready-made int8 packages: [sherpa-onnx ASR releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) and [punctuation releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models). Or click **Copy AI one-click model setup prompt** in the tray — the interactive prompt guides an AI assistant to inspect your CPU/RAM first, propose 1–3 choices with performance estimates, wait for your confirmation before downloading, and run an automated self-test.
+
+**Benchmark models** (tray menu) synthesizes and version-caches a built-in 6-case (~50.6s) offline standard test suite via Windows `System.Speech` (zero external network/deps; differential version updates), shows live progress and rolling ETA (closing the window cancels the background worker immediately; **Run in background** hides it and auto-opens results when done), and reports plain-language speed tiers + RTF, mixed CN/EN Match %, separate Punct %, per-case red-highlighted diff breakdown, two-tier recommendations, and a one-click model switch button.
+
+Measured on the dev machine (Intel Core i7-10700, 8 CPU threads, 6-case standard suite v1.0.0, 50.56s total):
+
+| Model | Disk | Load | RAM+ | RTF (short/long) | Match % | Punct % | Notes |
+|---|---|---|---|---|---|---|---|
+| **SenseVoice-Small int8** | 228.5 MB | 1.31s | +347 MB | **0.024 / 0.023** | **99.5%** | **92.5%** | Default daily pick; built-in punct & number/date ITN |
+| **x-asr-zipformer-zh-en-punct int8** (greedy) | 167.9 MB | 2.17s | +394 MB | **0.028 / 0.024** | 89.7%\* | 88.7% | Ultra-fast & tiny; 92.3–100% on the 5 non-ITN cases (slight acronym spacing) |
+| **x-asr-zipformer-zh-en-punct int8** (beam+hotwords) | 167.9 MB | 2.07s | +395 MB | 0.040 / 0.040 | 90.5%\* | 88.7% | 100% on all 5 non-ITN cases; native hotwords fix `VS Code` / `GitHub` |
+| Qwen3-ASR-0.6B int8 | 941.3 MB | 4.08s | +1858 MB | 0.209 / 0.239 | 90.5%\* | 84.1% | 100% on all 5 non-ITN cases even without hotwords; high RAM |
+| FireRedASR2-CTC + CT-Transformer int8 | 817.9 MB | 1.77s | +975 MB | 0.252 / 0.244 | 88.3%\* | 80.5% | Non-autoregressive CN; weaker on English tech words (88.0%) |
+| FireRedASR2-AED int8 | 1177.5 MB | 3.97s | +1557 MB | 0.416 / 0.526 | 89.6%\* | 0.0% | No punctuation; slow on long speech |
+| Fun-ASR-Nano-2512 int8 (`2025-12-30`) | 971.5 MB | 4.81s | +1189 MB | — | 0.0% | 4.8% | Upstream Windows `u8u8` int8 empty/repeat bug on `sherpa-onnx 2.0.4`; avoid this int8 build |
+
+\* Models without built-in ITN output Chinese numerals (`二零二六年`) on case `03_itn_numbers`, lowering total Match % by ~9 percentage points; `x-asr-zipformer (beam+hotwords)` and `Qwen3-ASR-0.6B` both score 100% across the other 5 cases. RTF = processing time ÷ audio duration (below 1.0 keeps up with speech; lower is faster).
 
 ## Configuration and data
 
 Everything the app writes lives in `%LOCALAPPDATA%\local-speak2text\`, never in the folder you unpacked:
 
 ```text
-config.json    settings (model folder, language, hotkey tuning)
+config.json    settings (model folder, language, hotkey tuning, VAD settings)
+hotwords.txt   custom phrases (one per line, # comments; editable via Tray > Edit hotwords...)
+bench-suite\   versioned offline benchmark WAV cache (auto-generated & differentially updated)
 logs\          rotating app log and per-recognition timing metrics (transcript text omitted by default)
 logs\crash\    per-incident crash logs (keeps latest 10; falls back to %TEMP%\local-speak2text\crash\ when unwritable)
 ```
