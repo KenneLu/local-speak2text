@@ -971,9 +971,23 @@ class Controller:
             return vk in self._phys_down_vks
         return self._is_vk_down(vk)
 
+    def _ready_notify_text(self, model_type, lang=None):
+        """按实际启用的热键动态生成就绪通知文案，避免禁用态出现机械拼接。"""
+        with self._state_lock:
+            has_hold = self.hold_spec is not None
+            has_toggle = self.toggle_spec is not None
+        hold_lbl, toggle_lbl = self.hotkey_labels(lang)
+        if has_hold:
+            return i18n.t("notify_ready", hold=hold_lbl, model=model_type)
+        if has_toggle:
+            return i18n.t("notify_ready_toggle", toggle=toggle_lbl, model=model_type)
+        return i18n.t("notify_ready_disabled", model=model_type)
+
     def _is_hold_spec_pressed(self, exclude_vk=None):
         with self._state_lock:
             spec = self.hold_spec
+            if spec is None:
+                return False
             return all(
                 self._is_spec_vk_down_locked(spec, vk, exclude_vk=exclude_vk)
                 for vk in spec.all_vks
@@ -981,6 +995,8 @@ class Controller:
 
     def _any_hold_key_down_locked(self, exclude_vk=None):
         spec = self.hold_spec
+        if spec is None:
+            return False
         return any(
             self._is_spec_vk_down_locked(spec, vk, exclude_vk=exclude_vk)
             for vk in spec.all_vks
@@ -1144,8 +1160,9 @@ class Controller:
                 if has_session:
                     self._cancel_hold_timer_locked()
                     self._hold_gen += 1
+                    hold_vks = hold_spec.all_vks if hold_spec is not None else frozenset()
                     any_hold_down = self._hold_phys_down or bool(
-                        self._phys_down_vks & hold_spec.all_vks
+                        self._phys_down_vks & hold_vks
                     )
                     if any_hold_down:
                         self._hold_cancelled_until_up = True
@@ -1159,6 +1176,7 @@ class Controller:
             # ② 单修饰按住热键在 ARMING 期内叠按其他任意键（如右 Ctrl+C）：撤回起录并原样透传
             if (
                 not swallow
+                and hold_spec is not None
                 and self._hold_state == _HOLD_ARMING
                 and hold_spec.is_single_mod
                 and vk != hold_spec.trigger_vk
@@ -1170,7 +1188,7 @@ class Controller:
                 self._hold_rearm_pending = False
 
             # ③ 按住说话热键匹配（含 RELEASE_GRACE 宽限内续录与 FINISHING 快速双击意向）
-            if not swallow and (
+            if not swallow and hold_spec is not None and (
                 hold_spec.matches_down(vk, active_mods)
                 or (
                     self._hold_state == _HOLD_RELEASE_GRACE
@@ -1218,7 +1236,7 @@ class Controller:
                         )
 
             # ④ 持续模式切换热键（精确修饰键集合匹配 + 抬起锁存，仅真正消费时吞键）
-            elif not swallow and toggle_spec.matches_down(vk, active_mods):
+            elif not swallow and toggle_spec is not None and toggle_spec.matches_down(vk, active_mods):
                 if self._toggle_trigger_latched:
                     swallow = True
                 else:
@@ -1257,10 +1275,10 @@ class Controller:
 
         action = None
         with self._state_lock:
-            if vk == self.toggle_spec.trigger_vk:
+            if self.toggle_spec is not None and vk == self.toggle_spec.trigger_vk:
                 self._toggle_trigger_latched = False
 
-            if vk in self.hold_spec.all_vks:
+            if self.hold_spec is not None and vk in self.hold_spec.all_vks:
                 self._hold_phys_down = False
                 self._hold_rearm_pending = False
                 if self._hold_cancelled_until_up:
@@ -1829,6 +1847,7 @@ class Controller:
                 draft[role] = spec
                 _stop_capture(restore_text=False)
                 var.set(hotkeys.format_hotkey(spec, lang))
+                _sync_hold_ms_state()
                 _set_msg("", is_error=False)
             elif ev_kind == "up":
                 if (
@@ -1846,6 +1865,7 @@ class Controller:
                     draft[role] = spec
                     _stop_capture(restore_text=False)
                     var.set(hotkeys.format_hotkey(spec, lang))
+                    _sync_hold_ms_state()
                     _set_msg("", is_error=False)
                 elif vk in hotkeys.MOD_VKS:
                     rem = active_mods - {vk}
@@ -1854,6 +1874,13 @@ class Controller:
                         if rem
                         else i18n.t("hotkeys_capturing")
                     )
+
+        def _clear_slot(role):
+            _stop_capture(restore_text=True)
+            draft[role] = None
+            (hold_var if role == "hold" else toggle_var).set(hotkeys.format_hotkey(None, lang))
+            _sync_hold_ms_state()
+            _set_msg("", is_error=False)
 
         def _begin_capture(role):
             _stop_capture(restore_text=True)
@@ -1869,18 +1896,28 @@ class Controller:
         tk.Label(form, text=i18n.t("hotkeys_hold_label"), font=("Microsoft YaHei", 10),
                  anchor="w").grid(row=0, column=0, sticky="w", pady=5)
         hold_btn = tk.Button(
-            form, textvariable=hold_var, width=24, relief="sunken", bg="#FFFFFF",
+            form, textvariable=hold_var, width=22, relief="sunken", bg="#FFFFFF",
             font=("Microsoft YaHei", 10), command=lambda: _begin_capture("hold"),
         )
         hold_btn.grid(row=0, column=1, sticky="ew", padx=(8, 0), pady=5)
+        hold_clear_btn = tk.Button(
+            form, text=i18n.t("hotkeys_clear"), width=6,
+            font=("Microsoft YaHei", 9), command=lambda: _clear_slot("hold"),
+        )
+        hold_clear_btn.grid(row=0, column=2, padx=(6, 0), pady=5)
 
         tk.Label(form, text=i18n.t("hotkeys_toggle_label"), font=("Microsoft YaHei", 10),
                  anchor="w").grid(row=1, column=0, sticky="w", pady=5)
         toggle_btn = tk.Button(
-            form, textvariable=toggle_var, width=24, relief="sunken", bg="#FFFFFF",
+            form, textvariable=toggle_var, width=22, relief="sunken", bg="#FFFFFF",
             font=("Microsoft YaHei", 10), command=lambda: _begin_capture("toggle"),
         )
         toggle_btn.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=5)
+        toggle_clear_btn = tk.Button(
+            form, text=i18n.t("hotkeys_clear"), width=6,
+            font=("Microsoft YaHei", 9), command=lambda: _clear_slot("toggle"),
+        )
+        toggle_clear_btn.grid(row=1, column=2, padx=(6, 0), pady=5)
 
         tk.Label(form, text=i18n.t("hotkeys_tap_label"), font=("Microsoft YaHei", 10),
                  anchor="w").grid(row=2, column=0, sticky="w", pady=5)
@@ -1892,14 +1929,26 @@ class Controller:
         grace_entry = tk.Entry(form, textvariable=grace_var, width=10, font=("Microsoft YaHei", 10))
         grace_entry.grid(row=3, column=1, sticky="w", padx=(8, 0), pady=5)
 
-        # 点击或聚焦同一弹窗内的毫秒输入框时立即退出录键态，避免输入数字被全局钩子吞掉
+        def _sync_hold_ms_state():
+            st_val = "normal" if draft["hold"] is not None else "disabled"
+            for _e in (tap_entry, grace_entry):
+                try:
+                    _e.config(state=st_val)
+                except Exception:
+                    pass
+
+        _sync_hold_ms_state()
+
+        # 点击或聚焦同一弹窗内的毫秒输入框或清除按钮时立即退出录键态，避免输入数字被全局钩子吞掉
         for _entry in (tap_entry, grace_entry):
             _entry.bind("<FocusIn>", lambda _ev: _stop_capture(restore_text=True))
             _entry.bind("<Button-1>", lambda _ev: _stop_capture(restore_text=True))
+        for _clr in (hold_clear_btn, toggle_clear_btn):
+            _clr.bind("<FocusIn>", lambda _ev: _stop_capture(restore_text=True))
 
         err_lbl = tk.Label(
             win, textvariable=err_var, fg="#C0392B",
-            font=("Microsoft YaHei", 9), justify="left", anchor="w", wraplength=430,
+            font=("Microsoft YaHei", 9), justify="left", anchor="w", wraplength=450,
         )
         err_lbl.pack(fill="x", padx=16, pady=(4, 6))
 
@@ -1920,6 +1969,7 @@ class Controller:
             toggle_var.set(hotkeys.format_hotkey(draft["toggle"], lang))
             tap_var.set(str(hotkeys.DEFAULT_HOLD_TAP_MS))
             grace_var.set(str(hotkeys.DEFAULT_HOLD_RELEASE_DEBOUNCE_MS))
+            _sync_hold_ms_state()
             _set_msg(i18n.t("hotkeys_reset_hint"), is_error=False)
 
         def _close():
@@ -1941,20 +1991,30 @@ class Controller:
             if still_busy:
                 _set_msg(i18n.t("notify_busy_recording"), is_error=True)
                 return
-            tap_ms = _parse_strict_ms(tap_var.get())
-            grace_ms = _parse_strict_ms(grace_var.get())
-            if tap_ms is None or grace_ms is None:
-                _set_msg(i18n.t("hotkeys_err_ms_range"), is_error=True)
-                return
+            if draft["hold"] is None:
+                tap_ms = _parse_strict_ms(tap_var.get())
+                grace_ms = _parse_strict_ms(grace_var.get())
+                if tap_ms is None:
+                    tap_ms = self.hold_tap_ms
+                if grace_ms is None:
+                    grace_ms = self.hold_release_debounce_ms
+            else:
+                tap_ms = _parse_strict_ms(tap_var.get())
+                grace_ms = _parse_strict_ms(grace_var.get())
+                if tap_ms is None or grace_ms is None:
+                    _set_msg(i18n.t("hotkeys_err_ms_range"), is_error=True)
+                    return
             try:
                 hotkeys.validate_hotkey_pair(draft["hold"], draft["toggle"])
             except hotkeys.HotkeyError as exc:
                 _set_msg(i18n.t(exc.i18n_key), is_error=True)
                 return
+            hold_canonical = draft["hold"].canonical if draft["hold"] is not None else ""
+            toggle_canonical = draft["toggle"].canonical if draft["toggle"] is not None else ""
             try:
                 save_config_dict({
-                    "hotkey_hold": draft["hold"].canonical,
-                    "hotkey_toggle": draft["toggle"].canonical,
+                    "hotkey_hold": hold_canonical,
+                    "hotkey_toggle": toggle_canonical,
                     "hold_tap_ms": tap_ms,
                     "hold_release_debounce_ms": grace_ms,
                 })
@@ -1964,9 +2024,13 @@ class Controller:
                 return
             self.apply_hotkey_settings(draft["hold"], draft["toggle"], tap_ms, grace_ms)
             hold_lbl, toggle_lbl = self.hotkey_labels()
+            both_disabled = draft["hold"] is None and draft["toggle"] is None
             _close()
             if self.notify:
-                self.notify(i18n.t("hotkeys_saved", hold=hold_lbl, toggle=toggle_lbl))
+                if both_disabled:
+                    self.notify(i18n.t("hotkeys_disabled_saved"))
+                else:
+                    self.notify(i18n.t("hotkeys_saved", hold=hold_lbl, toggle=toggle_lbl))
 
         def _on_escape(_ev=None):
             if draft["capturing"] is not None:
@@ -2033,6 +2097,7 @@ class Controller:
             "err_var": err_var,
             "tap_entry": tap_entry,
             "grace_entry": grace_entry,
+            "clear_slot": _clear_slot,
             "begin_capture": _begin_capture,
             "stop_capture": _stop_capture,
             "handle_capture": _handle_capture,
@@ -2522,8 +2587,7 @@ def main():
         ctrl._model_load_failed = False
         ctrl.start_hook()
         tray.set_title(i18n.t("tray_ready") % (APP_NAME, engine.model_type))
-        hold_lbl, _ = ctrl.hotkey_labels()
-        tray.notify(i18n.t("notify_ready", hold=hold_lbl, model=engine.model_type))
+        tray.notify(ctrl._ready_notify_text(engine.model_type))
         log("model ready: %s" % engine.model_type)
 
     # 启动后后台节流检查更新（**有配置 update_repo 才生效**），有新版弹通知并点亮菜单。

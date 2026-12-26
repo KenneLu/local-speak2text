@@ -178,7 +178,42 @@ check("bilingual format_hotkey matches zh and en",
       HK.format_hotkey(h_def, "zh") == "右 Ctrl"
       and HK.format_hotkey(h_def, "en") == "Right-Ctrl"
       and HK.format_hotkey(t_def, "zh") == "左 Ctrl+空格"
-      and HK.format_hotkey(t_def, "en") == "Left-Ctrl+Space")
+      and HK.format_hotkey(t_def, "en") == "Left-Ctrl+Space"
+      and HK.format_hotkey(None, "zh") == "无（已禁用）"
+      and HK.format_hotkey(None, "en") == "None (Disabled)")
+
+# 3b. 显式无快捷键（空串 / None）解析、无冲突短路与老配置区分
+check("parse_hotkey allow_empty=True accepts empty/whitespace/None as disabled",
+      HK.parse_hotkey("", role="hold", allow_empty=True) is None
+      and HK.parse_hotkey("   ", role="toggle", allow_empty=True) is None
+      and HK.parse_hotkey(None, role="hold", allow_empty=True) is None)
+ok_empty_strict, code_empty_strict = expect_err(lambda: HK.parse_hotkey("", role="hold"), "unsupported")
+check("parse_hotkey default allow_empty=False still rejects empty string",
+      ok_empty_strict, f"got={code_empty_strict}")
+
+try:
+    HK.validate_hotkey_pair(None, t_def)
+    HK.validate_hotkey_pair(h_def, None)
+    HK.validate_hotkey_pair(None, None)
+    _pair_none_ok = True
+except HK.HotkeyError:
+    _pair_none_ok = False
+check("validate_hotkey_pair short-circuits cleanly when either slot is None", _pair_none_ok)
+
+warns.clear()
+s_disabled_one = HK.load_hotkey_settings(
+    {"hotkey_hold": "", "hotkey_toggle": "lctrl+space"}, log=warns.append
+)
+s_disabled_both = HK.load_hotkey_settings(
+    {"hotkey_hold": "", "hotkey_toggle": ""}, log=warns.append
+)
+check("explicit empty string disables slot without warning (distinct from missing legacy key)",
+      s_disabled_one["hold_spec"] is None
+      and s_disabled_one["toggle_spec"].canonical == "lctrl+space"
+      and s_disabled_both["hold_spec"] is None
+      and s_disabled_both["toggle_spec"] is None
+      and not warns,
+      repr((s_disabled_one, s_disabled_both, warns)))
 
 
 # ---------- 4. KeyboardHook：忽略 injected、对称吞抬起、自愈 _swallowed_vks 与真钩子启停 ----------
@@ -263,8 +298,8 @@ class _StubOverlay:
 def _make_ctrl(tap_ms=80, grace_ms=100, hold="rctrl", toggle="lctrl+space"):
     ctrl = M.Controller(_StubOverlay(), object())
     ctrl.apply_hotkey_settings(
-        HK.parse_hotkey(hold, "hold"),
-        HK.parse_hotkey(toggle, "toggle"),
+        HK.parse_hotkey(hold, "hold", allow_empty=True),
+        HK.parse_hotkey(toggle, "toggle", allow_empty=True),
         tap_ms,
         grace_ms,
     )
@@ -584,6 +619,55 @@ try:
           ok10 is False and c10.hook_started is False
           and len(notes10) == 1 and "5" in notes10[0], f"notes={notes10}")
     c10.stop_worker()
+
+    # 5k. 无快捷键模式：仅禁用 hold / 仅禁用 toggle / 全部禁用均无崩无吞且 Esc 照常可用
+    c11a, ev11a, sig11a = _make_ctrl(tap_ms=0, grace_ms=0, hold="", toggle="lctrl+space")
+    _sim.clear()
+    sw_rctrl_off = _sim.press(c11a, HK.VK_RCONTROL)
+    _sim.release(c11a, HK.VK_RCONTROL)
+    check("5k hold=None ignores Right-Ctrl without swallowing or starting",
+          sw_rctrl_off is False and ev11a == [] and c11a._is_hold_spec_pressed() is False)
+    _sim.press(c11a, HK.VK_LCONTROL)
+    sw_tog_on = _sim.press(c11a, HK.VK_SPACE)
+    assert sig11a.wait(1.0)
+    sig11a.clear()
+    _sim.release(c11a, HK.VK_SPACE)
+    _sim.release(c11a, HK.VK_LCONTROL)
+    sw_esc_nohold = _sim.press(c11a, HK.VK_ESCAPE)
+    _sim.release(c11a, HK.VK_ESCAPE)
+    check("5k toggle works when hold=None and Esc cancels cleanly",
+          sw_tog_on is True and sw_esc_nohold is True
+          and sig11a.wait(1.0) and ev11a == [("start", "cont"), ("finish", True)],
+          f"ev={ev11a}")
+    c11a.stop_worker()
+
+    c11b, ev11b, sig11b = _make_ctrl(tap_ms=0, grace_ms=0, hold="rctrl", toggle="")
+    _sim.clear()
+    _sim.press(c11b, HK.VK_LCONTROL)
+    sw_tog_off = _sim.press(c11b, HK.VK_SPACE)
+    _sim.release(c11b, HK.VK_SPACE)
+    _sim.release(c11b, HK.VK_LCONTROL)
+    _sim.press(c11b, HK.VK_RCONTROL)
+    check("5k toggle=None passes Left-Ctrl+Space through while hold still works",
+          sw_tog_off is False and sig11b.wait(1.0) and ev11b == [("start", "hold")],
+          f"sw={sw_tog_off} ev={ev11b}")
+    _sim.release(c11b, HK.VK_RCONTROL)
+    c11b.stop_worker()
+
+    c11c, ev11c, _ = _make_ctrl(tap_ms=0, grace_ms=0, hold="", toggle="")
+    _sim.clear()
+    sw_none_1 = _sim.press(c11c, HK.VK_RCONTROL)
+    _sim.release(c11c, HK.VK_RCONTROL)
+    _sim.press(c11c, HK.VK_LCONTROL)
+    sw_none_2 = _sim.press(c11c, HK.VK_SPACE)
+    _sim.release(c11c, HK.VK_SPACE)
+    _sim.release(c11c, HK.VK_LCONTROL)
+    sw_none_3 = _sim.press(c11c, HK.VK_ESCAPE)
+    _sim.release(c11c, HK.VK_ESCAPE)
+    check("5k both None passes all keys through without starting or crashing",
+          not sw_none_1 and not sw_none_2 and not sw_none_3
+          and ev11c == [] and c11c._is_hold_spec_pressed() is False)
+    c11c.stop_worker()
 finally:
     M.user32.GetAsyncKeyState = _orig_async
 

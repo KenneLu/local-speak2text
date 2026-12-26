@@ -484,16 +484,80 @@ try:
           and "F8" in i18n.t("help_body", hold=h_en, toggle=t_en))
     i18n.init("zh")
 
-    # 8f. 恢复默认给出中性保存提示并保存生效
+    # 8f. 清除单个/全部快捷键（无快捷键模式）、置灰防抖框、持久化与就绪通知自适应 + 恢复默认一键还原
+    ctrl._open_hotkeys_dialog()
+    overlay.root.update_idletasks()
+    st_clr = ctrl._hotkeys_win._hotkeys_state
+    # 故意先填非法毫秒值再点清除 hold，确保置灰后保存不会被不可编辑的输入框卡死
+    st_clr["tap_var"].set("999")
+    st_clr["clear_slot"]("hold")
+    check("8f-1 clearing hold disables tap/grace entries and shows disabled label",
+          st_clr["draft"]["hold"] is None
+          and st_clr["hold_var"].get() == "无（已禁用）"
+          and str(st_clr["tap_entry"].cget("state")) == "disabled"
+          and str(st_clr["grace_entry"].cget("state")) == "disabled")
+    notes.clear()
+    st_clr["save"]()
+    overlay.root.update_idletasks()
+    saved_no_hold = json.loads(_CFG_FILE.read_text(encoding="utf-8"))
+    i18n.init("zh")
+    ready_zh_tog = ctrl._ready_notify_text("sense_voice")
+    i18n.init("en")
+    ready_en_tog = ctrl._ready_notify_text("sense_voice")
+    i18n.init("zh")
+    check("8f-2 saving cleared hold persists empty string, keeps previous valid ms, and updates ready toast",
+          ctrl._hotkeys_win is None
+          and ctrl.hold_spec is None
+          and ctrl.toggle_spec.canonical == "f8"
+          and ctrl.hold_tap_ms == 120
+          and saved_no_hold.get("hotkey_hold") == ""
+          and saved_no_hold.get("hotkey_toggle") == "f8"
+          and "F8" in ready_zh_tog and "无（已禁用）" not in ready_zh_tog
+          and "F8" in ready_en_tog and "None (Disabled)" not in ready_en_tog,
+          f"cfg={saved_no_hold} zh={ready_zh_tog!r} en={ready_en_tog!r}")
+
+    ctrl._open_hotkeys_dialog()
+    overlay.root.update_idletasks()
+    st_clr2 = ctrl._hotkeys_win._hotkeys_state
+    check("8f-3 re-opening dialog with hold=None keeps tap/grace disabled",
+          str(st_clr2["tap_entry"].cget("state")) == "disabled"
+          and str(st_clr2["grace_entry"].cget("state")) == "disabled")
+    st_clr2["clear_slot"]("toggle")
+    notes.clear()
+    st_clr2["save"]()
+    overlay.root.update_idletasks()
+    saved_no_both = json.loads(_CFG_FILE.read_text(encoding="utf-8"))
+    reloaded_warns = []
+    reloaded_none = HK.load_hotkey_settings(saved_no_both, log=reloaded_warns.append)
+    i18n.init("zh")
+    ready_zh_off = ctrl._ready_notify_text("sense_voice")
+    i18n.init("en")
+    ready_en_off = ctrl._ready_notify_text("sense_voice")
+    i18n.init("zh")
+    check("8f-4 saving both cleared persists empty strings, notifies disabled, and reloads cleanly",
+          ctrl.hold_spec is None and ctrl.toggle_spec is None
+          and saved_no_both.get("hotkey_hold") == ""
+          and saved_no_both.get("hotkey_toggle") == ""
+          and notes == [i18n.t("hotkeys_disabled_saved")]
+          and reloaded_none["hold_spec"] is None
+          and reloaded_none["toggle_spec"] is None
+          and not reloaded_warns
+          and ready_zh_off == i18n.t("notify_ready_disabled", model="sense_voice")
+          and "hotkeys disabled" in ready_en_off,
+          f"notes={notes} warns={reloaded_warns} en={ready_en_off!r}")
+
+    # 8g. 恢复默认重新启用防抖输入框、给出中性保存提示并保存生效
     ctrl._open_hotkeys_dialog()
     overlay.root.update_idletasks()
     st2 = ctrl._hotkeys_win._hotkeys_state
     st2["reset_defaults"]()
-    check("8f reset_defaults shows neutral hint reminding user to Save",
-          st2["err_var"].get() == i18n.t("hotkeys_reset_hint"),
+    check("8g reset_defaults re-enables tap/grace entries and shows neutral save hint",
+          str(st2["tap_entry"].cget("state")) == "normal"
+          and str(st2["grace_entry"].cget("state")) == "normal"
+          and st2["err_var"].get() == i18n.t("hotkeys_reset_hint"),
           repr(st2["err_var"].get()))
     st2["save"]()
-    check("8f reset_defaults + save restores rctrl / lctrl+space / 150 / 200",
+    check("8g reset_defaults + save restores rctrl / lctrl+space / 150 / 200",
           ctrl.hold_spec.canonical == "rctrl"
           and ctrl.toggle_spec.canonical == "lctrl+space"
           and ctrl.hold_tap_ms == 150

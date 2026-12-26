@@ -14,7 +14,7 @@ A tiny Windows tray tool: by default, hold **Right-Ctrl** and speak — a floati
 
 ## Hotkeys
 
-Default hotkeys below can be customized anytime via tray right-click > **Hotkey settings...** with immediate hot reload (existing `config.json` files without the new keys automatically keep the defaults):
+Default hotkeys below can be customized, cleared (disabled), or reset to defaults anytime via tray right-click > **Hotkey settings...** with immediate hot reload (existing `config.json` files without the new keys automatically keep the defaults):
 
 | Key (default) | Action |
 |---|---|

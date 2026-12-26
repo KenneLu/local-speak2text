@@ -327,8 +327,13 @@ def build_hotkey_spec(mod_vks, trigger_vk, role="hold"):
     )
 
 
-def parse_hotkey(text, role="hold"):
-    """解析配置字符串（如 'rctrl'、'lctrl+space'、'lalt+f2'）并执行角色规则校验。"""
+def parse_hotkey(text, role="hold", allow_empty=False):
+    """解析配置字符串（如 'rctrl'、'lctrl+space'、'lalt+f2'）并执行角色规则校验。
+
+    allow_empty=True 时，空串或 None 表示显式禁用（返回 None）。
+    """
+    if allow_empty and (text is None or (isinstance(text, str) and not text.strip())):
+        return None
     if not isinstance(text, str):
         raise HotkeyError("unsupported", "Hotkey must be a string")
     raw = text.strip().lower()
@@ -365,7 +370,9 @@ def parse_hotkey(text, role="hold"):
 
 
 def validate_hotkey_pair(hold_spec, toggle_spec):
-    """校验按住热键与持续切换热键是否冲突；冲突时抛出 HotkeyError。"""
+    """校验按住热键与持续切换热键是否冲突；任一方为 None（已禁用）时无冲突。"""
+    if hold_spec is None or toggle_spec is None:
+        return
     if hold_spec.canonical == toggle_spec.canonical:
         raise HotkeyError("conflict_same", "Hold and toggle hotkeys cannot be identical")
     if hold_spec.is_single_mod and hold_spec.trigger_vk in toggle_spec.mods:
@@ -375,7 +382,9 @@ def validate_hotkey_pair(hold_spec, toggle_spec):
 
 
 def format_hotkey(spec, lang="zh"):
-    """将 HotkeySpec 格式化为界面可读热键名（中英双语）。"""
+    """将 HotkeySpec（或 None 表示已禁用）格式化为界面可读热键名（中英双语）。"""
+    if spec is None:
+        return "无（已禁用）" if lang == "zh" else "None (Disabled)"
     mod_labels = _MOD_LABELS_ZH if lang == "zh" else _MOD_LABELS_EN
     trig_labels = _TRIGGER_LABELS_ZH if lang == "zh" else _TRIGGER_LABELS_EN
 
@@ -439,7 +448,7 @@ def load_hotkey_settings(cfg, log=None):
 
     if "hotkey_hold" in data:
         try:
-            hold_spec = parse_hotkey(data["hotkey_hold"], role="hold")
+            hold_spec = parse_hotkey(data["hotkey_hold"], role="hold", allow_empty=True)
         except HotkeyError as exc:
             if log:
                 log("invalid hotkey_hold %r (%s); falling back to %s"
@@ -450,7 +459,7 @@ def load_hotkey_settings(cfg, log=None):
 
     if "hotkey_toggle" in data:
         try:
-            toggle_spec = parse_hotkey(data["hotkey_toggle"], role="toggle")
+            toggle_spec = parse_hotkey(data["hotkey_toggle"], role="toggle", allow_empty=True)
         except HotkeyError as exc:
             if log:
                 log("invalid hotkey_toggle %r (%s); falling back to %s"
