@@ -360,8 +360,10 @@ try:
     # 8c. 录键期防自激 + 按住单修饰键触发系统重复键 (>0.5s) 仍可顺利录上
     started_in_capture = []
     orig_post2 = ctrl._post_action
+    orig_mods2 = ctrl._active_modifiers
     try:
         ctrl._post_action = lambda *a: started_in_capture.append(a)
+        ctrl._active_modifiers = lambda: frozenset()
         st["begin_capture"]("hold")
         check("8c begin_capture installs capture_cb on Controller", ctrl._capture_cb is not None)
         ctrl._on_down(HK.VK_RMENU, False)
@@ -376,6 +378,7 @@ try:
               f"posted={started_in_capture} hold={st['draft']['hold'].canonical} var={st['hold_var'].get()!r}")
     finally:
         ctrl._post_action = orig_post2
+        ctrl._active_modifiers = orig_mods2
 
     # 8c-2. 录键态点击/聚焦同一窗口内的毫秒输入框立即退出录键，输入数字不被吞、不报错
     st["begin_capture"]("hold")

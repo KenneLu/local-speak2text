@@ -139,6 +139,13 @@ _en_has_cn = [
 check("en.json contains no Chinese characters (except menu_language)",
       not _en_has_cn, repr(_en_has_cn))
 
+check("help_body is clean plain text without raw Markdown ** or backticks",
+      all(("**" not in tbl["help_body"] and "`" not in tbl["help_body"]) for tbl in (_ZH, _EN)),
+      "zh_has_md=%s en_has_md=%s" % (
+          ("**" in _ZH["help_body"] or "`" in _ZH["help_body"]),
+          ("**" in _EN["help_body"] or "`" in _EN["help_body"]),
+      ))
+
 check("temp dir cleaned up (no %TEMP% leak)", rmtree_cleanup(_TMP), str(_TMP))
 print("I18N MENU TEST "
       + ("FAILED: " + ",".join(FAILS) if FAILS else "OK"), flush=True)

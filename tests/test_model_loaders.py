@@ -468,10 +468,12 @@ try:
     tray_stub.controller = _StubCtrl(str(mroot))
     sub_populated = M.Tray._build_model_submenu(tray_stub)
     sub_items = list(sub_populated.items)
-    # 8 models + separator + refresh + choose_other = 11 items
-    check("6a populated submenu contains friendly labels + radio check + refresh + choose other",
-          len(sub_items) == 11
-          and any("m-zipformer [Zipformer]" in str(it.text) and getattr(it, "radio", False) for it in sub_items),
+    # 8 models + sep + refresh + choose_other + open_dir + sep + benchmark = 14 items
+    check("6a populated submenu contains friendly labels + radio check + refresh + choose/open + benchmark",
+          len(sub_items) == 14
+          and any("m-zipformer [Zipformer]" in str(it.text) and getattr(it, "radio", False) for it in sub_items)
+          and any(i18n.t("menu_open_asr_dir") == str(it.text) for it in sub_items)
+          and any(i18n.t("menu_benchmark") == str(it.text) for it in sub_items),
           "count=%d" % len(sub_items))
 finally:
     P.MODEL_DIR = orig_p_mdir
@@ -484,8 +486,11 @@ try:
     tray_stub.controller = _StubCtrl(str(empty_dir))
     sub_empty = M.Tray._build_model_submenu(tray_stub)
     empty_items = list(sub_empty.items)
-    check("6b empty dir submenu never empty (shows disabled placeholder + actions)",
-          len(empty_items) == 4 and any(i18n.t("menu_models_empty") in str(it.text) for it in empty_items),
+    # 1 placeholder + sep + refresh + choose_other + open_dir + sep + benchmark = 7 items
+    check("6b empty dir submenu never empty (shows disabled placeholder + actions + benchmark)",
+          len(empty_items) == 7
+          and any(i18n.t("menu_models_empty") in str(it.text) for it in empty_items)
+          and any(i18n.t("menu_benchmark") == str(it.text) for it in empty_items),
           "count=%d" % len(empty_items))
 finally:
     P.MODEL_DIR = orig_p_mdir

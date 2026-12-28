@@ -42,6 +42,7 @@ import bench_suite
 import hotkeys
 from keyboard_hook import KeyboardHook
 import semantic as semantic_mod
+import semantic_bench
 # ⚠️ `MODEL_DIR` / `MODEL_NAME` 有意**不**在这里 from-import：`from ... import X` 绑的是
 # **导入那一刻的静态副本**，而 `pipeline.load_config()` 之后重绑的是 `pipeline.MODEL_DIR`。
 # 两者一旦不同步，用户就会看到"换了模型目录、对话框还开在旧目录、通知还印旧目录"。
@@ -398,6 +399,9 @@ class Tray:
             return ctrl._active_models_dir()
         return str(Path(RUN_DIR) / "asr-modules")
 
+    def _llm_base_dir(self):
+        return str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+
     def _make_select_action(self, target_dir):
         def _action(icon, item):
             self._select_model(target_dir)
@@ -410,6 +414,25 @@ class Tray:
                 and os.path.normcase(os.path.abspath(pipeline.MODEL_DIR)) == norm_path
             )
         return _checked
+
+    def _make_select_llm_action(self, target_file):
+        def _action(icon, item):
+            self._select_llm_model(target_file)
+        return _action
+
+    def _make_llm_checked_fn(self, norm_path):
+        def _checked(_item):
+            active = semantic_mod.resolve_active_llm_model(
+                self._llm_base_dir(), getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+            )
+            return bool(active) and os.path.normcase(os.path.abspath(active)) == norm_path
+        return _checked
+
+    @staticmethod
+    def _format_gguf_label(stem, size_mb):
+        if size_mb >= 1024.0:
+            return "%s (%.1f GB)" % (stem, size_mb / 1024.0)
+        return "%s (%.0f MB)" % (stem, size_mb)
 
     def _build_model_submenu(self):
         models = pipeline.list_models_cached(self._models_dir())
@@ -449,10 +472,70 @@ class Tray:
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem(i18n.t("menu_refresh_models"), self._refresh_models))
         items.append(pystray.MenuItem(i18n.t("menu_choose_model"), self._choose_model))
+        items.append(pystray.MenuItem(i18n.t("menu_open_asr_dir"), self._open_asr_dir))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem(i18n.t("menu_benchmark"), self._start_benchmark))
+        return pystray.Menu(*items)
+
+    def _build_llm_submenu(self):
+        base_dir = self._llm_base_dir()
+        models = semantic_mod.list_llm_models_cached(base_dir)
+        active_file = semantic_mod.resolve_active_llm_model(
+            base_dir, getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+        )
+        cur_norm = os.path.normcase(os.path.abspath(active_file)) if active_file else ""
+        items = [
+            pystray.MenuItem(
+                i18n.t("menu_semantic_enable"),
+                self._toggle_semantic_polish,
+                checked=lambda item: bool(load_config_dict().get("semantic_polish", False)),
+            ),
+            pystray.Menu.SEPARATOR,
+        ]
+        model_items = []
+        listed_norms = set()
+        for stem, full_path, size_mb in models:
+            norm_p = os.path.normcase(os.path.abspath(full_path))
+            listed_norms.add(norm_p)
+            model_items.append(
+                pystray.MenuItem(
+                    self._format_gguf_label(stem, size_mb),
+                    self._make_select_llm_action(full_path),
+                    checked=self._make_llm_checked_fn(norm_p),
+                    radio=True,
+                )
+            )
+        # 若用户通过「选择其他模型文件…」指向外部目录的 .gguf，顶部补齐勾选状态
+        if cur_norm and cur_norm not in listed_norms and semantic_mod._is_valid_gguf_file(active_file):
+            try:
+                ext_p = Path(active_file)
+                ext_mb = round(ext_p.stat().st_size / (1024.0 * 1024.0), 1)
+                model_items.insert(
+                    0,
+                    pystray.MenuItem(
+                        self._format_gguf_label(ext_p.stem, ext_mb),
+                        self._make_select_llm_action(active_file),
+                        checked=self._make_llm_checked_fn(cur_norm),
+                        radio=True,
+                    ),
+                )
+            except OSError:
+                pass
+        if not model_items:
+            model_items.append(pystray.MenuItem(i18n.t("menu_llm_models_empty"), None, enabled=False))
+        items.extend(model_items)
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem(i18n.t("menu_refresh_llm_models"), self._refresh_llm_models))
+        items.append(pystray.MenuItem(i18n.t("menu_choose_llm_model"), self._choose_llm_model))
+        items.append(pystray.MenuItem(i18n.t("menu_open_llm_dir"), self._open_llm_dir))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem(i18n.t("menu_semantic_benchmark"), self._start_semantic_benchmark))
         return pystray.Menu(*items)
 
     def _build_menu(self):
-        """house 标准八段式：信息 → 更新 → 默认入口 → 业务 → 打开 → 偏好 → 退出。"""
+        """house 标准七段式：信息 → 更新 → 默认入口 → 业务（对称双引擎+共享工具）→ 打开 → 偏好 → 退出。"""
+        sem_on = bool(load_config_dict().get("semantic_polish", False))
+        llm_title = i18n.t("menu_llm_submenu_on") if sem_on else i18n.t("menu_llm_submenu")
         return pystray.Menu(
             # ① 信息区（只读）
             pystray.MenuItem(lambda _item: "%s v%s" % (APP_NAME, VERSION), None, enabled=False),
@@ -469,19 +552,9 @@ class Tray:
             # ③ 默认入口（双击托盘）：使用指引
             pystray.MenuItem(i18n.t("menu_help"), self._show_help, default=True),
             pystray.Menu.SEPARATOR,
-            # ④ 业务区
-            pystray.MenuItem(
-                i18n.t("menu_gain"),
-                self._toggle_gain,
-                checked=lambda item: bool(load_config_dict().get("auto_gain", True)),
-            ),
-            pystray.MenuItem(
-                i18n.t("menu_semantic_polish"),
-                self._toggle_semantic_polish,
-                checked=lambda item: bool(load_config_dict().get("semantic_polish", False)),
-            ),
-            pystray.MenuItem(i18n.t("menu_select_model"), self._build_model_submenu()),
-            pystray.MenuItem(i18n.t("menu_benchmark"), self._start_benchmark),
+            # ④ 业务区（4 项：语音模型 / 语义整理 / 共享热词 / 共享 AI 一键导入）
+            pystray.MenuItem(i18n.t("menu_asr_submenu"), self._build_model_submenu()),
+            pystray.MenuItem(llm_title, self._build_llm_submenu()),
             pystray.MenuItem(i18n.t("menu_edit_hotwords"), self._edit_hotwords),
             pystray.MenuItem(i18n.t("menu_copy_model_prompt"), self._copy_model_prompt),
             pystray.Menu.SEPARATOR,
@@ -489,6 +562,11 @@ class Tray:
             pystray.MenuItem(i18n.t("menu_open_logs"), self._open_logs),
             pystray.Menu.SEPARATOR,
             # ⑥ 偏好区
+            pystray.MenuItem(
+                i18n.t("menu_gain"),
+                self._toggle_gain,
+                checked=lambda item: bool(load_config_dict().get("auto_gain", True)),
+            ),
             pystray.MenuItem(i18n.t("menu_hotkeys"), self._open_hotkeys),
             pystray.MenuItem(
                 i18n.t("menu_autostart"),
@@ -510,7 +588,7 @@ class Tray:
             pass
 
     def _menu_signature(self):
-        """菜单上会"显示出来"的状态；只有它变了才值得重建。"""
+        """菜单上会"显示出来"的状态；只有它变了才值得重建（首槽固定语言、末槽固定状态文案）。"""
         models_sig = tuple(
             (name, mtype) for name, _p, mtype in pipeline.list_models_cached(self._models_dir())
         )
@@ -519,14 +597,25 @@ class Tray:
             if getattr(pipeline, "MODEL_DIR", "")
             else ""
         )
+        base_dir = self._llm_base_dir()
+        llm_models_sig = tuple(
+            (stem, size_mb) for stem, _p, size_mb in semantic_mod.list_llm_models_cached(base_dir)
+        )
+        active_llm = semantic_mod.resolve_active_llm_model(
+            base_dir, getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+        )
+        cur_llm = os.path.normcase(os.path.abspath(active_llm)) if active_llm else ""
+        cfg = load_config_dict()
         return (
             i18n.current_lang(),
             update_ready() is not None and getattr(sys, "frozen", False),
-            bool(load_config_dict().get("auto_gain", True)),
-            bool(load_config_dict().get("semantic_polish", False)),
+            bool(cfg.get("auto_gain", True)),
+            bool(cfg.get("semantic_polish", False)),
             is_autostart_enabled(),
             models_sig,
             cur_model,
+            llm_models_sig,
+            cur_llm,
             getattr(self, "status_text", ""),
         )
 
@@ -685,6 +774,24 @@ class Tray:
     def _refresh_models(self, icon, item):
         self.controller.ui_q.put(("refresh_models",))
 
+    def _open_asr_dir(self, icon, item):
+        self.controller.ui_q.put(("open_asr_dir",))
+
+    def _select_llm_model(self, model_file):
+        self.controller.ui_q.put(("select_llm_model", model_file))
+
+    def _refresh_llm_models(self, icon, item):
+        self.controller.ui_q.put(("refresh_llm_models",))
+
+    def _choose_llm_model(self, icon, item):
+        self.controller.ui_q.put(("choose_llm_model",))
+
+    def _open_llm_dir(self, icon, item):
+        self.controller.ui_q.put(("open_llm_dir",))
+
+    def _start_semantic_benchmark(self, icon, item):
+        self.controller.ui_q.put(("semantic_benchmark_start",))
+
     def _edit_hotwords(self, icon, item):
         self.controller.ui_q.put(("edit_hotwords",))
 
@@ -723,6 +830,14 @@ class Overlay:
     def __init__(self):
         self.root = tk.Tk()
         self.root.withdraw()
+        self._app_icon_refs = []
+        try:
+            from PIL import ImageTk
+            refs = [ImageTk.PhotoImage(ICON_DRAW(sz), master=self.root) for sz in (48, 32, 16)]
+            self.root.iconphoto(True, *refs)
+            self._app_icon_refs = refs
+        except Exception:
+            pass
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self._no_activate()
@@ -971,7 +1086,7 @@ _HOLD_ARMING = "ARMING"
 _HOLD_RECORDING = "RECORDING"
 _HOLD_RELEASE_GRACE = "RELEASE_GRACE"
 _HOLD_FINISHING = "FINISHING"
-_MODAL_EVENTS = frozenset({"quit_confirm", "choose_model", "update_dialog"})
+_MODAL_EVENTS = frozenset({"quit_confirm", "choose_model", "choose_llm_model", "update_dialog"})
 
 
 class Controller:
@@ -1012,14 +1127,19 @@ class Controller:
         self._model_switch_gen = 0
         self._help_win = None
         self._bench_running = False
+        self._bench_kind = None
+        self._bench_resume_semantic = False
         self._bench_win = None
         self._bench_result_win = None
+        self._sem_bench_result_win = None
         self._bench_cancel_ev = None
         self._bench_bg = False
         self._hotkeys_win = None
         self._hotkeys_capture_handler = None
         self._quit_dialog_open = False
         self._choose_model_open = False
+        self._choose_llm_open = False
+        self._modal_msg_open = False
         self._poll_scheduled = False
         self._state_lock = threading.RLock()
         self._pending_mode = None
@@ -1780,6 +1900,7 @@ class Controller:
             server_path=pipeline.SEMANTIC_SERVER_PATH,
             model_path=pipeline.SEMANTIC_MODEL_PATH,
             threads=pipeline.SEMANTIC_THREADS,
+            n_gpu_layers=getattr(pipeline, "SEMANTIC_N_GPU_LAYERS", 0),
             seg_timeout=pipeline.SEMANTIC_SEG_TIMEOUT,
             finish_timeout=pipeline.SEMANTIC_FINISH_TIMEOUT,
             hotwords=pipeline.load_hotwords(),
@@ -1828,7 +1949,83 @@ class Controller:
             except Exception:
                 pass
 
+    def _show_modal_box(self, box_fn, title, message):
+        """安全弹出同步 messagebox：防重入堆叠、显式传 parent、并在阻塞前续约 poll 事件泵。"""
+        if getattr(self, "_modal_msg_open", False):
+            return
+        self._modal_msg_open = True
+        try:
+            # 同步模态窗会进入嵌套 Win32 消息循环；必须提前续约 poll 避免主事件队列冻结
+            self._schedule_poll()
+            try:
+                box_fn(title, message, parent=self.overlay.root)
+            except TypeError:
+                box_fn(title, message)
+        finally:
+            self._modal_msg_open = False
+
+    def _is_dictation_busy(self):
+        with self._state_lock:
+            return bool(
+                self.active
+                or self._pending_mode is not None
+                or self._hold_state != _HOLD_IDLE
+                or self._polishing_wait
+            )
+
+    @staticmethod
+    def _format_sem_reasons(reasons):
+        """把 semantic_bench 的内部状态码翻译为面向非技术用户的双语人话短语。"""
+        out = []
+        for raw in (reasons or []):
+            r = str(raw or "")
+            if r == "reasoning_leak":
+                out.append(i18n.t("sem_reason_reasoning_leak"))
+            elif r == "think_tag_leak":
+                out.append(i18n.t("sem_reason_think_tag_leak"))
+            elif r == "transcript_tag_leak":
+                out.append(i18n.t("sem_reason_transcript_tag_leak"))
+            elif r == "empty_output":
+                out.append(i18n.t("sem_reason_empty_output"))
+            elif r == "code_block":
+                out.append(i18n.t("sem_reason_code_block"))
+            elif r == "chat_prefix":
+                out.append(i18n.t("sem_reason_chat_prefix"))
+            elif r.startswith("length_bloat:") and ">" in r:
+                a, b = r.split(":", 1)[1].split(">", 1)
+                out.append(i18n.t("sem_reason_length_bloat") % (a, b))
+            elif r.startswith("length_drop:") and "<" in r:
+                a, b = r.split(":", 1)[1].split("<", 1)
+                out.append(i18n.t("sem_reason_length_drop") % (a, b))
+            elif r.startswith("missing:"):
+                out.append(i18n.t("sem_reason_missing") % r.split(":", 1)[1])
+            elif r.startswith("forbidden:"):
+                out.append(i18n.t("sem_reason_forbidden") % r.split(":", 1)[1])
+            elif r.startswith("exc:"):
+                out.append(i18n.t("sem_reason_exc") % r.split(":", 1)[1][:60])
+            elif r:
+                out.append(r)
+        return out
+
     def _toggle_semantic_polish(self):
+        if self._is_dictation_busy():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_recording"))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return
+        if getattr(self, "_model_switching", False):
+            if self.notify:
+                self.notify(i18n.t("notify_model_switching_busy"))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return
+        if self._bench_running:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_benchmark"))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return
         cfg = load_config_dict()
         want_on = not bool(cfg.get("semantic_polish", False))
         if not want_on:
@@ -2160,6 +2357,16 @@ class Controller:
             self._switch_model_dir(ev[1])
         elif kind == "refresh_models":
             self._refresh_models()
+        elif kind == "open_asr_dir":
+            self._open_asr_dir()
+        elif kind == "select_llm_model":
+            self._select_llm_model(ev[1], auto_enable=False)
+        elif kind == "refresh_llm_models":
+            self._refresh_llm_models()
+        elif kind == "choose_llm_model":
+            self._choose_llm_model()
+        elif kind == "open_llm_dir":
+            self._open_llm_dir()
         elif kind == "edit_hotwords":
             self._edit_hotwords()
         elif kind == "model_switch_done":
@@ -2193,12 +2400,16 @@ class Controller:
             self._copy_model_prompt()
         elif kind == "benchmark_start":
             self._start_benchmark()
+        elif kind == "semantic_benchmark_start":
+            self._start_semantic_benchmark()
         elif kind == "benchmark_progress":
             self._bench_progress(ev[1], ev[2])
         elif kind == "benchmark_detail":
             self._bench_detail_progress(ev[1])
         elif kind == "benchmark_done":
             self._bench_done(ev[1])
+        elif kind == "semantic_benchmark_done":
+            self._semantic_bench_done(ev[1])
         elif kind == "quit_confirm":
             self._confirm_quit()
         elif kind == "exit":
@@ -2702,9 +2913,16 @@ class Controller:
                 return str(parent)
         return str(Path(RUN_DIR) / "asr-modules")
 
+    def _llm_models_dir(self):
+        return str(Path(getattr(pipeline, "BASE_DIR", RUN_DIR)) / "llm-modules")
+
     def _copy_model_prompt(self):
-        body = i18n.t("copy_prompt_body").replace(
-            "<MODELS_DIR>", self._active_models_dir())
+        body = (
+            i18n.t("copy_prompt_body")
+            .replace("<MODELS_DIR>", self._active_models_dir())
+            .replace("<LLM_DIR>", self._llm_models_dir())
+            .replace("<CONFIG_PATH>", str(CONFIG_PATH))
+        )
         try:
             import pyperclip
             pyperclip.copy(body)
@@ -2721,79 +2939,44 @@ class Controller:
             except Exception:
                 pass
 
-    def _start_benchmark(self):
-        if self._bench_running:
-            cancel_ev = getattr(self, "_bench_cancel_ev", None)
-            if cancel_ev is not None and cancel_ev.is_set():
-                if self.notify:
-                    self.notify(i18n.t("bench_cancelling"))
-                return
-            win = getattr(self, "_bench_win", None)
-            if win is not None:
-                try:
-                    if win.winfo_exists():
-                        self._bench_bg = False
-                        win.deiconify()
-                        win.lift()
-                        return
-                except Exception:
-                    pass
-            if self.notify:
-                self.notify(i18n.t("bench_already_running"))
-            return
-        with self._state_lock:
-            rec_busy = (
-                self.active
-                or self._pending_mode is not None
-                or self._hold_state != _HOLD_IDLE
-                or self._polishing_wait
-            )
-        if rec_busy:
-            if self.notify:
-                self.notify(i18n.t("notify_busy_recording"))
-            return
-        if getattr(self, "_model_switching", False):
-            if self.notify:
-                self.notify(i18n.t("notify_model_switching_busy"))
-            return
-
-        self._bench_running = True
-        self._bench_bg = False
-        cancel_ev = threading.Event()
-        self._bench_cancel_ev = cancel_ev
-
+    def _open_bench_progress_window(self, title, init_step, init_eta, cancel_ev):
+        """统一测速进度窗（ASR 与 LLM 共用）：固定 2 行文案位防跳动 + 自适应内容高度 + 右对齐按钮栏。"""
         win = tk.Toplevel(self.overlay.root)
-        win.title(i18n.t("bench_title"))
-        win.geometry("500x215")
+        win.title(title)
         win.resizable(False, False)
 
-        step_var = tk.StringVar(value=i18n.t("bench_running"))
-        eta_var = tk.StringVar(value=i18n.t("bench_eta_preparing"))
+        step_var = tk.StringVar(value=init_step)
+        eta_var = tk.StringVar(value=init_eta)
+
+        body = tk.Frame(win)
+        body.pack(fill="x", padx=16, pady=(14, 10))
 
         step_lbl = tk.Label(
-            win, textvariable=step_var, font=("Microsoft YaHei", 10),
-            justify="left", anchor="w", wraplength=468,
+            body, textvariable=step_var, font=("Microsoft YaHei", 10),
+            justify="left", anchor="nw", wraplength=428, height=2,
         )
-        step_lbl.pack(fill="x", padx=16, pady=(14, 8))
+        step_lbl.pack(fill="x", pady=(0, 6))
 
-        pbar = ttk.Progressbar(win, orient="horizontal", mode="determinate", maximum=100)
-        pbar.pack(fill="x", padx=16, pady=(0, 8))
+        pbar = ttk.Progressbar(body, orient="horizontal", mode="determinate", maximum=100)
+        pbar.pack(fill="x", pady=(0, 8))
         pbar["value"] = 2
 
         eta_lbl = tk.Label(
-            win, textvariable=eta_var, font=("Microsoft YaHei", 9),
+            body, textvariable=eta_var, font=("Microsoft YaHei", 9),
             fg="#3C4856", justify="left", anchor="w",
         )
-        eta_lbl.pack(fill="x", padx=16, pady=(0, 6))
+        eta_lbl.pack(fill="x", pady=(0, 4))
 
         hint_lbl = tk.Label(
-            win, text=i18n.t("bench_hint_close_cancel"), font=("Microsoft YaHei", 8),
-            fg="#6B7682", justify="left", anchor="w", wraplength=468,
+            body, text=i18n.t("bench_hint_close_cancel"), font=("Microsoft YaHei", 8),
+            fg="#6B7682", justify="left", anchor="w", wraplength=428,
         )
-        hint_lbl.pack(fill="x", padx=16, pady=(0, 10))
+        hint_lbl.pack(fill="x")
+
+        ttk.Separator(win, orient="horizontal").pack(fill="x", padx=16)
 
         btn_bar = tk.Frame(win)
-        btn_bar.pack(fill="x", padx=16, pady=(0, 12))
+        btn_bar.pack(fill="x", padx=16, pady=(10, 12))
 
         def _run_in_bg():
             if cancel_ev.is_set():
@@ -2818,24 +3001,90 @@ class Controller:
             except Exception:
                 pass
 
-        bg_btn = tk.Button(btn_bar, text=i18n.t("bench_bg_btn"), command=_run_in_bg, width=14)
-        bg_btn.pack(side="left")
-        cancel_btn = tk.Button(btn_bar, text=i18n.t("bench_cancel_btn"), command=_cancel_bench, width=12)
+        cancel_btn = tk.Button(
+            btn_bar, text=i18n.t("bench_cancel_btn"), command=_cancel_bench, padx=12, pady=3
+        )
         cancel_btn.pack(side="right")
+        bg_btn = tk.Button(
+            btn_bar, text=i18n.t("bench_bg_btn"), command=_run_in_bg, padx=12, pady=3
+        )
+        bg_btn.pack(side="right", padx=(0, 8))
 
         win.protocol("WM_DELETE_WINDOW", _cancel_bench)
         win.bind("<Escape>", _cancel_bench)
+        win.update_idletasks()
+        win_w = 460
+        req_h = max(win.winfo_reqheight(), 150)
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry("%dx%d+%d+%d" % (win_w, req_h, max(20, (sw - win_w) // 2), max(40, (sh - req_h) // 3)))
         win._bench_state = {
             "cancel_ev": cancel_ev,
             "step_var": step_var,
             "eta_var": eta_var,
             "pbar": pbar,
+            "bg_btn": bg_btn,
+            "cancel_btn": cancel_btn,
+            "req_height": req_h,
             "cancel": _cancel_bench,
             "run_in_background": _run_in_bg,
         }
-        win.update_idletasks()
-        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        win.geometry("+%d+%d" % ((sw - 500) // 2, max(40, (sh - 215) // 3)))
+        return win
+
+    def _bench_precheck(self, target_kind):
+        """ASR 与语义测速共用前置互斥检查；返回 True 表示允许继续启动。"""
+        if self._bench_running:
+            cancel_ev = getattr(self, "_bench_cancel_ev", None)
+            if cancel_ev is not None and cancel_ev.is_set():
+                if self.notify:
+                    self.notify(i18n.t("bench_cancelling"))
+                return False
+            if self._bench_kind == target_kind:
+                win = getattr(self, "_bench_win", None)
+                if win is not None:
+                    try:
+                        if win.winfo_exists():
+                            self._bench_bg = False
+                            win.deiconify()
+                            win.lift()
+                            return False
+                    except Exception:
+                        pass
+            if self.notify:
+                self.notify(i18n.t("bench_already_running"))
+            return False
+        with self._state_lock:
+            rec_busy = (
+                self.active
+                or self._pending_mode is not None
+                or self._hold_state != _HOLD_IDLE
+                or self._polishing_wait
+            )
+        if rec_busy:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_recording"))
+            return False
+        if getattr(self, "_model_switching", False):
+            if self.notify:
+                self.notify(i18n.t("notify_model_switching_busy"))
+            return False
+        return True
+
+    def _start_benchmark(self):
+        if not self._bench_precheck("asr"):
+            return
+
+        self._bench_running = True
+        self._bench_kind = "asr"
+        self._bench_bg = False
+        cancel_ev = threading.Event()
+        self._bench_cancel_ev = cancel_ev
+
+        win = self._open_bench_progress_window(
+            i18n.t("bench_title"),
+            i18n.t("bench_running"),
+            i18n.t("bench_eta_preparing"),
+            cancel_ev,
+        )
         self._bench_win = win
         models_dir = self._active_models_dir()
 
@@ -2859,6 +3108,67 @@ class Controller:
             self.ui_q.put(("benchmark_done", result))
 
         threading.Thread(target=worker, name="asr-benchmark", daemon=True).start()
+
+    def _start_semantic_benchmark(self):
+        if not self._bench_precheck("semantic"):
+            return
+        base_dir = str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+        assets = semantic_mod.find_llm_assets(
+            base_dir,
+            server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
+            model_path=getattr(pipeline, "SEMANTIC_MODEL_PATH", ""),
+        )
+        if not assets["ok"]:
+            self._show_modal_box(
+                messagebox.showinfo,
+                i18n.t("sem_bench_title"),
+                i18n.t("notify_semantic_missing_assets")
+                % (assets["llm_dir"], ", ".join(assets["missing"])),
+            )
+            return
+
+        # 方案一并发安全：测速前临时停掉常驻 llama-server 释放算力与内存，不改磁盘配置，收尾自动恢复
+        self._bench_resume_semantic = bool(getattr(pipeline, "SEMANTIC_POLISH", False))
+        if self.polisher is not None:
+            self.shutdown_semantic()
+
+        self._bench_running = True
+        self._bench_kind = "semantic"
+        self._bench_bg = False
+        cancel_ev = threading.Event()
+        self._bench_cancel_ev = cancel_ev
+
+        win = self._open_bench_progress_window(
+            i18n.t("sem_bench_title"),
+            i18n.t("sem_bench_running"),
+            i18n.t("sem_bench_eta_preparing"),
+            cancel_ev,
+        )
+        self._bench_win = win
+        threads = int(getattr(pipeline, "SEMANTIC_THREADS", 8))
+        ngl = int(getattr(pipeline, "SEMANTIC_N_GPU_LAYERS", 0))
+        srv_path = getattr(pipeline, "SEMANTIC_SERVER_PATH", "")
+        cfg_model = getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+
+        def detail_cb(payload):
+            self.ui_q.put(("benchmark_detail", payload))
+
+        def worker():
+            try:
+                result = semantic_bench.run_semantic_benchmark(
+                    base_dir,
+                    server_path=srv_path,
+                    configured_model_path=cfg_model,
+                    threads=threads,
+                    n_gpu_layers=ngl,
+                    cancel_event=cancel_ev,
+                    on_detail_progress=detail_cb,
+                )
+            except Exception as exc:
+                result = {"error": str(exc)}
+            self.ui_q.put(("semantic_benchmark_done", result))
+
+        threading.Thread(target=worker, name="semantic-benchmark", daemon=True).start()
 
     def _bench_progress(self, kind, name):
         win = getattr(self, "_bench_win", None)
@@ -2921,8 +3231,27 @@ class Controller:
             if eta is not None:
                 st["eta_var"].set(i18n.t("bench_eta_line") % (elapsed, max(0, int(round(float(eta))))))
 
+    def _finish_bench_ui(self, result):
+        if self.exit_requested:
+            return
+        if self._is_dictation_busy():
+            # 后台边用边测完成时若恰逢听写/整理中，延后弹窗以免抢前台焦点触发防误贴拒贴
+            try:
+                self.overlay.root.after(300, lambda r=result: self._finish_bench_ui(r))
+            except Exception:
+                pass
+            return
+        if result.get("error"):
+            self._bench_show_error(result)
+            return
+        if not result.get("results"):
+            self._show_modal_box(messagebox.showinfo, i18n.t("bench_title"), i18n.t("bench_no_models"))
+            return
+        self._show_bench_result(result)
+
     def _bench_done(self, result):
         self._bench_running = False
+        self._bench_kind = None
         self._bench_bg = False
         cancel_ev = self._bench_cancel_ev
         self._bench_cancel_ev = None
@@ -2938,20 +3267,75 @@ class Controller:
         if was_cancelled:
             log("benchmark cancelled by user")
             return
-        if result.get("error"):
-            self._bench_show_error(result)
+        self._finish_bench_ui(result)
+
+    def _finish_semantic_bench_ui(self, result, resume, was_cancelled):
+        if self.exit_requested:
+            return
+        if self._is_dictation_busy():
+            try:
+                self.overlay.root.after(
+                    300, lambda r=result, rs=resume, wc=was_cancelled: self._finish_semantic_bench_ui(r, rs, wc)
+                )
+            except Exception:
+                pass
+            return
+        # 恢复常驻离线语义整理（测速前暂停过且仍处于开启态）
+        if resume and bool(getattr(pipeline, "SEMANTIC_POLISH", False)) and not self.exit_requested:
+            self.init_semantic_if_enabled()
+
+        if was_cancelled:
+            log("semantic benchmark cancelled by user")
+            return
+        err = result.get("error")
+        if err:
+            if err in ("no_server", "no_models"):
+                missing = "llama-server.exe" if err == "no_server" else "*.gguf"
+                self._show_modal_box(
+                    messagebox.showinfo,
+                    i18n.t("sem_bench_title"),
+                    i18n.t("notify_semantic_missing_assets") % (result.get("llm_dir", self._llm_models_dir()), missing),
+                )
+            else:
+                self._show_modal_box(messagebox.showerror, i18n.t("sem_bench_title"), i18n.t("bench_failed") % err)
             return
         if not result.get("results"):
-            messagebox.showinfo(i18n.t("bench_title"), i18n.t("bench_no_models"))
+            self._show_modal_box(
+                messagebox.showinfo,
+                i18n.t("sem_bench_title"),
+                i18n.t("notify_semantic_missing_assets") % (result.get("llm_dir", self._llm_models_dir()), "*.gguf"),
+            )
             return
-        self._show_bench_result(result)
+        self._show_semantic_bench_result(result)
+
+    def _semantic_bench_done(self, result):
+        self._bench_running = False
+        self._bench_kind = None
+        self._bench_bg = False
+        resume = bool(self._bench_resume_semantic)
+        self._bench_resume_semantic = False
+        cancel_ev = self._bench_cancel_ev
+        self._bench_cancel_ev = None
+        was_cancelled = bool(result.get("cancelled")) or (cancel_ev is not None and cancel_ev.is_set())
+        win = self._bench_win
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+            self._bench_win = None
+        self._finish_semantic_bench_ui(result, resume, was_cancelled)
 
     def _bench_show_error(self, result):
         if result.get("error") == "no_audio":
-            messagebox.showinfo(i18n.t("bench_title"), i18n.t("bench_no_audio"))
+            self._show_modal_box(messagebox.showinfo, i18n.t("bench_title"), i18n.t("bench_no_audio"))
         else:
-            messagebox.showerror(i18n.t("bench_title"),
-                                 i18n.t("bench_failed") % result.get("error"))
+            self._show_modal_box(
+                messagebox.showerror,
+                i18n.t("bench_title"),
+                i18n.t("bench_failed") % result.get("error"),
+            )
 
     def _show_bench_result(self, result):
         prev = getattr(self, "_bench_result_win", None)
@@ -3225,6 +3609,253 @@ class Controller:
         wh = max(560 if has_acc else 340, top.winfo_reqheight())
         top.geometry("%dx%d+%d+%d" % (min(ww, sw - 40), min(wh, sh - 80), max(20, (sw - ww) // 2), max(30, (sh - wh) // 3)))
 
+    def _show_semantic_bench_result(self, result):
+        prev = getattr(self, "_sem_bench_result_win", None)
+        if prev is not None:
+            try:
+                if prev.winfo_exists():
+                    prev.destroy()
+            except Exception:
+                pass
+            self._sem_bench_result_win = None
+
+        rows = list(result.get("results") or [])
+        lang = i18n.current_lang()
+
+        top = tk.Toplevel(self.overlay.root)
+        top.title(i18n.t("sem_bench_result_title"))
+        self._sem_bench_result_win = top
+
+        def _close(_ev=None):
+            self._sem_bench_result_win = None
+            try:
+                top.destroy()
+            except Exception:
+                pass
+
+        top.protocol("WM_DELETE_WINDOW", _close)
+        top.bind("<Escape>", _close)
+        top.bind("<Destroy>", lambda ev: setattr(self, "_sem_bench_result_win", None) if ev.widget is top else None)
+
+        cols = ("model", "size", "boot", "speed", "pass_rate", "anti_answer")
+        heads = (
+            i18n.t("bench_col_model"),
+            i18n.t("sem_bench_col_size"),
+            i18n.t("bench_col_load"),
+            i18n.t("sem_bench_col_speed"),
+            i18n.t("sem_bench_col_pass"),
+            i18n.t("sem_bench_col_anti_answer"),
+        )
+        widths = (225, 75, 60, 175, 105, 95)
+
+        row_map = {}
+        selected_row = {"row": None}
+        tree = None
+        try:
+            frame = tk.Frame(top)
+            frame.pack(fill="x", padx=12, pady=(12, 6))
+            tree_sb = ttk.Scrollbar(frame, orient="vertical")
+            tree = ttk.Treeview(
+                frame, columns=cols, show="headings",
+                height=min(max(len(rows), 2), 8), selectmode="browse",
+                yscrollcommand=tree_sb.set,
+            )
+            tree_sb.config(command=tree.yview)
+            for cid, head, w in zip(cols, heads, widths):
+                tree.heading(cid, text=head)
+                tree.column(cid, width=w, anchor="w")
+            for idx, r in enumerate(rows):
+                iid = "s%d" % idx
+                row_map[iid] = r
+                mb = float(r.get("model_mb") or 0.0)
+                size_cell = ("%.1f GB" % (mb / 1024.0)) if mb >= 1024.0 else ("%.0f MB" % mb)
+                tier_key = r.get("speed_tier") or semantic_bench.semantic_speed_tier_key(r.get("p95_s", 0.0), r.get("ok", False))
+                tier_txt = i18n.t(tier_key)
+                speed_cell = (
+                    "%s (%.2fs)" % (tier_txt, float(r.get("p95_s", 0.0)))
+                    if r.get("ok")
+                    else tier_txt
+                )
+                pass_cell = (
+                    "%d/%d (%.0f%%)" % (int(r.get("passed", 0)), int(r.get("total", 20)), float(r.get("pass_rate_pct", 0.0)))
+                    if r.get("ok")
+                    else "-"
+                )
+                aa_cell = (
+                    "%d/%d" % (int(r.get("anti_answer_passed", 0)), int(r.get("anti_answer_total", 4)))
+                    if r.get("ok")
+                    else "-"
+                )
+                vals = (r["name"], size_cell, "%.1fs" % float(r.get("boot_s", 0.0)), speed_cell, pass_cell, aa_cell)
+                tree.insert("", "end", iid=iid, values=vals)
+            tree_sb.pack(side="right", fill="y")
+            tree.pack(side="left", fill="x", expand=True)
+        except Exception:
+            tree = None
+
+        ngl_cfg = int(result.get("n_gpu_layers", 0))
+        if ngl_cfg != 0:
+            ngl_lbl = "all" if ngl_cfg < 0 else str(ngl_cfg)
+            info = i18n.t("sem_bench_info_gpu") % (
+                int(result.get("case_count", 20)),
+                int(result.get("threads", 8)),
+                ngl_lbl,
+            )
+            if any(r.get("ok") and int(r.get("effective_n_gpu_layers", ngl_cfg)) == 0 for r in rows):
+                info += i18n.t("sem_bench_gpu_fallback_note")
+        else:
+            info = i18n.t("sem_bench_info") % (
+                int(result.get("case_count", 20)),
+                int(result.get("threads", 8)),
+            )
+        reco_fast = result.get("reco_fast") or ""
+        reco_acc = result.get("reco_accurate") or ""
+        if reco_fast and reco_acc and reco_fast == reco_acc:
+            info += "\n" + i18n.t("sem_bench_reco_both_same") % reco_fast
+        elif reco_fast and reco_acc:
+            info += "\n" + i18n.t("sem_bench_reco_split") % (reco_fast, reco_acc)
+        elif reco_fast or reco_acc:
+            info += "\n" + i18n.t("bench_reco") % (reco_fast or reco_acc)
+        else:
+            info += "\n" + i18n.t("sem_bench_reco_none")
+
+        tk.Label(top, text=info, font=("Microsoft YaHei", 10, "bold"), justify="left", anchor="w").pack(
+            fill="x", padx=12, pady=(2, 4)
+        )
+
+        detail_hdr_var = tk.StringVar(value=i18n.t("sem_bench_detail_empty"))
+        tk.Label(
+            top, textvariable=detail_hdr_var, font=("Microsoft YaHei", 9),
+            fg="#1F3A5F", justify="left", anchor="w",
+        ).pack(fill="x", padx=12, pady=(4, 2))
+
+        det_frame = tk.Frame(top)
+        det_frame.pack(fill="both", expand=True, padx=12, pady=(0, 6))
+        det_sb = ttk.Scrollbar(det_frame, orient="vertical")
+        detail_txt = tk.Text(
+            det_frame, height=11, wrap="word", font=("Microsoft YaHei", 9),
+            bg="#FAFAFB", fg="#1F1F1F", bd=1, relief="solid",
+            yscrollcommand=det_sb.set, state="disabled",
+        )
+        det_sb.config(command=detail_txt.yview)
+        det_sb.pack(side="right", fill="y")
+        detail_txt.pack(side="left", fill="both", expand=True)
+        detail_txt.tag_configure("case_hdr", foreground="#1F3A5F", font=("Microsoft YaHei", 9, "bold"))
+        detail_txt.tag_configure("fail_hdr", foreground="#B91C1C", font=("Microsoft YaHei", 9, "bold"))
+        detail_txt.tag_configure("diff", foreground="#C0392B", background="#FDECEC")
+        detail_txt.tag_configure("muted", foreground="#5F6B76")
+
+        tk.Label(
+            top, text=i18n.t("sem_bench_explain"), font=("Microsoft YaHei", 9),
+            fg="#5F6B76", justify="left", anchor="w", wraplength=740,
+        ).pack(fill="x", padx=12, pady=(2, 6))
+
+        btn_bar = tk.Frame(top)
+        btn_bar.pack(fill="x", padx=12, pady=(2, 12))
+
+        def _switch_selected():
+            row = selected_row["row"]
+            if not row or not row.get("path"):
+                return
+            if self._select_llm_model(row["path"], auto_enable=True):
+                _close()
+
+        sem_already_on = bool(getattr(pipeline, "SEMANTIC_POLISH", False))
+        btn_label = i18n.t("bench_switch_btn") if sem_already_on else i18n.t("sem_bench_switch_enable_btn")
+        switch_btn = tk.Button(
+            btn_bar, text=btn_label, command=_switch_selected, state="disabled", padx=12, pady=3
+        )
+        switch_btn.pack(side="left")
+        tk.Button(btn_bar, text=i18n.t("help_close"), command=_close, padx=12, pady=3).pack(side="right")
+
+        def _render_detail(row):
+            selected_row["row"] = row
+            can_switch = bool(row and row.get("ok") and row.get("path") and semantic_mod._is_valid_gguf_file(row["path"]))
+            try:
+                switch_btn.config(state="normal" if can_switch else "disabled")
+            except Exception:
+                pass
+            detail_txt.config(state="normal")
+            detail_txt.delete("1.0", "end")
+            if not row:
+                detail_hdr_var.set(i18n.t("sem_bench_detail_empty"))
+                detail_txt.config(state="disabled")
+                return
+            if not row.get("ok"):
+                detail_hdr_var.set(i18n.t("sem_bench_detail_header_fail") % row["name"])
+            else:
+                detail_hdr_var.set(
+                    i18n.t("sem_bench_detail_header")
+                    % (
+                        row["name"],
+                        float(row.get("p50_s", 0.0)),
+                        float(row.get("p95_s", 0.0)),
+                        float(row.get("avg_tps", 0.0)),
+                        int(row.get("anti_answer_passed", 0)),
+                        int(row.get("anti_answer_total", 4)),
+                        int(row.get("think_leaks", 0)),
+                    )
+                )
+            cases = list(row.get("cases") or [])
+            if not cases:
+                err_msg = row.get("error") or i18n.t("sem_speed_fail")
+                detail_txt.insert("end", str(err_msg) + "\n", "diff")
+            # 未通过用例置顶显示，并将原因码译为面向非技术用户的双语人话短语
+            ordered = sorted(cases, key=lambda c: (0 if not c.get("ok") else 1, c.get("id", "")))
+            for c in ordered:
+                cname = c.get("label_zh") if lang == "zh" else c.get("label_en")
+                ok_flag = bool(c.get("ok"))
+                tag_lbl = i18n.t("sem_bench_case_pass") if ok_flag else i18n.t("sem_bench_case_fail")
+                hdr_line = "[%s · %s] %.2fs" % (tag_lbl, cname or c.get("kind", ""), float(c.get("dt_s", 0.0)))
+                if not ok_flag and c.get("reasons"):
+                    human_reasons = self._format_sem_reasons(c["reasons"])
+                    hdr_line += "  (%s)" % "；".join(human_reasons) if lang == "zh" else "  (%s)" % "; ".join(human_reasons)
+                detail_txt.insert("end", hdr_line + "\n", "case_hdr" if ok_flag else "fail_hdr")
+                detail_txt.insert("end", "  " + i18n.t("sem_bench_detail_in"), "muted")
+                detail_txt.insert("end", (c.get("in") or "") + "\n")
+                detail_txt.insert("end", "  " + i18n.t("sem_bench_detail_out"), "muted")
+                detail_txt.insert("end", (c.get("out") or "-") + "\n\n", "" if ok_flag else "diff")
+            detail_txt.config(state="disabled")
+
+        def _select_row(iid):
+            if tree is not None and iid in row_map:
+                tree.selection_set(iid)
+                tree.focus(iid)
+                _render_detail(row_map[iid])
+
+        if tree is not None:
+            def _on_select(_ev=None):
+                sel = tree.selection()
+                if sel and sel[0] in row_map:
+                    _render_detail(row_map[sel[0]])
+            tree.bind("<<TreeviewSelect>>", _on_select)
+            default_iid = None
+            target_name = result.get("reco_fast") or result.get("reco_accurate") or ""
+            for iid, r in row_map.items():
+                if target_name and r.get("name") == target_name:
+                    default_iid = iid
+                    break
+            if default_iid is None and row_map:
+                default_iid = next(iter(row_map))
+            if default_iid is not None:
+                _select_row(default_iid)
+
+        top._result_state = {
+            "tree": tree,
+            "detail_text": detail_txt,
+            "switch_btn": switch_btn,
+            "rows": rows,
+            "row_map": row_map,
+            "select_row": _select_row,
+            "switch_selected": _switch_selected,
+            "close": _close,
+        }
+        top.update_idletasks()
+        sw, sh = top.winfo_screenwidth(), top.winfo_screenheight()
+        ww = max(780, top.winfo_reqwidth())
+        wh = max(560, top.winfo_reqheight())
+        top.geometry("%dx%d+%d+%d" % (min(ww, sw - 40), min(wh, sh - 80), max(20, (sw - ww) // 2), max(30, (sh - wh) // 3)))
+
     def _confirm_quit(self):
         """退出二次确认（tray_kit.confirm_quit_dialog）。
 
@@ -3307,6 +3938,144 @@ class Controller:
             tray.refresh()
         if getattr(self, "notify", None):
             self.notify(i18n.t("notify_models_refreshed") % len(models))
+
+    def _open_folder_safe(self, path_str):
+        try:
+            p = Path(path_str)
+            p.mkdir(parents=True, exist_ok=True)
+            try:
+                os.startfile(str(p))
+            except Exception:
+                subprocess.Popen(["explorer.exe", str(p)])
+        except Exception as exc:
+            log("open folder failed (%s): %s" % (path_str, exc))
+            if getattr(self, "notify", None):
+                self.notify(str(exc))
+
+    def _open_asr_dir(self):
+        self._open_folder_safe(self._active_models_dir())
+
+    def _open_llm_dir(self):
+        self._open_folder_safe(self._llm_models_dir())
+
+    def _refresh_llm_models(self):
+        semantic_mod.invalidate_llm_models_cache()
+        models = semantic_mod.list_llm_models_cached(str(getattr(pipeline, "BASE_DIR", RUN_DIR)))
+        tray = getattr(self, "tray", None)
+        if tray is not None and hasattr(tray, "refresh"):
+            tray.refresh()
+        if getattr(self, "notify", None):
+            self.notify(i18n.t("notify_llm_models_refreshed") % len(models))
+
+    def _select_llm_model(self, chosen_file, auto_enable=False):
+        if not chosen_file:
+            return False
+        if self._is_dictation_busy():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_recording"))
+            return False
+        if getattr(self, "_model_switching", False):
+            if self.notify:
+                self.notify(i18n.t("notify_model_switching_busy"))
+            return False
+        if self._bench_running:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_benchmark"))
+            return False
+        if not semantic_mod._is_valid_gguf_file(chosen_file):
+            if self.notify:
+                self.notify(i18n.t("notify_llm_invalid_file") % chosen_file)
+            return False
+
+        norm_file = os.path.normpath(os.path.abspath(str(chosen_file)))
+        stem = Path(norm_file).stem
+        base_dir = str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+        want_active = bool(getattr(pipeline, "SEMANTIC_POLISH", False)) or bool(auto_enable)
+
+        if want_active:
+            assets = semantic_mod.find_llm_assets(
+                base_dir,
+                server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
+                model_path=norm_file,
+            )
+            if not assets["ok"]:
+                if self.notify:
+                    self.notify(
+                        i18n.t("notify_semantic_missing_assets")
+                        % (assets["llm_dir"], ", ".join(assets["missing"]))
+                    )
+                return False
+
+        # 位于程序目录内部时保存便携相对路径，移动绿色目录不丢模型指向（双边 resolve 消弭 Windows 8.3 短名差异）
+        try:
+            rel_candidate = Path(norm_file).resolve().relative_to(Path(base_dir).resolve())
+            saved_model_path = rel_candidate.as_posix()
+        except ValueError:
+            saved_model_path = norm_file
+
+        patch = {"semantic_model_path": saved_model_path}
+        if auto_enable:
+            patch["semantic_polish"] = True
+        try:
+            save_config_dict(patch)
+            load_config()
+        except Exception as exc:
+            log("save semantic_model_path failed: %s" % exc)
+            if self.notify:
+                self.notify(i18n.t("notify_semantic_failed") % exc)
+            return False
+
+        semantic_mod.invalidate_llm_models_cache()
+        tray = getattr(self, "tray", None)
+        if tray is not None and hasattr(tray, "refresh"):
+            tray.refresh()
+
+        if not want_active:
+            # 语义整理当前处于关闭态：只记住选定模型并提示，不擅自拉起 500MB+ 子进程
+            if self.notify:
+                self.notify(i18n.t("notify_llm_selected_off") % stem)
+            return True
+
+        self.shutdown_semantic()
+        gen = self._semantic_gen
+        self.polisher = self._build_polisher(gen)
+        if self.notify:
+            self.notify(i18n.t("notify_llm_switching") % stem)
+        self.polisher.start_warmup(
+            on_ready=lambda g=gen: self.ui_q.put(("semantic_ready", g)),
+            on_fail=lambda err, g=gen: self.ui_q.put(("semantic_degraded", g, err)),
+        )
+        return True
+
+    def _choose_llm_model(self):
+        if self._is_dictation_busy():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_recording"))
+            return
+        if getattr(self, "_model_switching", False):
+            if self.notify:
+                self.notify(i18n.t("notify_model_switching_busy"))
+            return
+        if self._bench_running:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_benchmark"))
+            return
+        if getattr(self, "_choose_llm_open", False):
+            return
+        self._choose_llm_open = True
+        try:
+            llm_dir = self._llm_models_dir()
+            initial = llm_dir if os.path.isdir(llm_dir) else str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+            chosen = filedialog.askopenfilename(
+                title=i18n.t("menu_choose_llm_model_title"),
+                initialdir=initial,
+                filetypes=[("GGUF Model", "*.gguf"), ("All Files", "*.*")],
+            )
+            if not chosen:
+                return
+            self._select_llm_model(chosen, auto_enable=False)
+        finally:
+            self._choose_llm_open = False
 
     def _edit_hotwords(self):
         try:

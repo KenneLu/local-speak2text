@@ -21,6 +21,7 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -62,7 +63,131 @@ DEFAULT_FINISH_TIMEOUT = 3.5
 MAX_CONSECUTIVE_FAILURES = 3
 
 
-# ---------- 资产发现 ----------
+# ---------- 资产发现与多 GGUF 扫描缓存 ----------
+
+_SHARD_GGUF_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+_LLM_CACHE_LOCK = threading.Lock()
+_LLM_MODELS_CACHE = {}
+_SERVER_CAP_CACHE = {}
+
+
+def _is_valid_gguf_file(p):
+    """校验是否为可加载的主 GGUF 权重文件（排除 mmproj、临时文件、0 字节与多卷从分片）。"""
+    try:
+        path = Path(p)
+        if not path.is_file():
+            return False
+        name_low = path.name.lower()
+        if not name_low.endswith(".gguf"):
+            return False
+        if name_low.startswith("mmproj") or name_low.endswith((".tmp", ".part")):
+            return False
+        m_shard = _SHARD_GGUF_RE.search(path.name)
+        if m_shard and m_shard.group(1) != "00001":
+            return False
+        if path.stat().st_size <= 0:
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _llm_dir_fingerprint(llm_dir):
+    """两级 mtime_ns + size 指纹，避免托盘 1.5s 签名轮询高频全树扫盘，同时捕捉子目录变动。"""
+    p = Path(llm_dir)
+    if not p.is_dir():
+        return (False, 0, ())
+    try:
+        root_mt = p.stat().st_mtime_ns
+        entries = []
+        with os.scandir(p) as it:
+            for de in sorted(it, key=lambda x: x.name.lower()):
+                try:
+                    st = de.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if de.is_dir(follow_symlinks=False):
+                    sub_entries = []
+                    try:
+                        with os.scandir(de.path) as sub_it:
+                            for sde in sorted(sub_it, key=lambda x: x.name.lower()):
+                                try:
+                                    sst = sde.stat(follow_symlinks=False)
+                                    sub_entries.append((sde.name, sst.st_mtime_ns, sst.st_size))
+                                except OSError:
+                                    continue
+                    except OSError:
+                        pass
+                    entries.append(("d", de.name, st.st_mtime_ns, tuple(sub_entries)))
+                else:
+                    entries.append(("f", de.name, st.st_mtime_ns, st.st_size))
+        return (True, root_mt, tuple(entries))
+    except OSError:
+        return (False, 0, ())
+
+
+def list_llm_models(base_dir):
+    """枚举 `<base_dir>/llm-modules` 下所有有效主 `.gguf` 文件，返回 `[(display_name, full_path, size_mb), ...]`。"""
+    llm_dir = Path(base_dir) / "llm-modules"
+    if not llm_dir.is_dir():
+        return []
+    raw_items = []
+    seen = set()
+    try:
+        candidates = sorted(llm_dir.rglob("*.gguf"), key=lambda x: str(x).lower())
+    except OSError:
+        return []
+    for p in candidates:
+        if not _is_valid_gguf_file(p):
+            continue
+        try:
+            norm = os.path.normcase(os.path.abspath(str(p)))
+            if norm in seen:
+                continue
+            seen.add(norm)
+            size_mb = round(p.stat().st_size / (1024.0 * 1024.0), 1)
+            raw_items.append((p, str(p), size_mb))
+        except OSError:
+            continue
+    # 同名文件位于不同子目录时附加相对父目录名消歧，防止菜单与推荐名冲突
+    stem_counts = {}
+    for p, _full, _mb in raw_items:
+        k = p.stem.lower()
+        stem_counts[k] = stem_counts.get(k, 0) + 1
+    found = []
+    for p, full_s, size_mb in raw_items:
+        if stem_counts.get(p.stem.lower(), 0) > 1 and p.parent != llm_dir:
+            try:
+                rel_parent = p.parent.relative_to(llm_dir).as_posix()
+                disp = "%s/%s" % (rel_parent, p.stem)
+            except ValueError:
+                disp = p.stem
+        else:
+            disp = p.stem
+        found.append((disp, full_s, size_mb))
+    found.sort(key=lambda item: (item[0].lower(), item[1].lower()))
+    return found
+
+
+def list_llm_models_cached(base_dir):
+    """带两级 mtime_ns 缓存的 GGUF 列表查询（供托盘高频签名检查与子菜单复用）。"""
+    key = os.path.normcase(os.path.abspath(str(base_dir or "")))
+    llm_dir = Path(base_dir) / "llm-modules"
+    fp = _llm_dir_fingerprint(llm_dir)
+    with _LLM_CACHE_LOCK:
+        hit = _LLM_MODELS_CACHE.get(key)
+        if hit is not None and hit[0] == fp:
+            return list(hit[1])
+    items = list_llm_models(base_dir)
+    with _LLM_CACHE_LOCK:
+        _LLM_MODELS_CACHE[key] = (fp, tuple(items))
+    return items
+
+
+def invalidate_llm_models_cache():
+    with _LLM_CACHE_LOCK:
+        _LLM_MODELS_CACHE.clear()
+
 
 def find_llm_assets(base_dir, server_path="", model_path=""):
     """查找并校验 `llama-server.exe` 与 `.gguf` 权重文件。"""
@@ -86,19 +211,19 @@ def find_llm_assets(base_dir, server_path="", model_path=""):
                 resolved_server = str(hits[0])
 
     resolved_model = ""
+    configured_missing = False
     if model_path:
         p = Path(model_path)
         if not p.is_absolute():
             p = (base / p).resolve()
-        if p.is_file() and p.suffix.lower() == ".gguf":
+        if _is_valid_gguf_file(p):
             resolved_model = str(p)
+        else:
+            configured_missing = True
     if not resolved_model and llm_dir.is_dir():
-        ggufs = [
-            p for p in sorted(llm_dir.rglob("*.gguf"))
-            if p.is_file() and not p.name.lower().startswith("mmproj")
-        ]
-        if ggufs:
-            resolved_model = str(ggufs[0])
+        models = list_llm_models(base_dir)
+        if models:
+            resolved_model = models[0][1]
 
     missing = []
     if not resolved_server:
@@ -111,7 +236,20 @@ def find_llm_assets(base_dir, server_path="", model_path=""):
         "server": resolved_server,
         "model": resolved_model,
         "missing": missing,
+        "configured_missing": configured_missing,
     }
+
+
+def resolve_active_llm_model(base_dir, configured_path=""):
+    """返回当前实际生效的 `.gguf` 绝对路径（全程复用两级缓存，避免托盘 1.5s 轮询全树扫盘）。"""
+    if configured_path:
+        p = Path(configured_path)
+        if not p.is_absolute():
+            p = (Path(base_dir) / p).resolve()
+        if _is_valid_gguf_file(p):
+            return str(p)
+    models = list_llm_models_cached(base_dir)
+    return models[0][1] if models else ""
 
 
 # ---------- Win32 Job Object（主进程退出/崩溃时内核原子回收 llama-server） ----------
@@ -305,22 +443,293 @@ def _find_free_port():
         return int(s.getsockname()[1])
 
 
-def _detect_reasoning_flags(server_exe):
+def detect_server_capabilities(server_exe):
+    """探测 llama-server CLI 支持的禁用思考旗标与 `-ngl all` 能力（按路径+mtime 缓存）。"""
+    exe_str = str(server_exe or "")
+    cache_key = None
+    try:
+        st = os.stat(exe_str)
+        cache_key = (os.path.normcase(os.path.abspath(exe_str)), st.st_mtime_ns, st.st_size)
+        with _LLM_CACHE_LOCK:
+            cached = _SERVER_CAP_CACHE.get(cache_key)
+            if cached is not None:
+                return {"reasoning_flags": list(cached["reasoning_flags"]), "ngl_all": cached["ngl_all"]}
+    except OSError:
+        pass
+
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
-            [str(server_exe), "--help"],
+            [exe_str, "--help"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=10, creationflags=creationflags,
         )
         help_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
     except Exception:
         help_txt = ""
+
+    rflags = []
     if "--reasoning-budget" in help_txt:
-        return ["--reasoning-budget", "0"]
-    if "--reasoning " in help_txt or "--reasoning\n" in help_txt:
-        return ["--reasoning", "off"]
-    return []
+        rflags = ["--reasoning-budget", "0"]
+    elif "--reasoning " in help_txt or "--reasoning\n" in help_txt:
+        rflags = ["--reasoning", "off"]
+
+    # 新版 llama-server `-ngl` 接受 `N / auto / all`，负值统一映射为 `all`（旧版回落 `999`）
+    ngl_all = "all" if re.search(r"-ngl[\s\S]{0,160}\ball\b", help_txt, re.IGNORECASE) else "999"
+    res = {"reasoning_flags": rflags, "ngl_all": ngl_all}
+    if cache_key is not None:
+        with _LLM_CACHE_LOCK:
+            _SERVER_CAP_CACHE[cache_key] = {"reasoning_flags": tuple(rflags), "ngl_all": ngl_all}
+    return res
+
+
+def _detect_reasoning_flags(server_exe):
+    return detect_server_capabilities(server_exe)["reasoning_flags"]
+
+
+def format_ngl_arg(n_gpu_layers, server_exe=""):
+    """将配置的 `semantic_n_gpu_layers`（-1..999）安全映射为 llama-server `-ngl` 参数值。"""
+    try:
+        n = int(n_gpu_layers)
+    except (TypeError, ValueError):
+        n = 0
+    if n < 0:
+        if server_exe:
+            return detect_server_capabilities(server_exe)["ngl_all"]
+        return "all"
+    return str(min(999, n))
+
+
+class SSECancelledError(RuntimeError):
+    """流式 SSE 请求被取消（用于区分用户主动打断与服务端故障）。"""
+
+
+def abort_socket_only(sock):
+    """仅做无锁底层 socket.shutdown（严禁跨线程调用 BufferedReader/HTTPResponse.close）。"""
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except Exception:
+        pass
+
+
+def _recv_with_cancel(sock, deadline, cancel_check=None):
+    """基于 select.select(0.1s) + 原始 sock.recv(4096) 的可中断读取，规避 BufferedReader 跨线程死锁与 SocketIO 超时毒化。"""
+    while True:
+        if cancel_check is not None and cancel_check():
+            raise SSECancelledError("cancelled")
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("SSE request timed out")
+        try:
+            ready, _, _ = select.select([sock], [], [], min(0.1, rem))
+        except (OSError, ValueError):
+            if cancel_check is not None and cancel_check():
+                raise SSECancelledError("cancelled")
+            raise
+        if ready:
+            try:
+                return sock.recv(4096)
+            except OSError:
+                if cancel_check is not None and cancel_check():
+                    raise SSECancelledError("cancelled")
+                raise
+
+
+def stream_chat_sse(
+    host,
+    port,
+    api_key,
+    payload,
+    timeout=20.0,
+    cancel_check=None,
+    sock_holder=None,
+    holder_lock=None,
+):
+    """纯原始 socket + select 的 OpenAI 兼容 SSE 流式请求器（支持 chunked 与非 chunked，取消 <= 0.1s）。
+
+    返回 `(content_text, reasoning_text, elapsed_s, timings_dict)`；若 `cancel_check()` 触发则抛 `SSECancelledError`。
+    """
+    if cancel_check is not None and cancel_check():
+        raise SSECancelledError("cancelled")
+
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req_lines = [
+        "POST /v1/chat/completions HTTP/1.1",
+        "Host: %s:%d" % (host, int(port)),
+        "Content-Type: application/json",
+        "Accept: text/event-stream",
+        "Connection: close",
+        "Content-Length: %d" % len(body),
+    ]
+    if api_key:
+        req_lines.append("Authorization: Bearer " + str(api_key))
+    req_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("utf-8") + body
+
+    t0 = time.perf_counter()
+    deadline = t0 + max(0.1, float(timeout))
+    sock = socket.create_connection((host, int(port)), timeout=min(5.0, max(0.2, float(timeout))))
+    try:
+        if holder_lock is not None and sock_holder is not None:
+            with holder_lock:
+                if cancel_check is not None and cancel_check():
+                    raise SSECancelledError("cancelled")
+                sock_holder["sock"] = sock
+        elif cancel_check is not None and cancel_check():
+            raise SSECancelledError("cancelled")
+
+        sock.settimeout(min(5.0, max(0.2, deadline - time.monotonic())))
+        sock.sendall(req_bytes)
+
+        # 1. 读取 HTTP 响应头
+        hdr_buf = bytearray()
+        hdr_end = -1
+        while True:
+            chunk = _recv_with_cancel(sock, deadline, cancel_check=cancel_check)
+            if not chunk:
+                raise RuntimeError("unexpected EOF before HTTP response headers")
+            hdr_buf.extend(chunk)
+            hdr_end = hdr_buf.find(b"\r\n\r\n")
+            if hdr_end != -1:
+                break
+            if len(hdr_buf) > 65536:
+                raise RuntimeError("HTTP response headers too large")
+
+        raw_hdr = bytes(hdr_buf[:hdr_end]).decode("iso-8859-1", errors="replace")
+        rest = bytes(hdr_buf[hdr_end + 4:])
+        hdr_lines = raw_hdr.split("\r\n")
+        status_parts = hdr_lines[0].split(" ", 2)
+        status_code = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
+        headers = {}
+        for hl in hdr_lines[1:]:
+            if ":" in hl:
+                k, v = hl.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        if status_code != 200:
+            err_body = rest
+            if not err_body:
+                try:
+                    err_body = _recv_with_cancel(sock, min(deadline, time.monotonic() + 0.5), cancel_check=cancel_check)
+                except Exception:
+                    err_body = b""
+            raise RuntimeError("HTTP %d: %s" % (status_code, err_body[:256].decode("utf-8", errors="replace")))
+
+        is_chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+        content_len = None
+        if not is_chunked and "content-length" in headers:
+            try:
+                content_len = int(headers["content-length"])
+            except ValueError:
+                content_len = None
+
+        chunks = []
+        rchunks = []
+        timings = {}
+        line_buf = bytearray()
+        stream_done = False
+
+        def _feed_sse(data_bytes):
+            nonlocal stream_done, timings
+            if not data_bytes:
+                return False
+            line_buf.extend(data_bytes)
+            while True:
+                nl = line_buf.find(b"\n")
+                if nl == -1:
+                    break
+                raw_line = bytes(line_buf[:nl])
+                del line_buf[:nl + 1]
+                s = raw_line.decode("utf-8", errors="replace").strip()
+                if not s or not s.startswith("data:"):
+                    continue
+                data_str = s[5:].strip()
+                if data_str == "[DONE]":
+                    stream_done = True
+                    return True
+                try:
+                    obj = json.loads(data_str)
+                except Exception:
+                    continue
+                if isinstance(obj.get("timings"), dict):
+                    timings = obj["timings"]
+                choices = obj.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    c = delta.get("content")
+                    if c:
+                        chunks.append(c)
+                    rc = delta.get("reasoning_content") or delta.get("reasoning")
+                    if rc:
+                        rchunks.append(rc)
+            return stream_done
+
+        if is_chunked:
+            cbuf = bytearray(rest)
+            cstate = "size"   # size | data | crlf | eof
+            crem = 0
+            while not stream_done and cstate != "eof":
+                progressed = False
+                if cstate == "size":
+                    idx = cbuf.find(b"\r\n")
+                    if idx != -1:
+                        size_tok = bytes(cbuf[:idx]).split(b";", 1)[0].strip()
+                        del cbuf[:idx + 2]
+                        crem = int(size_tok, 16) if size_tok else 0
+                        cstate = "eof" if crem == 0 else "data"
+                        progressed = True
+                elif cstate == "data":
+                    if cbuf:
+                        take = min(crem, len(cbuf))
+                        part = bytes(cbuf[:take])
+                        del cbuf[:take]
+                        crem -= take
+                        if _feed_sse(part):
+                            break
+                        if crem == 0:
+                            cstate = "crlf"
+                        progressed = True
+                elif cstate == "crlf":
+                    if len(cbuf) >= 2:
+                        del cbuf[:2]
+                        cstate = "size"
+                        progressed = True
+                if progressed:
+                    continue
+                more = _recv_with_cancel(sock, deadline, cancel_check=cancel_check)
+                if not more:
+                    break
+                cbuf.extend(more)
+        else:
+            body_read = len(rest)
+            if rest and _feed_sse(rest):
+                pass
+            else:
+                while not stream_done:
+                    if content_len is not None and body_read >= content_len:
+                        break
+                    more = _recv_with_cancel(sock, deadline, cancel_check=cancel_check)
+                    if not more:
+                        break
+                    body_read += len(more)
+                    if _feed_sse(more):
+                        break
+
+        if line_buf and not stream_done:
+            _feed_sse(b"\n")
+        dt = time.perf_counter() - t0
+        return "".join(chunks), "".join(rchunks), dt, timings
+    finally:
+        if holder_lock is not None and sock_holder is not None:
+            with holder_lock:
+                if sock_holder.get("sock") is sock:
+                    sock_holder["sock"] = None
+        abort_socket_only(sock)
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 # ---------- 托管独立 llama-server 子进程 ----------
@@ -328,10 +737,17 @@ def _detect_reasoning_flags(server_exe):
 class LlamaServerProcess:
     """仅回环 127.0.0.1 监听的托管 llama-server 子进程（环境变量传密钥 + Job Object 回收）。"""
 
-    def __init__(self, server_exe, model_path, threads=8, log=None):
+    def __init__(self, server_exe, model_path, threads=8, n_gpu_layers=0, log_path=None, log=None):
         self.server_exe = str(server_exe)
         self.model_path = str(model_path)
         self.threads = max(1, int(threads))
+        try:
+            self.n_gpu_layers = max(-1, min(999, int(n_gpu_layers)))
+        except (TypeError, ValueError):
+            self.n_gpu_layers = 0
+        self.effective_n_gpu_layers = self.n_gpu_layers
+        self.custom_log_path = Path(log_path) if log_path else None
+        self.last_exit_code = None
         self._log = log or (lambda *_a: None)
         self.port = 0
         self.api_key = ""
@@ -345,23 +761,39 @@ class LlamaServerProcess:
             return self._proc is not None and self._proc.poll() is None
 
     def start(self, stop_event=None, health_timeout=45.0):
-        """启动子进程并探活 `/health`；遇端口竞态最多自动重试 3 次。"""
+        """启动子进程并探活 `/health`；支持 GPU 卸载失败自动回落纯 CPU 及端口竞态重试。"""
         self.stop()
-        rflags = _detect_reasoning_flags(self.server_exe)
+        if stop_event is not None and stop_event.is_set():
+            return False
+        caps = detect_server_capabilities(self.server_exe)
+        rflags = caps["reasoning_flags"]
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        log_dir = Path(LOG_DIR)
-        try:
-            log_dir.mkdir(parents=True, exist_ok=True)
-            log_path = log_dir / "llama-server.log"
-        except OSError:
-            log_path = None
+        if self.custom_log_path is not None:
+            log_path = self.custom_log_path
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                log_path = None
+        else:
+            log_dir = Path(LOG_DIR)
+            try:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                log_path = log_dir / "llama-server.log"
+            except OSError:
+                log_path = None
 
+        cur_ngl = self.n_gpu_layers
+        self.effective_n_gpu_layers = cur_ngl
+        self.last_exit_code = None
         last_err = "unknown"
+        gpu_fell_back = False
+
         for attempt in range(3):
             if stop_event is not None and stop_event.is_set():
                 return False
             port = _find_free_port()
             api_key = secrets.token_hex(32)
+            ngl_arg = caps["ngl_all"] if cur_ngl < 0 else str(cur_ngl)
             cmd = [
                 self.server_exe,
                 "-m", self.model_path,
@@ -370,7 +802,7 @@ class LlamaServerProcess:
                 "-t", str(self.threads),
                 "-c", "2048",
                 "--parallel", "1",
-                "-ngl", "0",
+                "-ngl", ngl_arg,
                 *rflags,
             ]
             env = os.environ.copy()
@@ -407,16 +839,34 @@ class LlamaServerProcess:
                 continue
 
             if self._wait_health(port, proc, stop_event=stop_event, timeout=health_timeout):
-                self._log("llama-server ready on 127.0.0.1:%d (model=%s)" % (port, os.path.basename(self.model_path)))
+                self.effective_n_gpu_layers = cur_ngl
+                self._log(
+                    "llama-server ready on 127.0.0.1:%d (model=%s, ngl=%s)"
+                    % (port, os.path.basename(self.model_path), ngl_arg)
+                )
                 return True
 
             rc = proc.poll()
-            last_err = "health timeout (rc=%r)" % (rc,)
+            self.last_exit_code = rc
+            last_err = "health timeout (rc=%r, ngl=%s)" % (rc, ngl_arg)
             self.stop()
             if stop_event is not None and stop_event.is_set():
                 return False
 
-        self._log("llama-server failed after 3 attempts: %s" % last_err)
+            # 若启用了 GPU 卸载且进程异常秒退，直接降级至纯 CPU (-ngl 0) 重试一次，避免盲重试 GPU OOM
+            if cur_ngl != 0 and not gpu_fell_back and rc is not None:
+                self._log(
+                    "llama-server GPU offload exited (rc=%r, ngl=%s); falling back to CPU (-ngl 0)"
+                    % (rc, ngl_arg)
+                )
+                cur_ngl = 0
+                gpu_fell_back = True
+                continue
+            # 纯 CPU 下模型损坏/缺 DLL 导致确定性非零退出时不再无意义重跑 3 次
+            if cur_ngl == 0 and rc is not None and attempt >= 1:
+                break
+
+        self._log("llama-server failed: %s" % last_err)
         return False
 
     def _wait_health(self, port, proc, stop_event=None, timeout=45.0):
@@ -442,7 +892,11 @@ class LlamaServerProcess:
                         conn.close()
                     except Exception:
                         pass
-            time.sleep(0.15)
+            if stop_event is not None:
+                if stop_event.wait(0.1):
+                    return False
+            else:
+                time.sleep(0.1)
         return False
 
     def stop(self):
@@ -489,6 +943,7 @@ class SemanticPolisher:
         server_path="",
         model_path="",
         threads=8,
+        n_gpu_layers=0,
         seg_timeout=DEFAULT_SEG_TIMEOUT,
         finish_timeout=DEFAULT_FINISH_TIMEOUT,
         hotwords=None,
@@ -501,6 +956,11 @@ class SemanticPolisher:
         self.server_path = str(server_path)
         self.model_path = str(model_path)
         self.threads = max(1, int(threads))
+        try:
+            self.n_gpu_layers = max(-1, min(999, int(n_gpu_layers)))
+        except (TypeError, ValueError):
+            self.n_gpu_layers = 0
+        self.active_model_path = ""
         self.seg_timeout = max(0.5, float(seg_timeout))
         self.finish_timeout = max(0.3, float(finish_timeout))
         self._on_result = on_result
@@ -519,7 +979,7 @@ class SemanticPolisher:
 
         self._req_q = queue.Queue()
         self._worker = None
-        self._active_conn = None
+        self._sock_holder = {"sock": None}
         self._active_sid = None
         self._cancelled_sids = set()
         self._timed_out_sids = set()
@@ -578,8 +1038,13 @@ class SemanticPolisher:
             self._warming = True
             self._degraded = False
             self._consecutive_failures = 0
+            self.active_model_path = assets["model"]
             srv = LlamaServerProcess(
-                assets["server"], assets["model"], threads=self.threads, log=self._log
+                assets["server"],
+                assets["model"],
+                threads=self.threads,
+                n_gpu_layers=self.n_gpu_layers,
+                log=self._log,
             )
             self._server = srv
 
@@ -642,27 +1107,14 @@ class SemanticPolisher:
             return bool(self._pending_by_sid.get(sid))
 
     def abort_active_request(self, sid=None):
-        """毫秒级打断正在阻塞读取 SSE 的底层 socket。"""
+        """毫秒级打断正在读取 SSE 的底层原始 socket（绝不跨线程调用 BufferedReader.close）。"""
         with self._lock:
             if sid is not None and self._active_sid != sid:
                 return False
-            conn = self._active_conn
-        if conn is None:
+            sock = self._sock_holder.get("sock")
+        if sock is None:
             return False
-        sock = getattr(conn, "sock", None)
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-            try:
-                sock.close()
-            except Exception:
-                pass
-        try:
-            conn.close()
-        except Exception:
-            pass
+        abort_socket_only(sock)
         return True
 
     def cancel_session(self, sid):
@@ -739,67 +1191,32 @@ class SemanticPolisher:
         with self._lock:
             if self._is_sid_aborted_locked(sid):
                 return "", "", 0.0, None
+            self._active_sid = sid
         payload = build_chat_payload(system_msg, raw_text)
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + str(api_key or ""),
-        }
-        conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
-        chunks = []
-        reasoning_chunks = []
-        cache_n = None
-        t0 = time.perf_counter()
-        try:
-            # 显式先建立底层 socket 再锁内复核取消态，杜绝建连前窗口向单槽服务端发幽灵 POST
-            conn.connect()
+
+        def _is_aborted():
             with self._lock:
-                if self._is_sid_aborted_locked(sid):
-                    return "", "", 0.0, None
-                self._active_conn = conn
-                self._active_sid = sid
-            conn.request("POST", "/v1/chat/completions", body=body, headers=headers)
-            resp = conn.getresponse()
-            if resp.status != 200:
-                err_body = resp.read(256).decode("utf-8", errors="replace")
-                raise RuntimeError("HTTP %d: %s" % (resp.status, err_body))
-            while True:
-                if self._stop.is_set() or (sid is not None and (sid in self._cancelled_sids or sid in self._timed_out_sids)):
-                    break
-                raw_line = resp.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    obj = json.loads(data_str)
-                except Exception:
-                    continue
-                if isinstance(obj.get("timings"), dict) and "cache_n" in obj["timings"]:
-                    cache_n = obj["timings"]["cache_n"]
-                choices = obj.get("choices") or []
-                if choices:
-                    delta = choices[0].get("delta") or {}
-                    if delta.get("content"):
-                        chunks.append(delta["content"])
-                    reas = delta.get("reasoning_content") or delta.get("reasoning")
-                    if reas:
-                        reasoning_chunks.append(reas)
+                return self._is_sid_aborted_locked(sid)
+
+        try:
+            out, reas, dt, timings = stream_chat_sse(
+                host,
+                port,
+                api_key,
+                payload,
+                timeout=timeout,
+                cancel_check=_is_aborted,
+                sock_holder=self._sock_holder,
+                holder_lock=self._lock,
+            )
+            cache_n = timings.get("cache_n") if isinstance(timings, dict) else None
+            return out, reas, dt, cache_n
+        except SSECancelledError:
+            return "", "", 0.0, None
         finally:
             with self._lock:
-                if self._active_conn is conn:
-                    self._active_conn = None
+                if self._active_sid == sid:
                     self._active_sid = None
-            try:
-                conn.close()
-            except Exception:
-                pass
-        dt = time.perf_counter() - t0
-        return "".join(chunks), "".join(reasoning_chunks), dt, cache_n
 
     def _record_failure(self, reason):
         trigger_degrade = False

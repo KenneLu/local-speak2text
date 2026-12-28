@@ -65,6 +65,7 @@ SEMANTIC_POLISH = False
 SEMANTIC_SERVER_PATH = ""
 SEMANTIC_MODEL_PATH = ""
 SEMANTIC_THREADS = 8
+SEMANTIC_N_GPU_LAYERS = 0
 SEMANTIC_SEG_TIMEOUT = 4.0
 SEMANTIC_FINISH_TIMEOUT = 3.5
 
@@ -329,7 +330,7 @@ def load_config(log=None):
     global MIN_SPEECH_SECONDS, VAD_ONSET_PADDING_SECONDS, MAX_SEGMENT_SECONDS
     global SILENCE_END, ASR_LANGUAGE, PUNCT_MODEL_DIR
     global SEMANTIC_POLISH, SEMANTIC_SERVER_PATH, SEMANTIC_MODEL_PATH
-    global SEMANTIC_THREADS, SEMANTIC_SEG_TIMEOUT, SEMANTIC_FINISH_TIMEOUT
+    global SEMANTIC_THREADS, SEMANTIC_N_GPU_LAYERS, SEMANTIC_SEG_TIMEOUT, SEMANTIC_FINISH_TIMEOUT
 
     warn = log or perf_log
     cfg = {}
@@ -372,6 +373,7 @@ def load_config(log=None):
     SEMANTIC_SERVER_PATH = _cfg_str(cfg, "semantic_server_path", "", warn)
     SEMANTIC_MODEL_PATH = _cfg_str(cfg, "semantic_model_path", "", warn)
     SEMANTIC_THREADS = _cfg_int(cfg, "semantic_threads", min(NUM_THREADS_CFG, 8), 1, 32, warn)
+    SEMANTIC_N_GPU_LAYERS = _cfg_int(cfg, "semantic_n_gpu_layers", 0, -1, 999, warn)
     SEMANTIC_SEG_TIMEOUT = _cfg_float(cfg, "semantic_seg_timeout_seconds", 4.0, 1.0, 15.0, warn)
     SEMANTIC_FINISH_TIMEOUT = _cfg_float(cfg, "semantic_finish_timeout_seconds", 3.5, 0.5, 15.0, warn)
 
