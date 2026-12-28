@@ -38,7 +38,10 @@ from template.update_helper import (check_update, download_and_prepare,
                                    launch_pending_cmd, pending_cmd,
                                    pop_failed_update_note,
                                    sweep_stale_update_dirs, update_ready)
+import bench_cache
+import bench_center
 import bench_suite
+import combo_bench
 import hotkeys
 from keyboard_hook import KeyboardHook
 import semantic as semantic_mod
@@ -439,13 +442,18 @@ class Tray:
         models = pipeline.list_models_cached(self._models_dir())
         cur_dir = getattr(pipeline, "MODEL_DIR", "") or ""
         cur_norm = os.path.normcase(os.path.abspath(cur_dir)) if cur_dir else ""
+        cur_asr_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh")
+        cur_ui_lang = i18n.current_lang()
         items = []
         listed_norms = set()
         if models:
             for name, full_path, mtype in models:
                 norm_p = os.path.normcase(os.path.abspath(full_path))
                 listed_norms.add(norm_p)
+                badge = bench_cache.get_tray_asr_badge(name, mtype, asr_language=cur_asr_lang, lang=cur_ui_lang)
                 label = "%s [%s]" % (name, pipeline.format_model_type(mtype))
+                if badge:
+                    label = "%s · %s" % (label, badge)
                 items.append(
                     pystray.MenuItem(
                         label,
@@ -458,7 +466,11 @@ class Tray:
         if cur_norm and cur_norm not in listed_norms and os.path.isdir(cur_dir):
             ext_type = pipeline._detect_model_type(cur_dir)
             if ext_type in pipeline.MODEL_REQUIREMENTS:
-                ext_label = "%s [%s]" % (os.path.basename(os.path.normpath(cur_dir)), pipeline.format_model_type(ext_type))
+                ext_name = os.path.basename(os.path.normpath(cur_dir))
+                ext_badge = bench_cache.get_tray_asr_badge(ext_name, ext_type, asr_language=cur_asr_lang, lang=cur_ui_lang)
+                ext_label = "%s [%s]" % (ext_name, pipeline.format_model_type(ext_type))
+                if ext_badge:
+                    ext_label = "%s · %s" % (ext_label, ext_badge)
                 items.insert(
                     0,
                     pystray.MenuItem(
@@ -471,7 +483,6 @@ class Tray:
         if not items:
             items.append(pystray.MenuItem(i18n.t("menu_models_empty"), None, enabled=False))
         items.append(pystray.Menu.SEPARATOR)
-        cur_asr_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh")
         asr_lang_title = i18n.t("menu_asr_lang_submenu") % self._format_asr_lang_short(cur_asr_lang)
         items.append(pystray.MenuItem(asr_lang_title, self._build_asr_lang_submenu()))
         items.append(pystray.Menu.SEPARATOR)
@@ -479,8 +490,9 @@ class Tray:
         items.append(pystray.MenuItem(i18n.t("menu_choose_model"), self._choose_model))
         items.append(pystray.MenuItem(i18n.t("menu_open_asr_dir"), self._open_asr_dir))
         items.append(pystray.Menu.SEPARATOR)
-        items.append(pystray.MenuItem(i18n.t("menu_benchmark"), self._start_benchmark))
-        items.append(pystray.MenuItem(i18n.t("menu_custom_voice_record"), self._open_custom_voice_dialog))
+        items.append(pystray.MenuItem(i18n.t("menu_benchmark"), self._open_bench_center_asr))
+        items.append(pystray.MenuItem(i18n.t("menu_custom_voice_record"), self._open_bench_center_voice))
+        items.append(pystray.MenuItem(i18n.t("menu_combo_benchmark"), self._open_bench_center_combo))
         return pystray.Menu(*items)
 
     @staticmethod
@@ -545,9 +557,11 @@ class Tray:
         for stem, full_path, size_mb in models:
             norm_p = os.path.normcase(os.path.abspath(full_path))
             listed_norms.add(norm_p)
+            badge = bench_cache.get_tray_llm_badge(stem)
+            lbl = self._format_gguf_label(stem, size_mb) + ((" · " + badge) if badge else "")
             model_items.append(
                 pystray.MenuItem(
-                    self._format_gguf_label(stem, size_mb),
+                    lbl,
                     self._make_select_llm_action(full_path),
                     checked=self._make_llm_checked_fn(norm_p),
                     radio=True,
@@ -558,10 +572,12 @@ class Tray:
             try:
                 ext_p = Path(active_file)
                 ext_mb = round(ext_p.stat().st_size / (1024.0 * 1024.0), 1)
+                ext_badge = bench_cache.get_tray_llm_badge(ext_p.stem)
+                ext_lbl = self._format_gguf_label(ext_p.stem, ext_mb) + ((" · " + ext_badge) if ext_badge else "")
                 model_items.insert(
                     0,
                     pystray.MenuItem(
-                        self._format_gguf_label(ext_p.stem, ext_mb),
+                        ext_lbl,
                         self._make_select_llm_action(active_file),
                         checked=self._make_llm_checked_fn(cur_norm),
                         radio=True,
@@ -577,7 +593,8 @@ class Tray:
         items.append(pystray.MenuItem(i18n.t("menu_choose_llm_model"), self._choose_llm_model))
         items.append(pystray.MenuItem(i18n.t("menu_open_llm_dir"), self._open_llm_dir))
         items.append(pystray.Menu.SEPARATOR)
-        items.append(pystray.MenuItem(i18n.t("menu_semantic_benchmark"), self._start_semantic_benchmark))
+        items.append(pystray.MenuItem(i18n.t("menu_semantic_benchmark"), self._open_bench_center_llm))
+        items.append(pystray.MenuItem(i18n.t("menu_combo_benchmark"), self._open_bench_center_combo))
         return pystray.Menu(*items)
 
     @staticmethod
@@ -699,6 +716,7 @@ class Tray:
             cur_model,
             llm_models_sig,
             cur_llm,
+            bench_cache.cache_stamp_for_tray(),
             getattr(self, "status_text", ""),
         )
 
@@ -866,6 +884,18 @@ class Tray:
 
     def _open_custom_voice_dialog(self, icon, item):
         self.controller.ui_q.put(("open_custom_voice_dialog",))
+
+    def _open_bench_center_asr(self, icon, item):
+        self.controller.ui_q.put(("open_bench_center", "asr"))
+
+    def _open_bench_center_voice(self, icon, item):
+        self.controller.ui_q.put(("open_bench_center", "voice"))
+
+    def _open_bench_center_combo(self, icon, item):
+        self.controller.ui_q.put(("open_bench_center", "combo"))
+
+    def _open_bench_center_llm(self, icon, item):
+        self.controller.ui_q.put(("open_bench_center", "llm"))
 
     def _refresh_models(self, icon, item):
         self.controller.ui_q.put(("refresh_models",))
@@ -1224,6 +1254,9 @@ class Controller:
         self._help_win = None
         self._bench_running = False
         self._bench_kind = None
+        self._bench_in_center = False
+        self._bench_center = None
+        self._pending_combo_llm = None
         self._bench_resume_semantic = False
         self._bench_win = None
         self._bench_result_win = None
@@ -2197,6 +2230,9 @@ class Controller:
                 self.notify(i18n.t("notify_semantic_off"))
             if self.tray is not None and hasattr(self.tray, "refresh"):
                 self.tray.refresh()
+            bc = getattr(self, "_bench_center", None)
+            if bc is not None and bc.exists():
+                bc.refresh_active_badges()
             return
 
         # 开启前先校验 llm-modules 资产是否齐全，缺失则拦截勾选并给出清晰安装指引
@@ -2229,6 +2265,9 @@ class Controller:
             self.notify(i18n.t("notify_semantic_warming"))
         if self.tray is not None and hasattr(self.tray, "refresh"):
             self.tray.refresh()
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.refresh_active_badges()
         self.polisher.start_warmup(
             on_ready=lambda g=gen: self.ui_q.put(("semantic_ready", g)),
             on_fail=lambda err, g=gen: self.ui_q.put(("semantic_degraded", g, err)),
@@ -2539,10 +2578,15 @@ class Controller:
                         )
                 except Exception:
                     pass
+            bc = getattr(self, "_bench_center", None)
+            if bc is not None and bc.exists():
+                bc.refresh_active_badges()
         elif kind == "open_mic_gain_wizard":
             self._open_mic_gain_wizard()
         elif kind == "open_custom_voice_dialog":
             self._open_custom_voice_dialog()
+        elif kind == "open_bench_center":
+            self.open_bench_center(initial_tab=ev[1] if len(ev) > 1 else "asr")
         elif kind == "select_asr_language":
             self._select_asr_language(ev[1])
         elif kind == "toggle_semantic":
@@ -2554,11 +2598,17 @@ class Controller:
                     self.notify(i18n.t("notify_semantic_ready"))
                 if self.tray is not None and hasattr(self.tray, "refresh"):
                     self.tray.refresh()
+                bc = getattr(self, "_bench_center", None)
+                if bc is not None and bc.exists():
+                    bc.refresh_active_badges()
         elif kind == "semantic_degraded":
             if len(ev) >= 3:
                 self._on_semantic_degraded(ev[1], ev[2])
             else:
                 self._on_semantic_degraded(None, ev[1])
+            bc = getattr(self, "_bench_center", None)
+            if bc is not None and bc.exists():
+                bc.refresh_active_badges()
         elif kind == "choose_model":
             self._choose_model_dir()
         elif kind == "select_model":
@@ -2618,6 +2668,8 @@ class Controller:
             self._bench_done(ev[1])
         elif kind == "semantic_benchmark_done":
             self._semantic_bench_done(ev[1])
+        elif kind == "combo_benchmark_done":
+            self._combo_bench_done(ev[1])
         elif kind == "quit_confirm":
             self._confirm_quit()
         elif kind == "exit":
@@ -3809,8 +3861,121 @@ class Controller:
         }
         return win
 
+    def open_bench_center(self, initial_tab="asr", recorder_factory=None, custom_dir=None, cache_path=None):
+        """打开或置前单实例一体化模型评测中心（非置顶、不锁听写热键）。"""
+        existing = getattr(self, "_bench_center", None)
+        if existing is not None and existing.exists():
+            existing.bring_to_front(initial_tab)
+            return existing
+        bc = bench_center.BenchCenterWindow(
+            self,
+            initial_tab=initial_tab,
+            recorder_factory=recorder_factory,
+            custom_dir=custom_dir,
+            cache_path=cache_path,
+        )
+        self._bench_center = bc
+        return bc
+
+    def close_bench_center(self):
+        """安全关闭评测中心窗口并同步停播试听音频。"""
+        bench_cache.stop_wav_playback()
+        bc = getattr(self, "_bench_center", None)
+        self._bench_center = None
+        if bc is not None:
+            try:
+                bc.close()
+            except Exception:
+                pass
+
+    def _apply_combo_llm_step(self, llm_path):
+        """组合切换的第二步（ASR 已就位后调用）：开启并切到目标 GGUF，或关闭离线语义整理（纯 ASR）。"""
+        if llm_path is None:
+            try:
+                save_config_dict({"semantic_polish": False})
+                load_config()
+            except Exception as exc:
+                log("apply_combo disable semantic failed: %s" % exc)
+            self.shutdown_semantic()
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            if self.notify:
+                self.notify(i18n.t("notify_combo_applied_plain"))
+            bc = getattr(self, "_bench_center", None)
+            if bc is not None and bc.exists():
+                bc.refresh_active_badges()
+            return True
+        ok = self._select_llm_model(llm_path, auto_enable=True)
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.refresh_active_badges()
+        return ok
+
+    def apply_combo(self, asr_dir, llm_path=None):
+        """一键应用「ASR + LLM」或「纯 ASR（llm_path=None）」组合；异步串行编排绝不自阻。"""
+        if not asr_dir or not os.path.isdir(asr_dir):
+            return False
+        bench_cache.stop_wav_playback()
+        if self._is_dictation_busy():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_recording"))
+            return False
+        if self._is_mic_dialog_busy():
+            if self.notify:
+                self.notify(i18n.t(self._mic_dialog_busy_key()))
+            return False
+        if getattr(self, "_model_switching", False):
+            if self.notify:
+                self.notify(i18n.t("notify_model_switching_busy"))
+            return False
+        if self._bench_running:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_benchmark"))
+            return False
+
+        # 先完成 LLM 资产预检，防止 ASR 切了一半才发现缺少 llama-server / GGUF
+        if llm_path is not None:
+            if not semantic_mod._is_valid_gguf_file(llm_path):
+                if self.notify:
+                    self.notify(i18n.t("notify_llm_invalid_file") % llm_path)
+                return False
+            base_dir = str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+            assets = semantic_mod.find_llm_assets(
+                base_dir,
+                server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
+                model_path=llm_path,
+            )
+            if not assets["ok"]:
+                if self.notify:
+                    self.notify(
+                        i18n.t("notify_semantic_missing_assets")
+                        % (assets["llm_dir"], ", ".join(assets["missing"]))
+                    )
+                return False
+
+        cur_dir = getattr(pipeline, "MODEL_DIR", "") or ""
+        same_asr = (
+            bool(cur_dir)
+            and os.path.normcase(os.path.abspath(cur_dir)) == os.path.normcase(os.path.abspath(asr_dir))
+            and getattr(self, "engine", None) is not None
+        )
+        if same_asr:
+            return self._apply_combo_llm_step(llm_path)
+
+        with self._state_lock:
+            self._pending_combo_llm = None
+        ok = self._switch_model_dir(asr_dir)
+        if not ok:
+            return False
+        # 同步路径（无 ui_q 测试桩）已完成 ASR 切换；异步路径由 _on_model_switch_done 按 gen 接续执行第二步
+        if not getattr(self, "_model_switching", False):
+            return self._apply_combo_llm_step(llm_path)
+        with self._state_lock:
+            self._pending_combo_llm = (self._model_switch_gen, llm_path)
+        return True
+
     def _bench_precheck(self, target_kind):
-        """ASR 与语义测速共用前置互斥检查；返回 True 表示允许继续启动。"""
+        """ASR / 语义 / 组合测速共用前置互斥检查；返回 True 表示允许继续启动。"""
         if self._bench_running:
             cancel_ev = getattr(self, "_bench_cancel_ev", None)
             if cancel_ev is not None and cancel_ev.is_set():
@@ -3818,6 +3983,12 @@ class Controller:
                     self.notify(i18n.t("bench_cancelling"))
                 return False
             if self._bench_kind == target_kind:
+                if getattr(self, "_bench_in_center", False):
+                    bc = getattr(self, "_bench_center", None)
+                    if bc is not None and bc.exists():
+                        self._bench_bg = False
+                        bc.bring_to_front()
+                        return False
                 win = getattr(self, "_bench_win", None)
                 if win is not None:
                     try:
@@ -3851,6 +4022,338 @@ class Controller:
                 self.notify(i18n.t("notify_model_switching_busy"))
             return False
         return True
+
+    def _persist_asr_bench_cache(self, result, mode="all", custom_dir=None, cache_path=None, custom_v_sig=None):
+        if not isinstance(result, dict) or not result.get("has_accuracy") or result.get("error") or result.get("cancelled"):
+            return
+        rows = result.get("results") or []
+        if not rows:
+            return
+        asr_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh")
+        num_threads = int(getattr(pipeline, "NUM_THREADS_CFG", 8))
+        hw_sig = bench_cache.hotwords_fingerprint(pipeline.load_hotwords())
+        vad_sig = bench_cache.vad_settings_fingerprint(pipeline.current_vad_settings())
+        try:
+            if mode in ("all", "builtin_only") and result.get("suite_version"):
+                b_rows = []
+                for r in rows:
+                    if r.get("field_accuracy_pct") is None and r.get("accuracy_pct") is None:
+                        continue
+                    br = dict(r)
+                    br["cases"] = [c for c in (r.get("cases") or []) if not c.get("is_custom")]
+                    br["custom_accuracy_pct"] = None
+                    br["custom_count"] = 0
+                    b_rows.append(br)
+                if b_rows:
+                    bench_cache.update_asr_builtin_cache(
+                        b_rows,
+                        suite_version=result.get("suite_version", ""),
+                        asr_language=asr_lang,
+                        num_threads=num_threads,
+                        hotwords_sig=hw_sig,
+                        cache_path=cache_path,
+                    )
+            if mode in ("all", "custom_only") and int(result.get("custom_count", 0)) > 0:
+                if custom_v_sig is not None:
+                    v_sig = str(custom_v_sig)
+                else:
+                    v_lib = bench_cache.load_voice_library(custom_dir=custom_dir, lang=i18n.current_lang())
+                    v_sig = bench_cache.voice_cases_signature(v_lib, scope_filter=("both",))
+                c_rows = []
+                for r in rows:
+                    if r.get("custom_accuracy_pct") is None:
+                        continue
+                    cr = dict(r)
+                    cr["cases"] = [c for c in (r.get("cases") or []) if c.get("is_custom")]
+                    c_rows.append(cr)
+                if c_rows:
+                    bench_cache.update_asr_custom_cache(
+                        c_rows,
+                        custom_asr_sig=v_sig,
+                        asr_language=asr_lang,
+                        num_threads=num_threads,
+                        vad_sig=vad_sig,
+                        hotwords_sig=hw_sig,
+                        cache_path=cache_path,
+                    )
+        except Exception as exc:
+            log("persist asr bench cache failed: %s" % exc)
+
+    def _start_asr_benchmark(self, mode="all", force_retest=False, custom_dir=None, cache_path=None):
+        """由评测中心 Tab 3 发起的 ASR 单测（支持仅真声 / 缓存复用内置集 / 全部重测）。"""
+        if not self._bench_precheck("asr"):
+            return
+        bench_cache.stop_wav_playback()
+        self._bench_running = True
+        self._bench_kind = "asr"
+        self._bench_in_center = True
+        self._bench_bg = False
+        cancel_ev = threading.Event()
+        self._bench_cancel_ev = cancel_ev
+
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.set_running_state(True, i18n.t("bench_running"))
+        models_dir = self._active_models_dir()
+        asr_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh")
+        num_threads = int(getattr(pipeline, "NUM_THREADS_CFG", 8))
+        hw_sig = bench_cache.hotwords_fingerprint(pipeline.load_hotwords())
+        cur_ui_lang = i18n.current_lang()
+        # 在测速启动瞬间快照真声库指纹，杜绝测速完成时读到新内容而毒化缓存
+        snap_v_sig = ""
+        if mode in ("all", "custom_only"):
+            try:
+                v_lib0 = bench_cache.load_voice_library(custom_dir=custom_dir, lang=cur_ui_lang)
+                snap_v_sig = bench_cache.voice_cases_signature(v_lib0, scope_filter=("both",))
+            except Exception:
+                snap_v_sig = ""
+
+        def detail_cb(payload):
+            self.ui_q.put(("benchmark_detail", payload))
+
+        def worker():
+            try:
+                cached_map = None
+                if not force_retest and mode in ("all", "builtin_only"):
+                    try:
+                        mver = bench_suite.load_manifest().get("suite_version", "")
+                        mlist = pipeline.iter_model_dirs(models_dir)
+                        cached_map = bench_cache.get_valid_asr_builtin_map(
+                            mlist,
+                            suite_version=mver,
+                            asr_language=asr_lang,
+                            num_threads=num_threads,
+                            hotwords_sig=hw_sig,
+                            cache_path=cache_path,
+                        )
+                    except Exception:
+                        cached_map = None
+                custom_cases = None
+                if mode in ("all", "custom_only"):
+                    custom_cases = bench_cache.load_runnable_voice_cases(
+                        custom_dir=custom_dir, scope_filter=("both",), lang=cur_ui_lang
+                    )
+                result = run_benchmark(
+                    models_dir,
+                    cancel_event=cancel_ev,
+                    use_suite=True,
+                    on_detail_progress=detail_cb,
+                    custom_dir=custom_dir,
+                    mode=mode,
+                    cached_builtin_map=cached_map,
+                    custom_cases=custom_cases,
+                )
+            except Exception as exc:
+                result = {"error": str(exc)}
+            if isinstance(result, dict):
+                result["_in_center"] = True
+                result["_mode"] = mode
+                result["_custom_dir"] = custom_dir
+                result["_cache_path"] = cache_path
+                result["_custom_v_sig"] = snap_v_sig
+            self.ui_q.put(("benchmark_done", result))
+
+        threading.Thread(target=worker, name="asr-benchmark-center", daemon=True).start()
+
+    def _start_llm_benchmark_center(self, force_retest=False, cache_path=None):
+        """由评测中心 Tab 4 发起的 LLM 24 题单测（默认自动复用有效缓存，只补测新模型）。"""
+        if not self._bench_precheck("semantic"):
+            return
+        bench_cache.stop_wav_playback()
+        base_dir = str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+        assets = semantic_mod.find_llm_assets(
+            base_dir,
+            server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
+            model_path=getattr(pipeline, "SEMANTIC_MODEL_PATH", ""),
+        )
+        if not assets["ok"]:
+            self._show_modal_box(
+                messagebox.showinfo,
+                i18n.t("sem_bench_title"),
+                i18n.t("notify_semantic_missing_assets")
+                % (assets["llm_dir"], ", ".join(assets["missing"])),
+            )
+            return
+
+        self._bench_resume_semantic = bool(getattr(pipeline, "SEMANTIC_POLISH", False))
+        if self.polisher is not None:
+            self.shutdown_semantic()
+
+        self._bench_running = True
+        self._bench_kind = "semantic"
+        self._bench_in_center = True
+        self._bench_bg = False
+        cancel_ev = threading.Event()
+        self._bench_cancel_ev = cancel_ev
+
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.set_running_state(True, i18n.t("sem_bench_running"))
+
+        threads = int(getattr(pipeline, "SEMANTIC_THREADS", 8))
+        ngl = int(getattr(pipeline, "SEMANTIC_N_GPU_LAYERS", 0))
+        srv_path = getattr(pipeline, "SEMANTIC_SERVER_PATH", "")
+        cfg_model = getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+        resolved_srv = assets.get("server") or srv_path
+        prompt_sig = bench_cache.prompt_fingerprint(
+            semantic_mod.build_static_system_prompt([])
+            + "|"
+            + repr(getattr(semantic_mod, "FEW_SHOT_TURNS", ()))
+            + "|"
+            + ",".join(c.get("id", "") for c in semantic_bench.TEST_CASES)
+        )
+
+        def detail_cb(payload):
+            self.ui_q.put(("benchmark_detail", payload))
+
+        def worker():
+            try:
+                cached_map = None
+                if not force_retest:
+                    llms = semantic_mod.list_llm_models(base_dir)
+                    cached_map = bench_cache.get_valid_llm_builtin_map(
+                        llms,
+                        server_path=resolved_srv,
+                        threads=threads,
+                        n_gpu_layers=ngl,
+                        prompt_sig=prompt_sig,
+                        case_count=len(semantic_bench.TEST_CASES),
+                        cache_path=cache_path,
+                    )
+                result = semantic_bench.run_semantic_benchmark(
+                    base_dir,
+                    server_path=srv_path,
+                    configured_model_path=cfg_model,
+                    threads=threads,
+                    n_gpu_layers=ngl,
+                    cancel_event=cancel_ev,
+                    on_detail_progress=detail_cb,
+                    cached_map=cached_map,
+                )
+            except Exception as exc:
+                result = {"error": str(exc)}
+            if isinstance(result, dict):
+                result["_in_center"] = True
+                result["_server_path"] = resolved_srv
+                result["_prompt_sig"] = prompt_sig
+                result["_cache_path"] = cache_path
+            self.ui_q.put(("semantic_benchmark_done", result))
+
+        threading.Thread(target=worker, name="semantic-benchmark-center", daemon=True).start()
+
+    def _start_combo_benchmark(self, asr_models, llm_models, cases, include_plain_asr=True, cache_path=None):
+        """由评测中心 Tab 2 发起的两阶段 O(M + N) 端到端 ASR × LLM 组合评测。"""
+        if not self._bench_precheck("combo"):
+            return
+        bench_cache.stop_wav_playback()
+        base_dir = str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+        srv_resolved = ""
+        if llm_models:
+            assets = semantic_mod.find_llm_assets(
+                base_dir,
+                server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
+                model_path=llm_models[0][1],
+            )
+            if not assets.get("server"):
+                self._show_modal_box(
+                    messagebox.showinfo,
+                    i18n.t("bc_title"),
+                    i18n.t("notify_semantic_missing_assets") % (assets["llm_dir"], "llama-server.exe"),
+                )
+                return
+            srv_resolved = assets["server"]
+
+        self._bench_resume_semantic = bool(llm_models) and bool(getattr(pipeline, "SEMANTIC_POLISH", False))
+        if llm_models and self.polisher is not None:
+            self.shutdown_semantic()
+
+        self._bench_running = True
+        self._bench_kind = "combo"
+        self._bench_in_center = True
+        self._bench_bg = False
+        cancel_ev = threading.Event()
+        self._bench_cancel_ev = cancel_ev
+
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.set_running_state(True, i18n.t("bc_combo_running"))
+
+        threads = int(getattr(pipeline, "SEMANTIC_THREADS", 8))
+        ngl = int(getattr(pipeline, "SEMANTIC_N_GPU_LAYERS", 0))
+        hotwords = pipeline.load_hotwords()
+
+        def detail_cb(payload):
+            self.ui_q.put(("benchmark_detail", payload))
+
+        def worker():
+            try:
+                result = combo_bench.run_combo_benchmark(
+                    asr_models=asr_models,
+                    llm_models=llm_models,
+                    cases=cases,
+                    include_plain_asr=include_plain_asr,
+                    server_path=srv_resolved,
+                    threads=threads,
+                    n_gpu_layers=ngl,
+                    hotwords=hotwords,
+                    cancel_event=cancel_ev,
+                    on_detail_progress=detail_cb,
+                )
+            except Exception as exc:
+                result = {"error": str(exc), "results": []}
+            if isinstance(result, dict):
+                result["_cache_path"] = cache_path
+            self.ui_q.put(("combo_benchmark_done", result))
+
+        threading.Thread(target=worker, name="combo-benchmark", daemon=True).start()
+
+    def _finish_combo_bench_ui(self, result, resume, was_cancelled):
+        if self.exit_requested:
+            return
+        if self._is_dictation_busy():
+            try:
+                self.overlay.root.after(
+                    300, lambda r=result, rs=resume, wc=was_cancelled: self._finish_combo_bench_ui(r, rs, wc)
+                )
+            except Exception:
+                pass
+            return
+        if resume and bool(getattr(pipeline, "SEMANTIC_POLISH", False)) and not self.exit_requested:
+            self.init_semantic_if_enabled()
+
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.set_running_state(False)
+        if was_cancelled:
+            log("combo benchmark cancelled by user")
+            return
+        err = result.get("error")
+        if err:
+            self._show_modal_box(messagebox.showerror, i18n.t("bc_title"), i18n.t("bench_failed") % err)
+            return
+        cache_path = result.get("_cache_path")
+        clean_res = {k: v for k, v in result.items() if not str(k).startswith("_")}
+        try:
+            bench_cache.update_combo_cache(clean_res, cache_path=cache_path)
+        except Exception as exc:
+            log("persist combo bench cache failed: %s" % exc)
+        if bc is not None and bc.exists():
+            bc.bring_to_front("combo")
+            bc.on_combo_result(clean_res)
+        if self.tray is not None and hasattr(self.tray, "refresh"):
+            self.tray.refresh()
+
+    def _combo_bench_done(self, result):
+        self._bench_running = False
+        self._bench_kind = None
+        self._bench_in_center = False
+        self._bench_bg = False
+        resume = bool(self._bench_resume_semantic)
+        self._bench_resume_semantic = False
+        cancel_ev = self._bench_cancel_ev
+        self._bench_cancel_ev = None
+        was_cancelled = bool(result.get("cancelled")) or (cancel_ev is not None and cancel_ev.is_set())
+        self._finish_combo_bench_ui(result, resume, was_cancelled)
 
     def _start_benchmark(self):
         if not self._bench_precheck("asr"):
@@ -3967,6 +4470,11 @@ class Controller:
                 pass
 
     def _bench_detail_progress(self, payload):
+        if getattr(self, "_bench_in_center", False):
+            bc = getattr(self, "_bench_center", None)
+            if bc is not None and bc.exists():
+                bc.update_progress(payload)
+            return
         win = getattr(self, "_bench_win", None)
         if win is None:
             return
@@ -4024,17 +4532,41 @@ class Controller:
             except Exception:
                 pass
             return
+        in_center = bool(result.get("_in_center"))
+        bc = getattr(self, "_bench_center", None)
+        if in_center and bc is not None and bc.exists():
+            bc.set_running_state(False)
         if result.get("error"):
             self._bench_show_error(result)
             return
         if not result.get("results"):
             self._show_modal_box(messagebox.showinfo, i18n.t("bench_title"), i18n.t("bench_no_models"))
             return
+        self._persist_asr_bench_cache(
+            result,
+            mode=result.get("_mode", "all"),
+            custom_dir=result.get("_custom_dir"),
+            cache_path=result.get("_cache_path"),
+            custom_v_sig=result.get("_custom_v_sig"),
+        )
+        if self.tray is not None and hasattr(self.tray, "refresh"):
+            self.tray.refresh()
+        if in_center:
+            if bc is not None and bc.exists():
+                bc.bring_to_front("asr")
+                bc.on_asr_result(result)
+                bc.refresh_combo_selectors()
+            return
+        if bc is not None and bc.exists():
+            bc.refresh_asr_view()
+            bc.refresh_combo_selectors()
         self._show_bench_result(result)
 
     def _bench_done(self, result):
         self._bench_running = False
         self._bench_kind = None
+        in_center = bool(result.get("_in_center")) or bool(getattr(self, "_bench_in_center", False))
+        self._bench_in_center = False
         self._bench_bg = False
         cancel_ev = self._bench_cancel_ev
         self._bench_cancel_ev = None
@@ -4047,6 +4579,10 @@ class Controller:
             except Exception:
                 pass
             self._bench_win = None
+        if in_center:
+            bc = getattr(self, "_bench_center", None)
+            if bc is not None and bc.exists():
+                bc.set_running_state(False)
         if was_cancelled:
             log("benchmark cancelled by user")
             return
@@ -4066,6 +4602,11 @@ class Controller:
         # 恢复常驻离线语义整理（测速前暂停过且仍处于开启态）
         if resume and bool(getattr(pipeline, "SEMANTIC_POLISH", False)) and not self.exit_requested:
             self.init_semantic_if_enabled()
+
+        in_center = bool(result.get("_in_center"))
+        bc = getattr(self, "_bench_center", None)
+        if in_center and bc is not None and bc.exists():
+            bc.set_running_state(False)
 
         if was_cancelled:
             log("semantic benchmark cancelled by user")
@@ -4089,11 +4630,50 @@ class Controller:
                 i18n.t("notify_semantic_missing_assets") % (result.get("llm_dir", self._llm_models_dir()), "*.gguf"),
             )
             return
+        # 落盘缓存供评测中心与托盘徽标复用
+        try:
+            srv_p = result.get("_server_path") or (
+                semantic_mod.find_llm_assets(
+                    str(getattr(pipeline, "BASE_DIR", RUN_DIR)),
+                    server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
+                    model_path=getattr(pipeline, "SEMANTIC_MODEL_PATH", ""),
+                ).get("server")
+                or ""
+            )
+            p_sig = result.get("_prompt_sig") or bench_cache.prompt_fingerprint(
+                semantic_mod.build_static_system_prompt([])
+                + "|"
+                + repr(getattr(semantic_mod, "FEW_SHOT_TURNS", ()))
+                + "|"
+                + ",".join(c.get("id", "") for c in semantic_bench.TEST_CASES)
+            )
+            bench_cache.update_llm_builtin_cache(
+                result.get("results") or [],
+                server_path=srv_p,
+                threads=int(result.get("threads", getattr(pipeline, "SEMANTIC_THREADS", 8))),
+                n_gpu_layers=int(result.get("n_gpu_layers", getattr(pipeline, "SEMANTIC_N_GPU_LAYERS", 0))),
+                prompt_sig=p_sig,
+                case_count=int(result.get("case_count", len(semantic_bench.TEST_CASES))),
+                cache_path=result.get("_cache_path"),
+            )
+        except Exception as exc:
+            log("persist llm bench cache failed: %s" % exc)
+        if self.tray is not None and hasattr(self.tray, "refresh"):
+            self.tray.refresh()
+        if in_center:
+            if bc is not None and bc.exists():
+                bc.bring_to_front("llm")
+                bc.on_llm_result(result)
+            return
+        if bc is not None and bc.exists():
+            bc.refresh_llm_view()
         self._show_semantic_bench_result(result)
 
     def _semantic_bench_done(self, result):
         self._bench_running = False
         self._bench_kind = None
+        in_center = bool(result.get("_in_center")) or bool(getattr(self, "_bench_in_center", False))
+        self._bench_in_center = False
         self._bench_bg = False
         resume = bool(self._bench_resume_semantic)
         self._bench_resume_semantic = False
@@ -4108,6 +4688,10 @@ class Controller:
             except Exception:
                 pass
             self._bench_win = None
+        if in_center:
+            bc = getattr(self, "_bench_center", None)
+            if bc is not None and bc.exists():
+                bc.set_running_state(False)
         self._finish_semantic_bench_ui(result, resume, was_cancelled)
 
     def _bench_show_error(self, result):
@@ -4165,7 +4749,7 @@ class Controller:
                 i18n.t("bench_col_speed"),
                 i18n.t("bench_col_load"),
             )
-            widths = (205, 105, 85, 80, 70, 175, 60)
+            widths = (205, 120, 85, 80, 70, 175, 60)
         else:
             cols = ("model", "type", "load", "rtf_short", "rtf_long", "verdict")
             heads = (
@@ -4807,6 +5391,7 @@ class Controller:
     def _select_llm_model(self, chosen_file, auto_enable=False):
         if not chosen_file:
             return False
+        bench_cache.stop_wav_playback()
         if self._is_dictation_busy():
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
@@ -4875,6 +5460,9 @@ class Controller:
             # 语义整理当前处于关闭态：只记住选定模型并提示，不擅自拉起 500MB+ 子进程
             if self.notify:
                 self.notify(i18n.t("notify_llm_selected_off") % stem)
+            bc = getattr(self, "_bench_center", None)
+            if bc is not None and bc.exists():
+                bc.refresh_active_badges()
             return True
 
         self.shutdown_semantic()
@@ -4882,6 +5470,9 @@ class Controller:
         self.polisher = self._build_polisher(gen)
         if self.notify:
             self.notify(i18n.t("notify_llm_switching") % stem)
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.refresh_active_badges()
         self.polisher.start_warmup(
             on_ready=lambda g=gen: self.ui_q.put(("semantic_ready", g)),
             on_fail=lambda err, g=gen: self.ui_q.put(("semantic_degraded", g, err)),
@@ -4979,6 +5570,7 @@ class Controller:
             self.notify(msg)
 
     def _on_model_switch_done(self, gen, chosen, new_engine, error):
+        pending_combo = None
         lock = getattr(self, "_state_lock", None)
         if lock is not None:
             with lock:
@@ -4986,11 +5578,19 @@ class Controller:
                     return
                 self._model_switching = False
                 self._model_switching_name = ""
+                pc = getattr(self, "_pending_combo_llm", None)
+                self._pending_combo_llm = None
+                if pc is not None and pc[0] == gen:
+                    pending_combo = pc
         else:
             if gen != getattr(self, "_model_switch_gen", 0):
                 return
             self._model_switching = False
             self._model_switching_name = ""
+            pc = getattr(self, "_pending_combo_llm", None)
+            self._pending_combo_llm = None
+            if pc is not None and pc[0] == gen:
+                pending_combo = pc
         if error or new_engine is None:
             tray = getattr(self, "tray", None)
             if tray is not None:
@@ -5002,8 +5602,16 @@ class Controller:
                     tray.set_title(i18n.t("tray_idle") % APP_NAME)
             if getattr(self, "notify", None):
                 self.notify(i18n.t("notify_model_failed") % (error or "unknown"))
+            bc = getattr(self, "_bench_center", None)
+            if bc is not None and bc.exists():
+                bc.refresh_active_badges()
             return
         Controller._commit_switched_engine(self, chosen, new_engine)
+        if pending_combo is not None:
+            self._apply_combo_llm_step(pending_combo[1])
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.refresh_active_badges()
 
     def _select_asr_language(self, lang_code):
         """切换语音识别语言提示（zh/auto/en）：落盘并仅在当前为 SenseVoice/Whisper 时后台热重载。"""
@@ -5048,6 +5656,9 @@ class Controller:
         tray = getattr(self, "tray", None)
         if tray is not None and hasattr(tray, "refresh"):
             tray.refresh()
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.refresh_asr_view()
         lang_label = Tray._format_asr_lang_short(norm)
         eng = getattr(self, "engine", None)
         if eng is not None and pipeline.model_uses_asr_language(getattr(eng, "model_type", "")):
@@ -5061,6 +5672,7 @@ class Controller:
     def _switch_model_dir(self, chosen):
         if not chosen:
             return False
+        bench_cache.stop_wav_playback()
         ui_q = getattr(self, "ui_q", None)
         lock = getattr(self, "_state_lock", None)
         busy_key = None
@@ -5452,6 +6064,8 @@ def main():
                     tray.notify(i18n.t("update_launch_failed"), APP_NAME)
                 except Exception:
                     pass
+        bench_cache.stop_wav_playback()
+        ctrl.close_bench_center()
         ctrl.close_gain_calibration()
         ctrl.close_custom_voice_recorder()
         ctrl.cancel_benchmark()

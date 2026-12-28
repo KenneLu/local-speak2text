@@ -642,6 +642,7 @@ def run_semantic_benchmark(
     cancel_event=None,
     on_detail_progress=None,
     endpoint_factory=None,
+    cached_map=None,
 ):
     """批量评测 `llm-modules/` 下（及当前配置的外部）所有 `.gguf` 语义整理模型。"""
     assets = sem_mod.find_llm_assets(base_dir, server_path=server_path, model_path=configured_model_path)
@@ -705,11 +706,20 @@ def run_semantic_benchmark(
         })
 
     results = []
+    cmap = cached_map if isinstance(cached_map, dict) else {}
     for m_idx, (m_name, m_path, _m_mb) in enumerate(models, 1):
         if cancel_event is not None and cancel_event.is_set():
             return {"cancelled": True, "results": results}
 
         base_steps = (m_idx - 1) * steps_per_model
+        if m_name in cmap and isinstance(cmap[m_name], dict) and cmap[m_name].get("ok"):
+            cached_row = dict(cmap[m_name])
+            cached_row["name"] = m_name
+            cached_row["path"] = m_path
+            cached_row["from_cache"] = True
+            results.append(cached_row)
+            _emit("case", m_idx, m_name, c_idx=case_total, c_zh="复用缓存", c_en="Cached", done_steps=base_steps + steps_per_model)
+            continue
 
         def _on_phase(ph, _m_idx=m_idx, _m_name=m_name, _base=base_steps):
             _emit(ph, _m_idx, _m_name, done_steps=_base + 1)

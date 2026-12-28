@@ -22,7 +22,7 @@ Default hotkeys below can be customized, cleared (disabled), or reset to default
 | Left-Ctrl+Space (`lctrl+space`) | Toggle continuous mode: speak and text keeps flowing. Press again to finish and type (does not hijack `Ctrl+Shift+Space` or other combos) |
 | Esc | Cancel the current utterance (nothing is typed; reserved globally) |
 
-Tray menu (right-click the icon): **Guide**, **Speech models (ASR) ▸** (auto-detected radio list, **Recognition language (Chinese-first) ▸**, refresh, choose/open folder, **Benchmark speech models**, **Record my voice sample...**), **Semantic polish (LLM) ▸** (enable toggle with top-level `(On)` indicator, multi-GGUF radio list with sizes, refresh, choose/open folder, **Benchmark semantic models**), **Edit hotwords...**, **Copy AI one-click model setup prompt** (unified accuracy-first ASR + multi-tier LLM hardware-aware wizard), **Open log folder**, **Microphone gain (0 dB) ▸** (privacy-first zero-recording auto-calibration wizard + 11 fine 3 dB pre-VAD steps from `-6 dB` to `+24 dB`), **Hotkey settings...**, **Start with Windows**, **Language** (中文/English), check for updates, quit.
+Tray menu (right-click the icon): **Guide**, **Speech models (ASR) ▸** (auto-detected radio list with cached score badges, **Recognition language (Chinese-first) ▸**, refresh, choose/open folder, **Model Benchmark Center...**, **My Voice Library...**, **ASR + LLM Combo Benchmark...**), **Semantic polish (LLM) ▸** (enable toggle with top-level `(On)` indicator, multi-GGUF radio list with size & score badges, refresh, choose/open folder, **Model Benchmark Center (LLM)...**, **ASR + LLM Combo Benchmark...**), **Edit hotwords...**, **Copy AI one-click model setup prompt** (unified accuracy-first ASR + multi-tier LLM hardware-aware wizard), **Open log folder**, **Microphone gain (0 dB) ▸** (privacy-first zero-recording auto-calibration wizard + 11 fine 3 dB pre-VAD steps from `-6 dB` to `+24 dB`), **Hotkey settings...**, **Start with Windows**, **Language** (中文/English), check for updates, quit.
 
 ## Models
 
@@ -41,7 +41,10 @@ Drop a model folder under `asr-modules\` next to the exe — the type is auto-de
 
 Ready-made int8 packages: [sherpa-onnx ASR releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) and [punctuation releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models). Or click **Copy AI one-click model setup prompt** in the tray — the interactive prompt guides an AI assistant to inspect your CPU/RAM/GPU first, compare architecture routes (plain ASR vs Fast/Balanced/High-Quality LLM tiers vs GPU offload), propose 1–3 choices with estimates, wait for your confirmation before downloading, and run an isolated self-test.
 
-**Benchmark speech models** (Tray > **Speech models (ASR) ▸**) synthesizes and version-caches the built-in **v2.0.0 field-stress suite** (8 cases, ~80.8s: only 25% clean baseline and 75% realistic desk stress covering quiet office noise, simulated vocal fry, fast speech + room reflections, slow paused CN/EN, mixed cadence, and noisy long speech via Windows `System.Speech` + deterministic acoustic degradation), and optionally includes local personal voice clips recorded via **Record my voice sample...** (`%LOCALAPPDATA%\local-speak2text\custom-bench\`, never uploaded, clearable in one click). Ranking strictly puts **real-world field accuracy first** (symmetric Chinese↔Arabic numeral normalization removes non-ITN bias; zero punctuation penalty), with rolling ETA, background execution, per-case red-highlighted diffs, and one-click model switching.
+Tray > **Speech models (ASR) ▸ Model Benchmark Center...** (or **My Voice Library...** / **ASR + LLM Combo Benchmark...**) opens a non-topmost 4-tab unified Benchmark Center; all results persist to `bench-cache.json` and appear as compact score badges right beside each model in the tray menus (`My 90%`, `Fld 90%`, `22/24`):
+- **My Voice Library**: 4 optional guided templates (quiet desk/vocal fry, spoken numbered lists, fillers & self-correction, 20–60s long speech) plus unlimited custom clips — record as few or as many as you want; separates verbatim clips (`ASR+Combo`) from deliberate-mistake/list clips (`Combo only`, never penalizing pure ASR scores), with per-clip `▶ Play`, re-record, delete, and strict local-only privacy;
+- **ASR + LLM Combo**: runs your recorded clips through the exact live Silero neural-VAD dictation pipeline in two `O(M + N)` zero-repeat stages (plus plain-ASR baseline rows), ranking final accuracy, numbered-list formatting, and 10s total wait with 3-line diffs (`Expected / Raw ASR / Final`) and keep-open one-click combo switching;
+- **ASR & LLM single benchmarks**: built-in **v2.0.0 field-stress suite** (8 cases, ~80.8s, 75% field stress) and 24-case spoken LLM suite reuse valid cache automatically, add a dedicated `My Voice` column and per-case `▶ Play` buttons, support fast `Test my voice only` / `Test uncached models`, and keep the window open after switching models so you can test feel immediately.
 
 Measured on the dev machine (Intel Core i7-10700, 8 pure-CPU threads, v2.0.0 8-case field-stress suite, 80.8s total, ranked descending by **Field Accuracy**):
 
@@ -84,10 +87,11 @@ Measured on the dev machine (Intel Core i7-10700, pure CPU 8 threads, `-c 4096`,
 Everything the app writes lives in `%LOCALAPPDATA%\local-speak2text\`, never in the folder you unpacked:
 
 ```text
-config.json    settings (model folder, language, hotkey tuning, VAD settings)
-hotwords.txt   custom phrases (one per line, # comments; editable via Tray > Edit hotwords...)
-bench-suite\   versioned offline benchmark WAV cache (auto-generated & differentially updated)
-custom-bench\  local personal voice benchmark clips (created only when you record; never uploaded, clearable in one click)
+config.json      settings (model folder, language, hotkey tuning, VAD settings)
+hotwords.txt     custom phrases (one per line, # comments; editable via Tray > Edit hotwords...)
+bench-cache.json persisted benchmark cache (powers cache reuse & compact tray score badges)
+bench-suite\     versioned offline benchmark WAV cache (auto-generated & differentially updated)
+custom-bench\    personal voice library (`cases.json` + `*.wav`, created only when you record; never uploaded, clearable in one click)
 logs\          rotating app log and per-recognition timing metrics (transcript text omitted by default)
 logs\crash\    per-incident crash logs (keeps latest 10; falls back to %TEMP%\local-speak2text\crash\ when unwritable)
 ```

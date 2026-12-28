@@ -65,7 +65,7 @@ def default_custom_bench_dir():
     return Path(USER_DATA_DIR) / "custom-bench"
 
 
-def load_wav_tolerant(path, target_sr=SAMPLE_RATE, max_sec=60.0):
+def load_wav_tolerant(path, target_sr=SAMPLE_RATE, max_sec=90.0):
     """宽容读取 WAV（支持 8k~48k、单/多声道 16-bit PCM，自动混单声道并线性重采样至 16kHz float32）。"""
     with wave.open(str(path), "rb") as w:
         nch = w.getnchannels()
@@ -985,6 +985,9 @@ def pick_recommendations(results):
         v = r.get("field_accuracy_pct")
         if v is not None:
             return float(v)
+        c = r.get("custom_accuracy_pct")
+        if c is not None:
+            return float(c)
         return _acc(r)
 
     usable = []

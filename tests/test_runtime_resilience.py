@@ -310,6 +310,7 @@ def _slow_start(mode, use_audio=True):
 
 
 _c6.start = _slow_start
+_c6._active_modifiers = lambda: frozenset()
 _c6._on_down(M.VK_RCONTROL, False)
 _ran_async = _started_ev.wait(timeout=2.0)
 _c6.stop_worker()

@@ -604,9 +604,9 @@ class MicGainCalibrator:
 
 
 class CustomVoiceRecorder:
-    """个人真声自定义评测样本录音器：仅在用户主动点「开始录音」时采集，最长 30 秒，仅本地落盘。"""
+    """个人真声自定义评测样本录音器：仅在用户主动点「开始录音」时采集，最长 60 秒，仅本地落盘。"""
 
-    def __init__(self, stream_opener=None, max_seconds=30.0, apply_gain=True):
+    def __init__(self, stream_opener=None, max_seconds=60.0, apply_gain=True):
         self._stream_opener = stream_opener or open_mic_stream
         self._max_samples = max(SAMPLE_RATE, int(SAMPLE_RATE * float(max_seconds)))
         self._apply_gain = bool(apply_gain)
@@ -1365,6 +1365,78 @@ def _load_wav_mono16k(audio_path):
     return seg
 
 
+def transcribe_clip_realistic(engine, samples, use_vad=True, cancel_event=None):
+    """按真实听写同款路径转写一段音频：Silero/RMS VAD 分段 -> 逐段识别 -> join_segments 拼接。
+
+    若 VAD 池初始化失败或未切出任何片段（如极轻气泡音/短合成样本），自动回退分块整段识别
+    （>28s 时按低能量静音点切块防止长段超限）；始终在 finally 中归还 VAD 会话句柄并响应 cancel_event。
+    """
+    if samples is None or len(samples) == 0:
+        return ""
+    if cancel_event is not None and cancel_event.is_set():
+        return ""
+    arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return ""
+
+    def _decode_fallback(wave_arr):
+        max_len = int(SAMPLE_RATE * WHISPER_CHUNK_SECONDS)
+        if len(wave_arr) <= max_len:
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
+            return engine.recognize(wave_arr)
+        parts_fb = []
+        for ch in AsrEngine._split_whisper_chunks(wave_arr, max_sec=WHISPER_CHUNK_SECONDS):
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
+            t_ch = engine.recognize(ch)
+            if t_ch:
+                parts_fb.append(t_ch)
+        return join_segments(parts_fb)
+
+    if not use_vad:
+        return _decode_fallback(arr)
+
+    segments = []
+    vad_sess = None
+    try:
+        vad_sess = create_vad_session()
+        block = int(SAMPLE_RATE * 0.1)
+        for pos in range(0, arr.size, block):
+            if cancel_event is not None and cancel_event.is_set():
+                return ""
+            done = vad_sess.accept_samples(arr[pos : pos + block])
+            if done:
+                segments.extend(done)
+        tail = vad_sess.flush()
+        if tail:
+            segments.extend(tail)
+    except Exception as exc:
+        perf_log("transcribe_clip_realistic VAD failed, falling back to chunked decode: %s" % exc)
+        segments = []
+    finally:
+        if vad_sess is not None:
+            try:
+                vad_sess.close()
+            except Exception:
+                pass
+
+    if not segments:
+        return _decode_fallback(arr)
+
+    parts = []
+    for seg in segments:
+        if cancel_event is not None and cancel_event.is_set():
+            return ""
+        if seg is not None and len(seg) > 0:
+            txt = engine.recognize(seg)
+            if txt:
+                parts.append(txt)
+    if not parts:
+        return _decode_fallback(arr)
+    return join_segments(parts)
+
+
 def run_benchmark(
     models_dir,
     progress=lambda kind, name: None,
@@ -1374,8 +1446,11 @@ def run_benchmark(
     use_suite=None,
     on_detail_progress=None,
     custom_dir=None,
+    mode="all",
+    cached_builtin_map=None,
+    custom_cases=None,
 ):
-    """实战准确度优先的性能检测核心（无 UI）：支持版本差分实战压力集、个人真声槽位、实时进度/ETA 与协作取消。
+    """实战准确度优先的性能检测核心（无 UI）：支持分模式（内置/仅真声/全部）、缓存复用、真实 VAD 断句与协作取消。
 
     参数：
       cancel_event       可选 threading.Event，置位时在加载/用例间隙立即中止并返回 {"cancelled": True}
@@ -1383,6 +1458,9 @@ def run_benchmark(
                          None 时优先兼容已有单 wav（供既有单测），缺 wav 时自动切标准评测集
       on_detail_progress 可选详细进度回调（接收包含 phase/model_idx/case_idx/fraction/elapsed_s/eta_s 的字典）
       custom_dir         可选个人真声目录（仅测试或显式指定时覆盖；未显式传 suite_dir/manifest_path 时自动读取本地 custom-bench）
+      mode               "all"（内置+真声）| "builtin_only"（仅内置实战集）| "custom_only"（仅个人真声极速测）
+      cached_builtin_map 可选 {model_name: cached_row}，对命中有效缓存的模型跳过重复解码内置集
+      custom_cases       可选预加载好的个人真声用例列表（若传则直接使用，跳过扫描磁盘）
     """
     def _cancelled():
         return cancel_event is not None and cancel_event.is_set()
@@ -1398,17 +1476,25 @@ def run_benchmark(
     if _cancelled():
         return {"cancelled": True, "results": []}
 
+    mode = str(mode or "all").strip().lower()
+    if mode not in ("all", "builtin_only", "custom_only"):
+        mode = "all"
+
     # 决定素材来源：标准版本化实战评测集 vs 本地单 WAV
     want_suite = use_suite
     legacy_audio_path = None
-    if want_suite is None:
+    if mode in ("builtin_only", "custom_only"):
+        want_suite = True
+    elif want_suite is None:
         legacy_audio_path = find_bench_audio(models_dir)
         want_suite = (legacy_audio_path is None) or (suite_dir is not None) or (manifest_path is not None) or (on_detail_progress is not None)
 
     suite_version = ""
     has_accuracy = False
     custom_count = 0
-    case_clips = []  # [{"id", "category", "is_field", "is_custom", "label_zh", "label_en", "ref_text", "is_long", "samples", "dur"}]
+    builtin_clips = []
+    custom_clips = []
+    case_clips = []  # [{"id", "category", "is_field", "is_custom", "label_zh", "label_en", "ref_text", "is_long", "samples", "dur", "wav_path"}]
     models = iter_model_dirs(models_dir)
 
     if want_suite and not models:
@@ -1417,6 +1503,7 @@ def run_benchmark(
             "long_sec": 0.0,
             "suite_version": "",
             "has_accuracy": True,
+            "mode": mode,
             "case_count": 0,
             "field_case_count": 0,
             "custom_count": 0,
@@ -1433,37 +1520,58 @@ def run_benchmark(
             "case_label": "", "fraction": 0.02, "elapsed_s": 0.0, "eta_s": None,
         })
         try:
-            suite_info = bench_mod.ensure_bench_suite(
-                suite_dir=suite_dir, manifest_path=manifest_path, cancel_event=cancel_event
-            )
-            if suite_info.get("cancelled"):
-                return {"cancelled": True, "results": []}
-            suite_version = suite_info["suite_version"]
             has_accuracy = True
-            for c in suite_info["cases"]:
-                arr = _load_wav_mono16k(c["wav_path"])
-                case_clips.append({
-                    "id": c["id"],
-                    "category": c.get("category", ""),
-                    "is_field": bool(c.get("is_field", False)),
-                    "is_custom": False,
-                    "label_zh": c.get("label_zh", c["id"]),
-                    "label_en": c.get("label_en", c["id"]),
-                    "ref_text": c["ref_text"],
-                    "is_long": bool(c.get("is_long", False)),
-                    "samples": arr,
-                    "dur": len(arr) / SAMPLE_RATE,
-                })
-            # 附加用户纯本地真声样本（仅当显式传 custom_dir，或未传自定义测试夹具时自动扫描默认 custom-bench）
-            if custom_dir is not False and custom_dir != "":
-                use_custom_dir = custom_dir
-                if use_custom_dir is None and suite_dir is None and manifest_path is None:
-                    use_custom_dir = bench_mod.default_custom_bench_dir()
-                if use_custom_dir is not None:
-                    custom_cases = bench_mod.load_custom_bench_cases(custom_dir=use_custom_dir)
-                    custom_count = len(custom_cases)
-                    case_clips.extend(custom_cases)
+            if mode in ("all", "builtin_only"):
+                suite_info = bench_mod.ensure_bench_suite(
+                    suite_dir=suite_dir, manifest_path=manifest_path, cancel_event=cancel_event
+                )
+                if suite_info.get("cancelled"):
+                    return {"cancelled": True, "results": []}
+                suite_version = suite_info["suite_version"]
+                for c in suite_info["cases"]:
+                    arr = _load_wav_mono16k(c["wav_path"])
+                    builtin_clips.append({
+                        "id": c["id"],
+                        "category": c.get("category", ""),
+                        "is_field": bool(c.get("is_field", False)),
+                        "is_custom": False,
+                        "label_zh": c.get("label_zh", c["id"]),
+                        "label_en": c.get("label_en", c["id"]),
+                        "ref_text": c["ref_text"],
+                        "is_long": bool(c.get("is_long", False)),
+                        "wav_path": c["wav_path"],
+                        "samples": arr,
+                        "dur": len(arr) / SAMPLE_RATE,
+                    })
+            if mode in ("all", "custom_only"):
+                if custom_cases is not None:
+                    loaded_custom = list(custom_cases)
+                elif custom_dir is not False and custom_dir != "":
+                    use_custom_dir = custom_dir
+                    if use_custom_dir is None and suite_dir is None and manifest_path is None:
+                        use_custom_dir = bench_mod.default_custom_bench_dir()
+                    if use_custom_dir is not None:
+                        import bench_cache as _bc
+                        loaded_custom = _bc.load_runnable_voice_cases(
+                            custom_dir=use_custom_dir, scope_filter=("both",)
+                        )
+                    else:
+                        loaded_custom = []
+                else:
+                    loaded_custom = []
+                for cc in loaded_custom:
+                    c_item = dict(cc)
+                    c_item["is_custom"] = True
+                    c_item["is_field"] = False  # 严守内置/真声隔离：真声绝不污染内置实战分
+                    custom_clips.append(c_item)
+                custom_count = len(custom_clips)
+
+            case_clips = builtin_clips + custom_clips
+            if mode == "custom_only" and not custom_clips:
+                return {"error": "no_custom_voice", "mode": mode, "results": []}
         except Exception as exc:
+            if mode == "custom_only":
+                return {"error": str(exc), "mode": mode, "results": []}
             perf_log("bench suite unavailable (%s); trying local wav fallback" % exc)
             want_suite = False
 
@@ -1481,19 +1589,29 @@ def run_benchmark(
         long_audio = np.concatenate([seg] * 3) if audio_sec_s < 10 else seg
         case_clips = [
             {"id": "short", "category": "short", "is_field": False, "is_custom": False, "label_zh": "短句", "label_en": "Short",
-             "ref_text": "", "is_long": False, "samples": seg, "dur": audio_sec_s},
+             "ref_text": "", "is_long": False, "wav_path": audio_path, "samples": seg, "dur": audio_sec_s},
             {"id": "long", "category": "long", "is_field": False, "is_custom": False, "label_zh": "长音频", "label_en": "Long",
-             "ref_text": "", "is_long": True, "samples": long_audio, "dur": len(long_audio) / SAMPLE_RATE},
+             "ref_text": "", "is_long": True, "wav_path": audio_path, "samples": long_audio, "dur": len(long_audio) / SAMPLE_RATE},
         ]
 
     total_models = len(models)
     total_cases = len(case_clips)
-    field_case_count = sum(1 for c in case_clips if c.get("is_field"))
+    field_case_count = sum(1 for c in case_clips if c.get("is_field") and not c.get("is_custom"))
+    has_long_clips = any(c["is_long"] for c in case_clips)
     short_sec_total = sum(c["dur"] for c in case_clips if not c["is_long"]) or case_clips[0]["dur"]
-    long_sec_total = sum(c["dur"] for c in case_clips if c["is_long"]) or case_clips[-1]["dur"]
+    long_sec_total = (sum(c["dur"] for c in case_clips if c["is_long"]) if has_long_clips else short_sec_total) or case_clips[-1]["dur"]
     all_audio_sec = sum(c["dur"] for c in case_clips)
 
-    est_per_model = [bench_mod.estimate_model_seconds(mt, all_audio_sec) for _n, _d, mt in models]
+    cached_map = cached_builtin_map if isinstance(cached_builtin_map, dict) else {}
+    est_per_model = []
+    for _n, _d, mt in models:
+        if mode == "builtin_only" and _n in cached_map and cached_map[_n].get("ok"):
+            est_per_model.append(0.1)
+        elif mode == "all" and _n in cached_map and cached_map[_n].get("ok"):
+            rem_sec = sum(c["dur"] for c in custom_clips)
+            est_per_model.append(bench_mod.estimate_model_seconds(mt, rem_sec) if rem_sec > 0 else 0.1)
+        else:
+            est_per_model.append(bench_mod.estimate_model_seconds(mt, all_audio_sec))
     est_total = max(1.0, sum(est_per_model))
     completed_weight = 0.0
 
@@ -1504,11 +1622,26 @@ def run_benchmark(
 
         future_est = sum(est_per_model[m_idx:])
         cur_model_est = est_per_model[m_idx - 1]
+        cached_row = cached_map.get(name) if (has_accuracy and name in cached_map and cached_map[name].get("ok")) else None
+
+        # 命中有效内置缓存且无需跑真声：零加载直接复用
+        if cached_row is not None and (mode == "builtin_only" or (mode == "all" and not custom_clips)):
+            reused = dict(cached_row)
+            reused["path"] = d
+            reused["from_cache"] = True
+            results.append(reused)
+            completed_weight += cur_model_est
+            continue
+
+        clips_to_run = custom_clips if (cached_row is not None and mode == "all" and custom_clips) else case_clips
+        run_audio_sec = sum(c["dur"] for c in clips_to_run) or 0.1
+        run_total_cases = len(clips_to_run)
+
         elapsed = time.perf_counter() - t_bench0
         _emit_detail({
             "phase": "load", "model_idx": m_idx, "model_total": total_models,
             "model_name": name, "model_type": mtype,
-            "case_idx": 0, "case_total": total_cases, "case_label": "",
+            "case_idx": 0, "case_total": run_total_cases, "case_label": "",
             "fraction": min(0.98, completed_weight / est_total),
             "elapsed_s": elapsed,
             "eta_s": max(1.0, cur_model_est + future_est),
@@ -1524,8 +1657,9 @@ def run_benchmark(
                 return {"cancelled": True, "results": results}
 
             progress("decode", name)
-            # 用最短用例预热 ONNX 会话
-            eng.recognize(case_clips[0]["samples"])
+            # 用最短片段预热 ONNX 会话（截取 ≤2s 避免 60s 长真声预热过慢）
+            warm_arr = clips_to_run[0]["samples"]
+            eng.recognize(warm_arr[: min(len(warm_arr), SAMPLE_RATE * 2)])
             if _cancelled():
                 return {"cancelled": True, "results": results}
 
@@ -1535,6 +1669,10 @@ def run_benchmark(
             total_hyp_tokens = 0
             total_tok_denom = 0
             total_edit_dist = 0
+            builtin_hyp_tokens = 0
+            builtin_tok_denom = 0
+            builtin_edit_dist = 0
+            builtin_punct_scores = []
             field_tok_denom = 0
             field_edit_dist = 0
             custom_tok_denom = 0
@@ -1544,23 +1682,23 @@ def run_benchmark(
             done_audio_in_model = 0.0
             done_decode_in_model = 0.0
 
-            for c_idx, clip in enumerate(case_clips, 1):
+            for c_idx, clip in enumerate(clips_to_run, 1):
                 if _cancelled():
                     return {"cancelled": True, "results": results}
 
                 # 滚动 ETA：首条用例用粗估，之后按实测 RTF 动态更新本模型剩余耗时
-                rem_audio = max(0.0, all_audio_sec - done_audio_in_model)
+                rem_audio = max(0.0, run_audio_sec - done_audio_in_model)
                 if done_audio_in_model > 0:
                     obs_rtf = done_decode_in_model / done_audio_in_model
                     rem_this = rem_audio * obs_rtf
                 else:
                     rem_this = max(0.5, cur_model_est - load_s)
                 elapsed = time.perf_counter() - t_bench0
-                cur_frac = (completed_weight + cur_model_est * ((c_idx - 0.5) / max(total_cases, 1))) / est_total
+                cur_frac = (completed_weight + cur_model_est * ((c_idx - 0.5) / max(run_total_cases, 1))) / est_total
                 _emit_detail({
                     "phase": "case", "model_idx": m_idx, "model_total": total_models,
                     "model_name": name, "model_type": mtype,
-                    "case_idx": c_idx, "case_total": total_cases,
+                    "case_idx": c_idx, "case_total": run_total_cases,
                     "case_label": clip["label_zh"],
                     "case_label_zh": clip["label_zh"],
                     "case_label_en": clip["label_en"],
@@ -1570,8 +1708,15 @@ def run_benchmark(
                 })
 
                 tc0 = time.perf_counter()
-                hyp = eng.recognize(clip["samples"])
+                if clip.get("is_custom"):
+                    hyp = transcribe_clip_realistic(
+                        eng, clip["samples"], use_vad=True, cancel_event=cancel_event
+                    )
+                else:
+                    hyp = eng.recognize(clip["samples"])
                 dt = time.perf_counter() - tc0
+                if _cancelled():
+                    return {"cancelled": True, "results": results}
 
                 done_audio_in_model += clip["dur"]
                 done_decode_in_model += dt
@@ -1584,10 +1729,11 @@ def run_benchmark(
                 item_detail = {
                     "id": clip["id"],
                     "category": clip.get("category", ""),
-                    "is_field": bool(clip.get("is_field", False)),
+                    "is_field": bool(clip.get("is_field", False) and not clip.get("is_custom", False)),
                     "is_custom": bool(clip.get("is_custom", False)),
                     "label_zh": clip["label_zh"],
                     "label_en": clip["label_en"],
+                    "wav_path": clip.get("wav_path", ""),
                     "dur": round(clip["dur"], 2),
                     "rtf": round(dt / clip["dur"], 3) if clip["dur"] else 0.0,
                     "ref": clip["ref_text"],
@@ -1599,7 +1745,12 @@ def run_benchmark(
                     total_hyp_tokens += sc["hyp_tokens"]
                     total_tok_denom += denom
                     total_edit_dist += sc["edit_distance"]
-                    if clip.get("is_field"):
+                    if not clip.get("is_custom"):
+                        builtin_hyp_tokens += sc["hyp_tokens"]
+                        builtin_tok_denom += denom
+                        builtin_edit_dist += sc["edit_distance"]
+                        builtin_punct_scores.append(sc["punct_pct"])
+                    if clip.get("is_field") and not clip.get("is_custom"):
                         field_tok_denom += denom
                         field_edit_dist += sc["edit_distance"]
                     if clip.get("is_custom"):
@@ -1610,51 +1761,75 @@ def run_benchmark(
                     item_detail["punct_pct"] = sc["punct_pct"]
                 case_details.append(item_detail)
 
-            rtf_s = round(short_decode / short_sec_total, 3) if short_sec_total else 0.0
-            rtf_l = round(long_decode / long_sec_total, 3) if long_sec_total else 0.0
-            acc_pct = (
-                round(max(0.0, (1.0 - total_edit_dist / max(total_tok_denom, 1)) * 100.0), 1)
-                if has_accuracy
-                else None
-            )
-            field_acc_pct = (
-                round(max(0.0, (1.0 - field_edit_dist / max(field_tok_denom, 1)) * 100.0), 1)
-                if has_accuracy and field_tok_denom > 0
-                else None
-            )
-            custom_acc_pct = (
-                round(max(0.0, (1.0 - custom_edit_dist / max(custom_tok_denom, 1)) * 100.0), 1)
-                if has_accuracy and custom_tok_denom > 0
-                else None
-            )
-            punct_pct = (
-                round(sum(punct_scores) / max(len(punct_scores), 1), 1)
-                if has_accuracy and punct_scores
-                else None
-            )
-            # 防止仅吐孤立标点（如 "。"）、匹配度 0% 的失效模型被误判可用并标成「极快」
-            ok = (total_chars > 0) and (
-                not has_accuracy
-                or (total_hyp_tokens > 0 and acc_pct is not None and acc_pct >= 20.0)
-            )
-            results.append({
-                "name": name,
-                "path": d,
-                "type": mtype,
-                "load_s": round(load_s, 1),
-                "rtf_short": rtf_s,
-                "rtf_long": rtf_l,
-                "est_wait_10s": round(10.0 * rtf_l, 1),
-                "speed_tier": bench_mod.speed_tier_key(rtf_l, ok),
-                "accuracy_pct": acc_pct,
-                "field_accuracy_pct": field_acc_pct,
-                "custom_accuracy_pct": custom_acc_pct,
-                "custom_count": custom_count,
-                "punct_pct": punct_pct,
-                "chars": len(case_details[0]["hyp"]) if case_details else 0,
-                "ok": ok,
-                "cases": case_details,
-            })
+            if cached_row is not None and mode == "all" and custom_clips:
+                # 合并：保留缓存的内置集统计与明细，仅刷新真声列与真声明细
+                merged = dict(cached_row)
+                merged["path"] = d
+                merged["from_cache"] = True
+                custom_acc_pct = (
+                    round(max(0.0, (1.0 - custom_edit_dist / max(custom_tok_denom, 1)) * 100.0), 1)
+                    if custom_tok_denom > 0
+                    else None
+                )
+                merged["custom_accuracy_pct"] = custom_acc_pct
+                merged["custom_count"] = custom_count
+                builtin_only_cases = [c for c in (cached_row.get("cases") or []) if not c.get("is_custom")]
+                merged["cases"] = case_details + builtin_only_cases
+                results.append(merged)
+            else:
+                rtf_s = round(short_decode / short_sec_total, 3) if short_sec_total else 0.0
+                if has_long_clips:
+                    rtf_l = round(long_decode / long_sec_total, 3) if long_sec_total else 0.0
+                else:
+                    rtf_l = rtf_s
+                # 严守内置/真声正交：含内置集时 accuracy_pct/punct_pct 严格只算内置集，绝不被个人真声污染
+                if has_accuracy:
+                    if builtin_tok_denom > 0:
+                        acc_pct = round(max(0.0, (1.0 - builtin_edit_dist / max(builtin_tok_denom, 1)) * 100.0), 1)
+                        punct_pct = round(sum(builtin_punct_scores) / max(len(builtin_punct_scores), 1), 1) if builtin_punct_scores else None
+                        eff_hyp_tokens = builtin_hyp_tokens
+                    else:
+                        acc_pct = round(max(0.0, (1.0 - total_edit_dist / max(total_tok_denom, 1)) * 100.0), 1)
+                        punct_pct = round(sum(punct_scores) / max(len(punct_scores), 1), 1) if punct_scores else None
+                        eff_hyp_tokens = total_hyp_tokens
+                else:
+                    acc_pct = None
+                    punct_pct = None
+                    eff_hyp_tokens = total_hyp_tokens
+                field_acc_pct = (
+                    round(max(0.0, (1.0 - field_edit_dist / max(field_tok_denom, 1)) * 100.0), 1)
+                    if has_accuracy and field_tok_denom > 0
+                    else None
+                )
+                custom_acc_pct = (
+                    round(max(0.0, (1.0 - custom_edit_dist / max(custom_tok_denom, 1)) * 100.0), 1)
+                    if has_accuracy and custom_tok_denom > 0
+                    else None
+                )
+                # 防止仅吐孤立标点（如 "。"）、匹配度 0% 的失效模型被误判可用并标成「极快」
+                ok = (total_chars > 0) and (
+                    not has_accuracy
+                    or (eff_hyp_tokens > 0 and acc_pct is not None and acc_pct >= 20.0)
+                )
+                results.append({
+                    "name": name,
+                    "path": d,
+                    "type": mtype,
+                    "load_s": round(load_s, 1),
+                    "rtf_short": rtf_s,
+                    "rtf_long": rtf_l,
+                    "est_wait_10s": round(10.0 * rtf_l, 1),
+                    "speed_tier": bench_mod.speed_tier_key(rtf_l, ok),
+                    "accuracy_pct": acc_pct,
+                    "field_accuracy_pct": field_acc_pct,
+                    "custom_accuracy_pct": custom_acc_pct,
+                    "custom_count": custom_count,
+                    "punct_pct": punct_pct,
+                    "chars": len(case_details[0]["hyp"]) if case_details else 0,
+                    "ok": ok,
+                    "from_cache": False,
+                    "cases": case_details,
+                })
         except Exception as exc:
             perf_log("benchmark model %s failed: %s" % (name, exc))
             results.append({
@@ -1673,28 +1848,37 @@ def run_benchmark(
                 "punct_pct": 0.0 if has_accuracy else None,
                 "chars": 0,
                 "ok": False,
+                "from_cache": False,
                 "error": str(exc),
                 "cases": [],
             })
         finally:
             eng = None
-            if _cancelled():
-                gc.collect()
+            gc.collect()
         completed_weight += cur_model_est
 
     if _cancelled():
         return {"cancelled": True, "results": results}
 
     if has_accuracy:
-        # 严格按「实战识别准确度第一」降序排列（困难工况+真声优先 -> 综合字准 -> 速度更优；失败模型沉底）
-        results.sort(
-            key=lambda r: (
-                0 if r.get("ok") else 1,
-                -(float(r["field_accuracy_pct"]) if r.get("field_accuracy_pct") is not None else (float(r["accuracy_pct"]) if r.get("accuracy_pct") is not None else -1.0)),
-                -(float(r["accuracy_pct"]) if r.get("accuracy_pct") is not None else -1.0),
-                float(r.get("rtf_long", 99.0)),
+        if mode == "custom_only":
+            results.sort(
+                key=lambda r: (
+                    0 if r.get("ok") else 1,
+                    -(float(r["custom_accuracy_pct"]) if r.get("custom_accuracy_pct") is not None else -1.0),
+                    float(r.get("rtf_long", 99.0)),
+                )
             )
-        )
+        else:
+            # 严格按「实战识别准确度第一」降序排列（内置实战工况 -> 综合字准 -> 速度更优；失败模型沉底）
+            results.sort(
+                key=lambda r: (
+                    0 if r.get("ok") else 1,
+                    -(float(r["field_accuracy_pct"]) if r.get("field_accuracy_pct") is not None else (float(r["custom_accuracy_pct"]) if r.get("custom_accuracy_pct") is not None else (float(r["accuracy_pct"]) if r.get("accuracy_pct") is not None else -1.0))),
+                    -(float(r["accuracy_pct"]) if r.get("accuracy_pct") is not None else -1.0),
+                    float(r.get("rtf_long", 99.0)),
+                )
+            )
         recos = bench_mod.pick_recommendations(results)
     else:
         usable = [r for r in results if r["ok"] and r["rtf_long"] < 1.0]
@@ -1712,6 +1896,7 @@ def run_benchmark(
         "long_sec": round(long_sec_total, 1),
         "suite_version": suite_version,
         "has_accuracy": has_accuracy,
+        "mode": mode,
         "case_count": total_cases,
         "field_case_count": field_case_count,
         "custom_count": custom_count,

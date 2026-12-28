@@ -515,14 +515,15 @@ try:
     tray_stub.controller = _StubCtrl(str(mroot))
     sub_populated = M.Tray._build_model_submenu(tray_stub)
     sub_items = list(sub_populated.items)
-    # 9 models + sep + asr_lang_submenu + sep + refresh + choose_other + open_dir + sep + benchmark + custom_voice = 18 items
-    check("6a populated submenu contains friendly labels + radio check + asr_lang + actions + benchmark + custom voice",
-          len(sub_items) == 18
+    # 9 models + sep + asr_lang_submenu + sep + refresh + choose_other + open_dir + sep + benchmark + custom_voice + combo = 19 items
+    check("6a populated submenu contains friendly labels + radio check + asr_lang + actions + benchmark + custom voice + combo",
+          len(sub_items) == 19
           and any("m-zipformer [Zipformer]" in str(it.text) and getattr(it, "radio", False) for it in sub_items)
           and any("m-whisper-turbo [Whisper]" in str(it.text) and getattr(it, "radio", False) for it in sub_items)
           and any(i18n.t("menu_open_asr_dir") == str(it.text) for it in sub_items)
           and any(i18n.t("menu_benchmark") == str(it.text) for it in sub_items)
-          and any(i18n.t("menu_custom_voice_record") == str(it.text) for it in sub_items),
+          and any(i18n.t("menu_custom_voice_record") == str(it.text) for it in sub_items)
+          and any(i18n.t("menu_combo_benchmark") == str(it.text) for it in sub_items),
           "count=%d" % len(sub_items))
 finally:
     P.MODEL_DIR = orig_p_mdir
@@ -535,11 +536,12 @@ try:
     tray_stub.controller = _StubCtrl(str(empty_dir))
     sub_empty = M.Tray._build_model_submenu(tray_stub)
     empty_items = list(sub_empty.items)
-    # 1 placeholder + sep + asr_lang + sep + refresh + choose_other + open_dir + sep + benchmark + custom_voice = 10 items
-    check("6b empty dir submenu never empty (shows disabled placeholder + asr_lang + actions + benchmark)",
-          len(empty_items) == 10
+    # 1 placeholder + sep + asr_lang + sep + refresh + choose_other + open_dir + sep + benchmark + custom_voice + combo = 11 items
+    check("6b empty dir submenu never empty (shows disabled placeholder + asr_lang + actions + benchmark + combo)",
+          len(empty_items) == 11
           and any(i18n.t("menu_models_empty") in str(it.text) for it in empty_items)
-          and any(i18n.t("menu_benchmark") == str(it.text) for it in empty_items),
+          and any(i18n.t("menu_benchmark") == str(it.text) for it in empty_items)
+          and any(i18n.t("menu_combo_benchmark") == str(it.text) for it in empty_items),
           "count=%d" % len(empty_items))
 finally:
     P.MODEL_DIR = orig_p_mdir

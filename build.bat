@@ -127,7 +127,7 @@ rem ---------------------------------------------------------------------------
 rem GATE 1: compile every module
 rem ---------------------------------------------------------------------------
 echo [TEST] compile check ...
-"%PY%" -m py_compile src/main.py src/pipeline.py src/vad.py src/bench_suite.py src/semantic.py src/semantic_bench.py src/icons.py src/hotkeys.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py
+"%PY%" -m py_compile src/main.py src/pipeline.py src/vad.py src/bench_suite.py src/bench_cache.py src/combo_bench.py src/bench_center.py src/semantic.py src/semantic_bench.py src/icons.py src/hotkeys.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py
 if errorlevel 1 (
   echo [ERROR] compile check failed.
   if not defined NOPAUSE pause
@@ -292,6 +292,7 @@ echo [BUILD] PyInstaller onedir noconsole ...
   --hidden-import pyperclip ^
   --hidden-import pystray ^
   --hidden-import PIL.ImageDraw ^
+  --hidden-import winsound ^
   --collect-all sherpa_onnx ^
   --collect-all sounddevice ^
   src\main.py
@@ -365,6 +366,11 @@ if not exist "%RELEASE_DIR%\_internal\resources\vad\silero_vad.onnx" (
 )
 if not exist "%RELEASE_DIR%\_internal\resources\bench\manifest.json" (
   echo [ERROR] bundled benchmark manifest missing from the release: _internal\resources\bench\manifest.json.
+  if not defined NOPAUSE pause
+  exit /b 1
+)
+if not exist "%RELEASE_DIR%\_internal\winsound.pyd" (
+  echo [ERROR] winsound runtime missing from the release: _internal\winsound.pyd.
   if not defined NOPAUSE pause
   exit /b 1
 )
