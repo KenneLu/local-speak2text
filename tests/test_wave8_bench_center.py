@@ -552,22 +552,25 @@ try:
         M.AsrEngine = orig_asr_cls2
         ctrl._select_llm_model = orig_sel_llm
 
-    # 托盘右键菜单徽标显示 + 零未缓存扫盘
+    # 托盘顶层唯一「模型评测中心…」入口 + 两个子菜单瘦身无重复评测项 + 紧凑徽标显示
     BC.save_bench_cache(BC.load_bench_cache(cache_p))  # 写入默认 USER_DATA_DIR/bench-cache.json
     tray = object.__new__(M.Tray)
     tray.controller = ctrl
     tray.status_text = "ready"
+    top_menu = M.Tray._build_menu(tray)
+    top_texts = [str(it.text) for it in top_menu.items if not getattr(it, "separator", False)]
     sub_asr = M.Tray._build_model_submenu(tray)
     sub_llm = M.Tray._build_llm_submenu(tray)
     asr_texts = [str(it.text) for it in sub_asr.items if not getattr(it, "separator", False)]
     llm_texts = [str(it.text) for it in sub_llm.items if not getattr(it, "separator", False)]
-    check("4h tray submenus display compact cached score badges and combo benchmark entry",
-          any("真声91%" in x for x in asr_texts)
+    check("4h tray uses single top-level Benchmark Center entry, clean submenus with zero duplicate benchmark items, and compact score badges",
+          i18n.t("menu_bench_center") in top_texts
+          and i18n.t("menu_bench_center") not in asr_texts
+          and i18n.t("menu_bench_center") not in llm_texts
+          and any("真声91%" in x for x in asr_texts)
           and any("实战89%" in x for x in asr_texts)
-          and any("22/24" in x for x in llm_texts)
-          and i18n.t("menu_combo_benchmark") in asr_texts
-          and i18n.t("menu_combo_benchmark") in llm_texts,
-          repr((asr_texts[:3], llm_texts[:4])))
+          and any("22/24" in x for x in llm_texts),
+          repr((asr_texts, llm_texts)))
 
     # 4j: 生产路径 Controller._start_combo_benchmark 通过真实 find_llm_assets()["server"] 正常启动（不误报缺少 llama-server.exe）
     combo_srv_seen = []
@@ -653,6 +656,19 @@ try:
     finally:
         ev_bg_test.set()
         M.run_benchmark = orig_rb_4l
+
+    # 4m: 再次点击顶层入口（initial_tab=None）自动记住上次停留页签
+    bc_mem = ctrl.open_bench_center(initial_tab="llm", custom_dir=cdir, cache_path=cache_p)
+    overlay.root.update()
+    bc_mem.close()
+    overlay.root.update()
+    bc_reopen = ctrl.open_bench_center(initial_tab=None, custom_dir=cdir, cache_path=cache_p)
+    overlay.root.update()
+    remembered_tab = bc_reopen.current_tab_key()
+    bc_reopen.close()
+    overlay.root.update()
+    check("4m reopening Benchmark Center with initial_tab=None remembers last visited tab",
+          remembered_tab == "llm", repr(remembered_tab))
 
     # 英文界面开窗无异常且 Tab 1 按钮无裁切
     i18n.init("en")

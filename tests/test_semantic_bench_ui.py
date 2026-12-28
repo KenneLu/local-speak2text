@@ -266,18 +266,17 @@ try:
           len(getattr(overlay, "_app_icon_refs", [])) == 3,
           "refs=%d" % len(getattr(overlay, "_app_icon_refs", [])))
 
-    # 4b: 托盘业务区精简为 4 项，偏好区包含「麦克风增益 (0 dB) ▸」子菜单
+    # 4b: 托盘业务区为对称引擎子菜单 + 唯一共享入口「模型评测中心…」，偏好区包含「麦克风增益 (0 dB) ▸」子菜单
     tray = object.__new__(M.Tray)
     tray.controller = ctrl
     tray.status_text = "LocalSpeak2Text - 就绪 [sense_voice]"
     menu_off = M.Tray._build_menu(tray)
     top_texts = [str(it.text) for it in menu_off.items if not getattr(it, "separator", False)]
     expected_gain_title = i18n.t("menu_mic_gain_submenu") % "0 dB"
-    check("4b tray top-level uses symmetric ASR/LLM submenus and has Mic gain dB submenu in preferences",
+    check("4b tray top-level uses symmetric ASR/LLM submenus, single unified Benchmark Center entry, and Mic gain dB submenu",
           i18n.t("menu_asr_submenu") in top_texts
           and i18n.t("menu_llm_submenu") in top_texts
-          and i18n.t("menu_benchmark") not in top_texts
-          and i18n.t("menu_semantic_benchmark") not in top_texts
+          and i18n.t("menu_bench_center") in top_texts
           and expected_gain_title in top_texts,
           repr(top_texts))
 

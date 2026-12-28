@@ -489,10 +489,6 @@ class Tray:
         items.append(pystray.MenuItem(i18n.t("menu_refresh_models"), self._refresh_models))
         items.append(pystray.MenuItem(i18n.t("menu_choose_model"), self._choose_model))
         items.append(pystray.MenuItem(i18n.t("menu_open_asr_dir"), self._open_asr_dir))
-        items.append(pystray.Menu.SEPARATOR)
-        items.append(pystray.MenuItem(i18n.t("menu_benchmark"), self._open_bench_center_asr))
-        items.append(pystray.MenuItem(i18n.t("menu_custom_voice_record"), self._open_bench_center_voice))
-        items.append(pystray.MenuItem(i18n.t("menu_combo_benchmark"), self._open_bench_center_combo))
         return pystray.Menu(*items)
 
     @staticmethod
@@ -592,9 +588,6 @@ class Tray:
         items.append(pystray.MenuItem(i18n.t("menu_refresh_llm_models"), self._refresh_llm_models))
         items.append(pystray.MenuItem(i18n.t("menu_choose_llm_model"), self._choose_llm_model))
         items.append(pystray.MenuItem(i18n.t("menu_open_llm_dir"), self._open_llm_dir))
-        items.append(pystray.Menu.SEPARATOR)
-        items.append(pystray.MenuItem(i18n.t("menu_semantic_benchmark"), self._open_bench_center_llm))
-        items.append(pystray.MenuItem(i18n.t("menu_combo_benchmark"), self._open_bench_center_combo))
         return pystray.Menu(*items)
 
     @staticmethod
@@ -655,9 +648,10 @@ class Tray:
             # ③ 默认入口（双击托盘）：使用指引
             pystray.MenuItem(i18n.t("menu_help"), self._show_help, default=True),
             pystray.Menu.SEPARATOR,
-            # ④ 业务区（4 项：语音模型 / 语义整理 / 共享热词 / 共享 AI 一键导入）
+            # ④ 业务区（5 项：语音模型 / 语义整理 / 一体化模型评测中心 / 共享热词 / 共享 AI 一键导入）
             pystray.MenuItem(i18n.t("menu_asr_submenu"), self._build_model_submenu()),
             pystray.MenuItem(llm_title, self._build_llm_submenu()),
+            pystray.MenuItem(i18n.t("menu_bench_center"), self._open_bench_center),
             pystray.MenuItem(i18n.t("menu_edit_hotwords"), self._edit_hotwords),
             pystray.MenuItem(i18n.t("menu_copy_model_prompt"), self._copy_model_prompt),
             pystray.Menu.SEPARATOR,
@@ -885,17 +879,8 @@ class Tray:
     def _open_custom_voice_dialog(self, icon, item):
         self.controller.ui_q.put(("open_custom_voice_dialog",))
 
-    def _open_bench_center_asr(self, icon, item):
-        self.controller.ui_q.put(("open_bench_center", "asr"))
-
-    def _open_bench_center_voice(self, icon, item):
-        self.controller.ui_q.put(("open_bench_center", "voice"))
-
-    def _open_bench_center_combo(self, icon, item):
-        self.controller.ui_q.put(("open_bench_center", "combo"))
-
-    def _open_bench_center_llm(self, icon, item):
-        self.controller.ui_q.put(("open_bench_center", "llm"))
+    def _open_bench_center(self, icon, item):
+        self.controller.ui_q.put(("open_bench_center", None))
 
     def _refresh_models(self, icon, item):
         self.controller.ui_q.put(("refresh_models",))
@@ -1256,6 +1241,7 @@ class Controller:
         self._bench_kind = None
         self._bench_in_center = False
         self._bench_center = None
+        self._bench_center_last_tab = None
         self._pending_combo_llm = None
         self._bench_resume_semantic = False
         self._bench_win = None
@@ -2586,7 +2572,7 @@ class Controller:
         elif kind == "open_custom_voice_dialog":
             self._open_custom_voice_dialog()
         elif kind == "open_bench_center":
-            self.open_bench_center(initial_tab=ev[1] if len(ev) > 1 else "asr")
+            self.open_bench_center(initial_tab=ev[1] if len(ev) > 1 else None)
         elif kind == "select_asr_language":
             self._select_asr_language(ev[1])
         elif kind == "toggle_semantic":
@@ -3861,15 +3847,27 @@ class Controller:
         }
         return win
 
-    def open_bench_center(self, initial_tab="asr", recorder_factory=None, custom_dir=None, cache_path=None):
-        """打开或置前单实例一体化模型评测中心（非置顶、不锁听写热键）。"""
+    def open_bench_center(self, initial_tab=None, recorder_factory=None, custom_dir=None, cache_path=None):
+        """打开或置前单实例一体化模型评测中心（非置顶、不锁听写热键；支持记忆上次停留页签与智能落页）。"""
         existing = getattr(self, "_bench_center", None)
         if existing is not None and existing.exists():
             existing.bring_to_front(initial_tab)
             return existing
+        resolved_tab = initial_tab
+        if not resolved_tab:
+            resolved_tab = getattr(self, "_bench_center_last_tab", None)
+        if not resolved_tab:
+            try:
+                cache_data = bench_cache.load_bench_cache(cache_path)
+                if isinstance(cache_data.get("combo"), dict) and cache_data["combo"].get("results"):
+                    resolved_tab = "combo"
+                else:
+                    resolved_tab = "asr"
+            except Exception:
+                resolved_tab = "asr"
         bc = bench_center.BenchCenterWindow(
             self,
-            initial_tab=initial_tab,
+            initial_tab=resolved_tab,
             recorder_factory=recorder_factory,
             custom_dir=custom_dir,
             cache_path=cache_path,

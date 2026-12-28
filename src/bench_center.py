@@ -311,6 +311,7 @@ class BenchCenterWindow:
         if self._recorder is not None and self._recorder.is_running():
             self._v_stop_recording(save=False)
         cur = self.current_tab_key()
+        self.ctrl._bench_center_last_tab = cur
         if cur == "combo":
             self.refresh_combo_selectors()
             self._c_update_voice_summary()
@@ -326,6 +327,13 @@ class BenchCenterWindow:
                 self.ctrl._bench_center = None
 
     def _cleanup_resources(self):
+        if not self._closed:
+            try:
+                idx = self.nb.index(self.nb.select())
+                if 0 <= idx < len(_TAB_KEYS):
+                    self.ctrl._bench_center_last_tab = _TAB_KEYS[idx]
+            except Exception:
+                pass
         self._closed = True
         bench_cache.stop_wav_playback()
         self._stop_meter_timer()
