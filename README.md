@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Local, offline speech-to-text dictation for Windows. Hold a hotkey, speak, text lands at your cursor. Multi-engine ASR (SenseVoice / x-asr-zipformer / Qwen3-ASR / FireRedASR2-CTC & AED / Fun-ASR-Nano / Paraformer) with ONNX metadata auto-detection and bundled Silero neural VAD, 100% on-device.
+Local, offline speech-to-text dictation for Windows. Hold a hotkey, speak, text lands at your cursor. Multi-engine ASR (SenseVoice / x-asr-zipformer / Whisper / Qwen3-ASR / FireRedASR2-CTC & AED / Fun-ASR-Nano / Paraformer) with ONNX metadata auto-detection and bundled Silero neural VAD, 100% on-device.
 
 A tiny Windows tray tool: by default, hold **Right-Ctrl** and speak — a floating window shows the text live; release and it is typed into whatever window you are in. **Left-Ctrl+Space** toggles continuous mode (both hotkeys and debounce timings are customizable via Tray > **Hotkey settings...**, with built-in mistouch and release-bounce protection). Audio never leaves the machine. Only one instance runs at a time: starting it again never shows an error dialog, it just asks the running instance to remind you with a tray balloon.
 
@@ -22,7 +22,7 @@ Default hotkeys below can be customized, cleared (disabled), or reset to default
 | Left-Ctrl+Space (`lctrl+space`) | Toggle continuous mode: speak and text keeps flowing. Press again to finish and type (does not hijack `Ctrl+Shift+Space` or other combos) |
 | Esc | Cancel the current utterance (nothing is typed; reserved globally) |
 
-Tray menu (right-click the icon): **Guide**, **Speech models (ASR) ▸** (auto-detected radio list, refresh, choose/open folder, **Benchmark speech models**), **Semantic polish (LLM) ▸** (enable toggle with top-level `(On)` indicator, multi-GGUF radio list with sizes, refresh, choose/open folder, **Benchmark semantic models**), **Edit hotwords...**, **Copy AI one-click model setup prompt** (unified ASR + multi-tier LLM hardware-aware wizard), **Open log folder**, **Microphone gain (0 dB) ▸** (privacy-first zero-recording auto-calibration wizard + 9 manual pre-VAD steps from `-10 dB` to `+30 dB`), **Hotkey settings...**, **Start with Windows**, **Language** (中文/English), check for updates, quit.
+Tray menu (right-click the icon): **Guide**, **Speech models (ASR) ▸** (auto-detected radio list, **Recognition language (Chinese-first) ▸**, refresh, choose/open folder, **Benchmark speech models**, **Record my voice sample...**), **Semantic polish (LLM) ▸** (enable toggle with top-level `(On)` indicator, multi-GGUF radio list with sizes, refresh, choose/open folder, **Benchmark semantic models**), **Edit hotwords...**, **Copy AI one-click model setup prompt** (unified accuracy-first ASR + multi-tier LLM hardware-aware wizard), **Open log folder**, **Microphone gain (0 dB) ▸** (privacy-first zero-recording auto-calibration wizard + 11 fine 3 dB pre-VAD steps from `-6 dB` to `+24 dB`), **Hotkey settings...**, **Start with Windows**, **Language** (中文/English), check for updates, quit.
 
 ## Models
 
@@ -32,6 +32,7 @@ Drop a model folder under `asr-modules\` next to the exe — the type is auto-de
 |---|---|---|---|
 | `model*.onnx` + `tokens.txt` (`sense_voice` metadata) | SenseVoice | Punct + ITN | No |
 | `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx` + `tokens.txt` | Zipformer Transducer (`x-asr-zipformer`) | Punct (model-dependent) | Yes (`modified_beam_search`) |
+| `*encoder*.onnx` + `*decoder*.onnx` + `*tokens*.txt` (Whisper metadata) | Whisper (e.g. `whisper-large-v3-turbo`) | Partial (>28s auto-chunked) | No |
 | `conv_frontend*.onnx` + `encoder*.onnx` + `decoder*.onnx` + `tokenizer/` | Qwen3-ASR | Punct | Yes |
 | `model*.onnx` + `tokens.txt` (`fire-red-asr-2-ctc` metadata) | FireRedASR2-CTC | Optional sibling CT-Transformer | No |
 | `model*.onnx` + `tokens.txt` (`paraformer` metadata) | Paraformer | Optional sibling CT-Transformer | No |
@@ -40,21 +41,23 @@ Drop a model folder under `asr-modules\` next to the exe — the type is auto-de
 
 Ready-made int8 packages: [sherpa-onnx ASR releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) and [punctuation releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models). Or click **Copy AI one-click model setup prompt** in the tray — the interactive prompt guides an AI assistant to inspect your CPU/RAM/GPU first, compare architecture routes (plain ASR vs Fast/Balanced/High-Quality LLM tiers vs GPU offload), propose 1–3 choices with estimates, wait for your confirmation before downloading, and run an isolated self-test.
 
-**Benchmark speech models** (Tray > **Speech models (ASR) ▸**) synthesizes and version-caches a built-in 6-case (~50.6s) offline standard test suite via Windows `System.Speech` (zero external network/deps; differential version updates), shows live progress and rolling ETA (closing the window cancels the background worker immediately; **Run in background** hides it and auto-opens results when done), and reports plain-language speed tiers + RTF, mixed CN/EN Match %, separate Punct %, per-case red-highlighted diff breakdown, two-tier recommendations, and a one-click model switch button.
+**Benchmark speech models** (Tray > **Speech models (ASR) ▸**) synthesizes and version-caches the built-in **v2.0.0 field-stress suite** (8 cases, ~80.8s: only 25% clean baseline and 75% realistic desk stress covering quiet office noise, simulated vocal fry, fast speech + room reflections, slow paused CN/EN, mixed cadence, and noisy long speech via Windows `System.Speech` + deterministic acoustic degradation), and optionally includes local personal voice clips recorded via **Record my voice sample...** (`%LOCALAPPDATA%\local-speak2text\custom-bench\`, never uploaded, clearable in one click). Ranking strictly puts **real-world field accuracy first** (symmetric Chinese↔Arabic numeral normalization removes non-ITN bias; zero punctuation penalty), with rolling ETA, background execution, per-case red-highlighted diffs, and one-click model switching.
 
-Measured on the dev machine (Intel Core i7-10700, 8 CPU threads, 6-case standard suite v1.0.0, 50.56s total):
+Measured on the dev machine (Intel Core i7-10700, 8 pure-CPU threads, v2.0.0 8-case field-stress suite, 80.8s total, ranked descending by **Field Accuracy**):
 
-| Model | Disk | Load | RAM+ | RTF (short/long) | Match % | Punct % | Notes |
-|---|---|---|---|---|---|---|---|
-| **SenseVoice-Small int8** | 228.5 MB | 1.31s | +347 MB | **0.024 / 0.023** | **99.5%** | **92.5%** | Default daily pick; built-in punct & number/date ITN |
-| **x-asr-zipformer-zh-en-punct int8** (greedy) | 167.9 MB | 2.17s | +394 MB | **0.028 / 0.024** | 89.7%\* | 88.7% | Ultra-fast & tiny; 92.3–100% on the 5 non-ITN cases (slight acronym spacing) |
-| **x-asr-zipformer-zh-en-punct int8** (beam+hotwords) | 167.9 MB | 2.07s | +395 MB | 0.040 / 0.040 | 90.5%\* | 88.7% | 100% on all 5 non-ITN cases; native hotwords fix `VS Code` / `GitHub` |
-| Qwen3-ASR-0.6B int8 | 941.3 MB | 4.08s | +1858 MB | 0.209 / 0.239 | 90.5%\* | 84.1% | 100% on all 5 non-ITN cases even without hotwords; high RAM |
-| FireRedASR2-CTC + CT-Transformer int8 | 817.9 MB | 1.77s | +975 MB | 0.252 / 0.244 | 88.3%\* | 80.5% | Non-autoregressive CN; weaker on English tech words (88.0%) |
-| FireRedASR2-AED int8 | 1177.5 MB | 3.97s | +1557 MB | 0.416 / 0.526 | 89.6%\* | 0.0% | No punctuation; slow on long speech |
-| Fun-ASR-Nano-2512 int8 (`2025-12-30`) | 971.5 MB | 4.81s | +1189 MB | — | 0.0% | 4.8% | Upstream Windows `u8u8` int8 empty/repeat bug on `sherpa-onnx 2.0.4`; avoid this int8 build |
+| Model (`int8`) | Disk | Load | RTF | Wait / 10s | **Field % (6)** | Overall % (8) | Punct % | Notes |
+|---|---|---|---|---|---|---|---|---|
+| **x-asr-zipformer-zh-en-punct** | 167.9 MB | 2.1s | **0.025** | **0.2s** | **92.9%** | **94.1%** | **88.4%** | **#1 field accuracy leader**: tiny & instant, tops noise/vocal-fry/fast/long stress with native punct & hotwords |
+| **Paraformer-zh** | 213.0 MB | 1.2s | **0.018** | **0.2s** | **90.3%** | **91.9%** | 0.0% | **Mandarin noise powerhouse**: 97% quiet noise & 98% fast speech; no punct (pairs great with LLM polish); weaker on English tech terms |
+| **SenseVoice-Small (`zh`)** | 228.5 MB | 1.2s | **0.023** | **0.2s** | **88.8%** | **90.7%** | **88.2%** | **Shipped default**: built-in punct & ITN; default `zh` preserves CN/EN while preventing `auto` LID flips |
+| SenseVoice-Small (`auto`) | 228.5 MB | 1.2s | 0.023 | 0.2s | 88.8% | 90.7% | 86.7% | Prone to English LID collapse on quiet/vocal-fry voice; no longer default |
+| FireRedASR2-CTC (+ CT-Transformer) | 817.9 MB | 1.6s | 0.255 | 2.5s | 87.5% | 89.5% | 78.4% | Solid Mandarin noise resilience; weaker on English tech words (71%) |
+| Qwen3-ASR-0.6B | 941.3 MB | 3.6s | 0.214 | 2.1s | 86.9% | 89.0% | 82.9% | 100% on clean speech, but prone to hallucinations on quiet/noisy mixed speech (59% slow CN/EN); ~1.86 GB RAM |
+| FireRedASR2-AED | 1177.5 MB | 3.4s | 0.445 | 4.5s | 69.1% | 74.2% | 0.0% | Strong on quiet noise (97%) & fast speech (100%), but no punct, slow on long utterances, sensitive to heavy muffled fry |
+| Whisper-Large-v3-Turbo (`zh`) | 988.7 MB | 1.8s | 0.561 | 5.6s | 37.9% | 47.6% | 5.0% | 100% on clean speech, but `sherpa-onnx` greedy decode loops & drifts to Traditional Chinese under noise (best for clean English/multilingual) |
+| Fun-ASR-Nano-2512 (`2025-12-30`) | 971.5 MB | 4.9s | — | — | 0.0% | 0.0% | 7.7% | Upstream Windows `u8u8` int8 empty/repeat bug on `sherpa-onnx 2.0.4`; avoid this int8 build |
 
-\* Models without built-in ITN output Chinese numerals (`二零二六年`) on case `03_itn_numbers`, lowering total Match % by ~9 percentage points; `x-asr-zipformer (beam+hotwords)` and `Qwen3-ASR-0.6B` both score 100% across the other 5 cases. RTF = processing time ÷ audio duration (below 1.0 keeps up with speech; lower is faster).
+\* Every working model scored `100.0%` on both clean baseline cases, confirming symmetric numeral normalization removed the legacy -9% non-ITN penalty; ranking reflects true noise, vocal-fry, speech-rate, and pause robustness. RTF = decode time ÷ audio duration (lower is faster).
 
 ## Offline Semantic Polish (Optional)
 
@@ -84,11 +87,12 @@ Everything the app writes lives in `%LOCALAPPDATA%\local-speak2text\`, never in 
 config.json    settings (model folder, language, hotkey tuning, VAD settings)
 hotwords.txt   custom phrases (one per line, # comments; editable via Tray > Edit hotwords...)
 bench-suite\   versioned offline benchmark WAV cache (auto-generated & differentially updated)
+custom-bench\  local personal voice benchmark clips (created only when you record; never uploaded, clearable in one click)
 logs\          rotating app log and per-recognition timing metrics (transcript text omitted by default)
 logs\crash\    per-incident crash logs (keeps latest 10; falls back to %TEMP%\local-speak2text\crash\ when unwritable)
 ```
 
-Key settings: `language` (UI language `zh` / `en` / `auto`), `asr_language` (ASR language hint `auto` / `zh` / `en` / `yue` / `ja` / `ko`), `mic_gain_db` (pre-VAD microphone gain `-10..+30` dB in 5 dB steps with `0.85` soft-knee limiter, default `0`; also auto-calibratable via Tray > **Microphone gain ▸ Auto-calibrate microphone gain...** with zero recording), `vad_engine` (segmentation backend; defaults to bundled neural `silero`, with `ten` and `rms` fallback), `vad_threshold` (Silero voice threshold, default `0.35`), `min_silence_seconds` (pause split threshold, default `0.7`), `vad_onset_padding_seconds` (first-segment onset pre-roll, default `0.3`), `semantic_polish` (optional local LLM semantic polish, default `false`), `semantic_model_path` / `semantic_n_gpu_layers` (`0` CPU default, `-1` offload all layers with CPU fallback) / `semantic_threads` / `semantic_seg_timeout_seconds` (default `10.0`) / `semantic_finish_timeout_seconds` (default `8.0`), `update_repo` (`owner/repo`, enables update checks), `num_threads` (ONNX threads — 8 measured fastest on a 16-thread CPU), `model_dir`, `hotkey_hold` (default `rctrl`), `hotkey_toggle` (default `lctrl+space`), `hold_tap_ms` (mistouch tap delay, default `150` ms, `0..500`, `0` disables), `hold_release_debounce_ms` (release-bounce grace window, default `200` ms, `0..500`, `0` disables). Point `LOCAL_SPEAK2TEXT_CONFIG` at a config file for tests/portable use; `LOCAL_SPEAK2TEXT_DATA_DIR` redirects the whole data root (tests/CI must use it so they never share files with a running tray instance).
+Key settings: `language` (UI language `zh` / `en` / `auto`), `asr_language` (ASR language hint, defaults to `zh` to preserve CN/EN while preventing `SenseVoice auto` LID flips; options `auto` / `en` / `yue` / `ja` / `ko`), `mic_gain_db` (pre-VAD microphone gain `-6..+24` dB in fine 3 dB steps with `0.85` soft-knee limiter, default `0`, backward-compatible with `-10..+30`; also auto-calibratable via Tray > **Microphone gain ▸ Auto-calibrate microphone gain...** with zero recording), `vad_engine` (segmentation backend; defaults to bundled neural `silero`, with `ten` and `rms` fallback), `vad_threshold` (Silero voice threshold, default `0.35`), `min_silence_seconds` (pause split threshold, default `0.7`), `vad_onset_padding_seconds` (first-segment onset pre-roll, default `0.3`), `semantic_polish` (optional local LLM semantic polish, default `false`), `semantic_model_path` / `semantic_n_gpu_layers` (`0` CPU default, `-1` offload all layers with CPU fallback) / `semantic_threads` / `semantic_seg_timeout_seconds` (default `10.0`) / `semantic_finish_timeout_seconds` (default `8.0`), `update_repo` (`owner/repo`, enables update checks), `num_threads` (ONNX threads — 8 measured fastest on a 16-thread CPU), `model_dir`, `hotkey_hold` (default `rctrl`), `hotkey_toggle` (default `lctrl+space`), `hold_tap_ms` (mistouch tap delay, default `150` ms, `0..500`, `0` disables), `hold_release_debounce_ms` (release-bounce grace window, default `200` ms, `0..500`, `0` disables). Point `LOCAL_SPEAK2TEXT_CONFIG` at a config file for tests/portable use; `LOCAL_SPEAK2TEXT_DATA_DIR` redirects the whole data root (tests/CI must use it so they never share files with a running tray instance).
 
 ## Updating
 

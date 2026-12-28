@@ -10,7 +10,7 @@
   "segment_padding": 0.15,
   "num_threads": 8,
   "language": "auto",
-  "asr_language": "auto",
+  "asr_language": "zh",
   "semantic_polish": false,
   "update_repo": "KenneLu/local-speak2text",
   "model_dir": "asr-modules/sensevoice-small-int8",

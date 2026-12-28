@@ -223,6 +223,174 @@ finally:
             except OSError:
                 pass
 
+# ---------- Case C: 实战准确度优先结果窗（7 列、默认选中 reco_accurate、无标点/等待提示） ----------
+fake_dir_acc = str(Path(_TMP) / "m-accurate-nopunct")
+fake_dir_fast = str(Path(_TMP) / "m-fast-sv")
+os.makedirs(fake_dir_acc, exist_ok=True)
+os.makedirs(fake_dir_fast, exist_ok=True)
+ctrl._show_bench_result({
+    "audio_sec": 60.0, "long_sec": 15.0, "suite_version": "2.0.0",
+    "has_accuracy": True, "case_count": 9, "field_case_count": 7, "custom_count": 1,
+    "reco": "m-accurate-nopunct", "reco_accurate": "m-accurate-nopunct", "reco_fast": "m-fast-sv",
+    "results": [
+        {
+            "name": "m-accurate-nopunct", "path": fake_dir_acc, "type": "fire_red_asr",
+            "load_s": 4.2, "rtf_short": 0.45, "rtf_long": 0.50, "est_wait_10s": 5.0,
+            "speed_tier": "bench_speed_usable", "accuracy_pct": 94.0, "field_accuracy_pct": 93.5,
+            "custom_accuracy_pct": 95.0, "custom_count": 1, "punct_pct": 0.0, "chars": 30, "ok": True,
+            "cases": [
+                {"id": "01_daily_cn", "is_field": False, "is_custom": False, "label_zh": "清晰日常", "label_en": "Clean",
+                 "dur": 5.0, "rtf": 0.45, "ref": "今天开会", "hyp": "今天开会", "accuracy_pct": 100.0, "punct_pct": 0.0},
+                {"id": "custom_01_me", "is_field": True, "is_custom": True, "label_zh": "本人真声 #1", "label_en": "My Voice #1",
+                 "dur": 6.0, "rtf": 0.50, "ref": "慢一点说", "hyp": "慢一点说", "accuracy_pct": 100.0, "punct_pct": 0.0},
+            ],
+        },
+        {
+            "name": "m-fast-sv", "path": fake_dir_fast, "type": "sense_voice",
+            "load_s": 1.3, "rtf_short": 0.03, "rtf_long": 0.03, "est_wait_10s": 0.3,
+            "speed_tier": "bench_speed_instant", "accuracy_pct": 89.0, "field_accuracy_pct": 85.0,
+            "custom_accuracy_pct": 82.0, "custom_count": 1, "punct_pct": 90.0, "chars": 30, "ok": True,
+            "cases": [],
+        },
+    ],
+})
+overlay.root.update()
+rwin_c = ctrl._bench_result_win
+rst_c = rwin_c._result_state
+sel_c = rst_c["tree"].selection()
+det_c = rst_c["detail_text"].get("1.0", "end")
+check("C1 accuracy-first result window defaults to reco_accurate (NOT reco_fast), pins custom voice first & shows voice btn",
+      sel_c == ("r0",)
+      and rst_c["row_map"][sel_c[0]]["name"] == "m-accurate-nopunct"
+      and rst_c["voice_btn"] is not None
+      and len(rst_c["tree"]["columns"]) == 7
+      and det_c.find(i18n.t("bench_tag_custom")) < det_c.find("清晰日常"),
+      repr((sel_c, rst_c["tree"]["columns"])))
+rst_c["close"]()
+overlay.root.update()
+
+# ---------- Case D: 识别语言三级菜单 + 按模型类型选择性后台重载 ----------
+tray_stub = object.__new__(M.Tray)
+tray_stub.controller = ctrl
+tray_stub.status_text = "ready"
+tray_stub.refresh = lambda: None
+ctrl.tray = tray_stub
+sig_zh = M.Tray._menu_signature(tray_stub)
+reloads = []
+orig_sw_d = ctrl._switch_model_dir
+ctrl._switch_model_dir = lambda p: (reloads.append(p), True)[1]
+try:
+    # 非 SenseVoice/Whisper 引擎：仅保存不重载
+    ctrl.engine = type("_E", (), {"model_type": "fire_red_asr", "model_dir": fake_dir_acc})()
+    notes.clear()
+    ok_d1 = ctrl._select_asr_language("auto")
+    sig_auto = M.Tray._menu_signature(tray_stub)
+    check("D1 _select_asr_language on fire_red_asr saves config & updates signature WITHOUT reload",
+          ok_d1 and P.ASR_LANGUAGE == "auto" and sig_zh != sig_auto and reloads == []
+          and any("auto" in n or "自动" in n for n in notes),
+          repr((P.ASR_LANGUAGE, reloads, notes)))
+    # SenseVoice 引擎：保存并触发后台重载；同语言重复点击幂等直返不空重载
+    ctrl.engine = type("_E", (), {"model_type": "sense_voice", "model_dir": fake_dir_fast})()
+    notes.clear()
+    ok_d2 = ctrl._select_asr_language("zh")
+    ok_d3 = ctrl._select_asr_language("zh")
+    check("D2 _select_asr_language on sense_voice triggers reload once & is idempotent on repeat click",
+          ok_d2 and ok_d3 and P.ASR_LANGUAGE == "zh" and reloads == [fake_dir_fast],
+          repr((P.ASR_LANGUAGE, reloads)))
+finally:
+    ctrl._switch_model_dir = orig_sw_d
+    ctrl.engine = None
+
+# ---------- Case E: 个人真声样本录制窗 + 统一麦克风互斥 + 重新检测前先释放锁 ----------
+import numpy as np
+
+
+class _FakeVoiceStream:
+    def __init__(self, cb):
+        self.cb = cb
+        self.stopped = False
+        self.closed = False
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.stopped = True
+
+    def close(self):
+        self.closed = True
+
+
+custom_dir_e = Path(_TMP) / "custom-voice-ui"
+ctrl._open_custom_voice_dialog(
+    recorder_factory=lambda: P.CustomVoiceRecorder(stream_opener=lambda cb: _FakeVoiceStream(cb)),
+    custom_dir=custom_dir_e,
+)
+overlay.root.update()
+vwin = ctrl._custom_voice_win
+vst = vwin._voice_state
+check("E1 custom voice dialog opens single-instance, sets unified mic mutex & uses record verbs",
+      vwin is not None and vwin.winfo_exists()
+      and ctrl._is_recording_custom_voice() and ctrl._is_mic_dialog_busy()
+      and vst["rec_btn"].cget("text") == i18n.t("custom_voice_btn_start"))
+# 互斥校验：真声录制窗打开时，禁止增益校准窗与启动测速
+notes.clear()
+ctrl._open_mic_gain_wizard()
+ok_pre = ctrl._bench_precheck("asr")
+check("E2 custom voice dialog blocks concurrent gain calibration & benchmark via unified mic mutex",
+      ctrl._gain_cal_win is None and ok_pre is False
+      and notes.count(i18n.t("notify_busy_custom_voice")) == 2,
+      repr(notes))
+# 录制 -> 喂 1 秒音频 -> 结束保存 -> 校验文件落盘 -> 清空
+vst["toggle_record"]()
+overlay.root.update()
+for _ in range(10):
+    vst["recorder"]._on_audio(np.full((1600, 1), 0.04, dtype=np.float32), 1600, None, None)
+vst["toggle_record"]()
+overlay.root.update()
+saved_cnt = len(list(custom_dir_e.glob("*.wav")))
+check("E3 recording saves wav+txt pair to custom_dir and updates sample count",
+      saved_cnt == 1 and "1" in vst["count_var"].get(),
+      repr((saved_cnt, vst["count_var"].get())))
+vst["clear_all"](confirm=False)
+overlay.root.update()
+check("E4 clear_all wipes saved custom samples cleanly",
+      len(list(custom_dir_e.glob("*.wav"))) == 0 and "0" in vst["count_var"].get())
+# 点击重新检测必须先关闭窗口释放 _recording_custom_sample 锁，再调用 _start_benchmark
+rerun_hits = []
+orig_sb = ctrl._start_benchmark
+ctrl._start_benchmark = lambda: rerun_hits.append(ctrl._is_recording_custom_voice())
+try:
+    vst["rerun_benchmark"]()
+    overlay.root.update()
+    check("E5 rerun_benchmark closes dialog & releases mic mutex BEFORE starting benchmark",
+          ctrl._custom_voice_win is None and (not ctrl._is_recording_custom_voice()) and rerun_hits == [False],
+          repr(rerun_hits))
+finally:
+    ctrl._start_benchmark = orig_sb
+
+# E6 英文界面下个人真声录制窗自动撑宽，底部 5 按钮零裁切且左右按钮组间留有正间距
+i18n.init("en")
+ctrl._open_custom_voice_dialog(
+    recorder_factory=lambda: P.CustomVoiceRecorder(stream_opener=lambda cb: _FakeVoiceStream(cb)),
+    custom_dir=custom_dir_e,
+)
+overlay.root.update()
+vwin_en = ctrl._custom_voice_win
+vst_en = vwin_en._voice_state
+btns_en = [vst_en["open_btn"], vst_en["clear_btn"], vst_en["rec_btn"], vst_en["rerun_btn"], vst_en["close_btn"]]
+no_clip = all(b.winfo_width() >= b.winfo_reqwidth() for b in btns_en)
+gap_px = vst_en["rec_btn"].winfo_x() - (vst_en["clear_btn"].winfo_x() + vst_en["clear_btn"].winfo_width())
+check("E6 English custom voice dialog auto-sizes width with zero button clipping & positive gap",
+      vwin_en.winfo_width() >= vwin_en.winfo_reqwidth() and no_clip and gap_px > 0,
+      "win_w=%d req_w=%d gap=%d widths=%r" % (
+          vwin_en.winfo_width(), vwin_en.winfo_reqwidth(), gap_px,
+          [(b.cget("text"), b.winfo_width(), b.winfo_reqwidth()) for b in btns_en],
+      ))
+vst_en["close"]()
+overlay.root.update()
+i18n.init("zh")
+
 ctrl.exit_requested = True
 ctrl.stop_worker()
 ctrl.hook.stop()

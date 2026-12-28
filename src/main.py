@@ -471,12 +471,59 @@ class Tray:
         if not items:
             items.append(pystray.MenuItem(i18n.t("menu_models_empty"), None, enabled=False))
         items.append(pystray.Menu.SEPARATOR)
+        cur_asr_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh")
+        asr_lang_title = i18n.t("menu_asr_lang_submenu") % self._format_asr_lang_short(cur_asr_lang)
+        items.append(pystray.MenuItem(asr_lang_title, self._build_asr_lang_submenu()))
+        items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem(i18n.t("menu_refresh_models"), self._refresh_models))
         items.append(pystray.MenuItem(i18n.t("menu_choose_model"), self._choose_model))
         items.append(pystray.MenuItem(i18n.t("menu_open_asr_dir"), self._open_asr_dir))
         items.append(pystray.Menu.SEPARATOR)
         items.append(pystray.MenuItem(i18n.t("menu_benchmark"), self._start_benchmark))
+        items.append(pystray.MenuItem(i18n.t("menu_custom_voice_record"), self._open_custom_voice_dialog))
         return pystray.Menu(*items)
+
+    @staticmethod
+    def _format_asr_lang_short(code):
+        c = str(code or "zh").strip().lower()
+        key = {
+            "zh": "asr_lang_short_zh",
+            "auto": "asr_lang_short_auto",
+            "en": "asr_lang_short_en",
+        }.get(c)
+        return i18n.t(key) if key else c
+
+    def _make_select_asr_lang_action(self, code):
+        def _action(icon, item):
+            self._select_asr_language(code)
+        return _action
+
+    def _make_asr_lang_checked_fn(self, code):
+        def _checked(_item):
+            return str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh").strip().lower() == code
+        return _checked
+
+    def _build_asr_lang_submenu(self):
+        return pystray.Menu(
+            pystray.MenuItem(
+                i18n.t("asr_lang_opt_zh"),
+                self._make_select_asr_lang_action("zh"),
+                checked=self._make_asr_lang_checked_fn("zh"),
+                radio=True,
+            ),
+            pystray.MenuItem(
+                i18n.t("asr_lang_opt_auto"),
+                self._make_select_asr_lang_action("auto"),
+                checked=self._make_asr_lang_checked_fn("auto"),
+                radio=True,
+            ),
+            pystray.MenuItem(
+                i18n.t("asr_lang_opt_en"),
+                self._make_select_asr_lang_action("en"),
+                checked=self._make_asr_lang_checked_fn("en"),
+                radio=True,
+            ),
+        )
 
     def _build_llm_submenu(self):
         base_dir = self._llm_base_dir()
@@ -645,6 +692,7 @@ class Tray:
             i18n.current_lang(),
             update_ready() is not None and getattr(sys, "frozen", False),
             int(getattr(pipeline, "MIC_GAIN_DB", 0)),
+            str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh"),
             bool(cfg.get("semantic_polish", False)),
             is_autostart_enabled(),
             models_sig,
@@ -812,6 +860,12 @@ class Tray:
 
     def _select_model(self, model_dir):
         self.controller.ui_q.put(("select_model", model_dir))
+
+    def _select_asr_language(self, lang_code):
+        self.controller.ui_q.put(("select_asr_language", lang_code))
+
+    def _open_custom_voice_dialog(self, icon, item):
+        self.controller.ui_q.put(("open_custom_voice_dialog",))
 
     def _refresh_models(self, icon, item):
         self.controller.ui_q.put(("refresh_models",))
@@ -1185,6 +1239,9 @@ class Controller:
         self._calibrating_gain = False
         self._gain_cal_win = None
         self._gain_calibrator = None
+        self._recording_custom_sample = False
+        self._custom_voice_win = None
+        self._custom_voice_recorder = None
         self._poll_scheduled = False
         self._state_lock = threading.RLock()
         self._pending_mode = None
@@ -1479,7 +1536,7 @@ class Controller:
         swallow = False
         with self._state_lock:
             self._phys_down_vks.add(vk)
-            if self._calibrating_gain:
+            if self._calibrating_gain or self._recording_custom_sample:
                 return False
             hold_spec = self.hold_spec
             toggle_spec = self.toggle_spec
@@ -1640,7 +1697,13 @@ class Controller:
                     self._cancel_hold_timer_locked()
                     self._hold_state = _HOLD_IDLE
                 switching_busy = True
-            elif self.active or self.engine is None or self._polishing_wait or self._calibrating_gain:
+            elif (
+                self.active
+                or self.engine is None
+                or self._polishing_wait
+                or self._calibrating_gain
+                or self._recording_custom_sample
+            ):
                 if mode == "hold" and not self.active:
                     self._cancel_hold_timer_locked()
                     self._hold_state = _HOLD_IDLE
@@ -2037,6 +2100,31 @@ class Controller:
                 return bool(getattr(self, "_calibrating_gain", False))
         return bool(getattr(self, "_calibrating_gain", False))
 
+    def _is_recording_custom_voice(self):
+        lock = getattr(self, "_state_lock", None)
+        if lock is not None:
+            with lock:
+                return bool(getattr(self, "_recording_custom_sample", False))
+        return bool(getattr(self, "_recording_custom_sample", False))
+
+    def _is_mic_dialog_busy(self):
+        lock = getattr(self, "_state_lock", None)
+        if lock is not None:
+            with lock:
+                return bool(
+                    getattr(self, "_calibrating_gain", False)
+                    or getattr(self, "_recording_custom_sample", False)
+                )
+        return bool(
+            getattr(self, "_calibrating_gain", False)
+            or getattr(self, "_recording_custom_sample", False)
+        )
+
+    def _mic_dialog_busy_key(self):
+        if self._is_recording_custom_voice():
+            return "notify_busy_custom_voice"
+        return "notify_busy_calibrating"
+
     @staticmethod
     def _format_sem_reasons(reasons):
         """把 semantic_bench 的内部状态码翻译为面向非技术用户的双语人话短语。"""
@@ -2078,9 +2166,9 @@ class Controller:
             if self.tray is not None and hasattr(self.tray, "refresh"):
                 self.tray.refresh()
             return
-        if self._is_calibrating_gain():
+        if self._is_mic_dialog_busy():
             if self.notify:
-                self.notify(i18n.t("notify_busy_calibrating"))
+                self.notify(i18n.t(self._mic_dialog_busy_key()))
             if self.tray is not None and hasattr(self.tray, "refresh"):
                 self.tray.refresh()
             return
@@ -2453,6 +2541,10 @@ class Controller:
                     pass
         elif kind == "open_mic_gain_wizard":
             self._open_mic_gain_wizard()
+        elif kind == "open_custom_voice_dialog":
+            self._open_custom_voice_dialog()
+        elif kind == "select_asr_language":
+            self._select_asr_language(ev[1])
         elif kind == "toggle_semantic":
             self._toggle_semantic_polish()
         elif kind == "semantic_ready":
@@ -2672,6 +2764,10 @@ class Controller:
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
             return
+        if self._is_recording_custom_voice():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_custom_voice"))
+            return
         if self._bench_running:
             if self.notify:
                 self.notify(i18n.t("notify_busy_benchmark"))
@@ -2857,6 +2953,338 @@ class Controller:
             "req_height": req_h,
         }
 
+    def close_custom_voice_recorder(self):
+        """安全停止并关闭个人真声评测样本录制窗（应用退出或取消时释放麦克风与互斥锁）。"""
+        rec = getattr(self, "_custom_voice_recorder", None)
+        self._custom_voice_recorder = None
+        if rec is not None:
+            try:
+                rec.stop()
+            except Exception:
+                pass
+        with self._state_lock:
+            self._recording_custom_sample = False
+        win = getattr(self, "_custom_voice_win", None)
+        self._custom_voice_win = None
+        if win is not None:
+            try:
+                st = getattr(win, "_voice_state", None)
+                if st and st.get("cancel_timers"):
+                    st["cancel_timers"]()
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+    def _open_custom_voice_dialog(self, recorder_factory=None, custom_dir=None):
+        """单实例个人真声样本录制窗：显式本地落盘隐私提示、开始/结束录音、一键清空与重测联动。"""
+        existing = getattr(self, "_custom_voice_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except Exception:
+                pass
+            self._custom_voice_win = None
+
+        if self._is_dictation_busy():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_recording"))
+            return
+        if self._is_calibrating_gain():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_calibrating"))
+            return
+        if self._bench_running:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_benchmark"))
+            return
+        if getattr(self, "_model_switching", False):
+            if self.notify:
+                self.notify(i18n.t("notify_model_switching_busy"))
+            return
+
+        with self._state_lock:
+            self._recording_custom_sample = True
+
+        cdir = Path(custom_dir) if custom_dir is not None else bench_suite.default_custom_bench_dir()
+        try:
+            recorder = recorder_factory() if recorder_factory is not None else pipeline.CustomVoiceRecorder()
+            self._custom_voice_recorder = recorder
+            win = tk.Toplevel(self.overlay.root)
+            win.title(i18n.t("custom_voice_title"))
+            win.resizable(False, False)
+            self._custom_voice_win = win
+        except Exception:
+            self._custom_voice_recorder = None
+            self._custom_voice_win = None
+            with self._state_lock:
+                self._recording_custom_sample = False
+            raise
+
+        timers = {"meter": None, "auto_stop": None}
+
+        def _cancel_timers():
+            for k in ("meter", "auto_stop"):
+                tid = timers.get(k)
+                timers[k] = None
+                if tid is not None:
+                    try:
+                        win.after_cancel(tid)
+                    except Exception:
+                        pass
+
+        body = tk.Frame(win)
+        body.pack(fill="x", padx=16, pady=(12, 8))
+
+        # 显式琥珀色本地录音隐私提示条（与零录音麦克风增益校准严格区隔）
+        banner = tk.Frame(body, bg="#FEF3C7", bd=1, relief="solid")
+        banner.pack(fill="x", pady=(0, 10))
+        banner_lbl = tk.Label(
+            banner,
+            text=i18n.t("custom_voice_privacy_banner") % str(cdir),
+            font=("Microsoft YaHei", 9),
+            bg="#FEF3C7", fg="#92400E",
+            justify="left", anchor="w", wraplength=472, padx=10, pady=8,
+        )
+        banner_lbl.pack(fill="x")
+
+        tk.Label(
+            body, text=i18n.t("custom_voice_ref_label"),
+            font=("Microsoft YaHei", 9, "bold"), fg="#1F2937", anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        ref_txt = tk.Text(
+            body, height=3, width=54, wrap="word",
+            font=("Microsoft YaHei", 10), bg="#FFFFFF", fg="#1F1F1F",
+            bd=1, relief="solid",
+        )
+        ref_txt.pack(fill="x", pady=(0, 10))
+        ref_txt.insert("1.0", i18n.t("custom_voice_default_ref"))
+
+        meter_row = tk.Frame(body)
+        meter_row.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            meter_row, text=i18n.t("custom_voice_meter_label"),
+            font=("Microsoft YaHei", 9), fg="#5F6B76", anchor="w",
+        ).pack(side="left", padx=(0, 8))
+        meter = ttk.Progressbar(meter_row, orient="horizontal", mode="determinate", maximum=100)
+        meter.pack(side="left", fill="x", expand=True)
+        meter["value"] = 0
+        dur_var = tk.StringVar(value="0.0s / 30s")
+        tk.Label(
+            meter_row, textvariable=dur_var, font=("Microsoft YaHei", 9),
+            fg="#5F6B76", width=11, anchor="e",
+        ).pack(side="right", padx=(8, 0))
+
+        count_var = tk.StringVar(value="")
+        cur_gain_txt = Tray._format_gain_db(int(getattr(pipeline, "MIC_GAIN_DB", 0)))
+        status_var = tk.StringVar(value=i18n.t("custom_voice_status_idle") % cur_gain_txt)
+
+        def _refresh_count():
+            cnt = bench_suite.count_custom_bench_samples(custom_dir=cdir)
+            count_var.set(i18n.t("custom_voice_count_fmt") % cnt)
+            try:
+                clear_btn.config(state="normal" if cnt > 0 else "disabled")
+            except Exception:
+                pass
+            return cnt
+
+        tk.Label(
+            body, textvariable=count_var, font=("Microsoft YaHei", 9, "bold"),
+            fg="#0F766E", anchor="w",
+        ).pack(fill="x", pady=(0, 4))
+
+        status_lbl = tk.Label(
+            body, textvariable=status_var, font=("Microsoft YaHei", 9),
+            fg="#1F3A5F", justify="left", anchor="nw", wraplength=490, height=2,
+        )
+        status_lbl.pack(fill="x")
+
+        ttk.Separator(win, orient="horizontal").pack(fill="x", padx=16)
+
+        btn_bar = tk.Frame(win)
+        btn_bar.pack(fill="x", padx=16, pady=(10, 12))
+
+        def _poll_meter():
+            timers["meter"] = None
+            if not recorder.is_running():
+                return
+            try:
+                if not win.winfo_exists():
+                    return
+                meter["value"] = int(round(recorder.current_level() * 100))
+                dur_var.set("%.1fs / 30s" % recorder.elapsed_seconds())
+                if recorder.is_capped():
+                    _finish_record(auto_timeout=True)
+                    return
+                timers["meter"] = win.after(40, _poll_meter)
+            except Exception:
+                pass
+
+        def _finish_record(auto_timeout=False):
+            _cancel_timers()
+            samples, dur = recorder.stop_and_get_samples()
+            try:
+                meter["value"] = 0
+                dur_var.set("%.1fs / 30s" % dur)
+                rec_btn.config(text=i18n.t("custom_voice_btn_start"))
+                ref_txt.config(state="normal")
+            except Exception:
+                pass
+            ref_val = ref_txt.get("1.0", "end").strip()
+            if not ref_val:
+                status_lbl.config(fg="#B91C1C")
+                status_var.set(i18n.t("custom_voice_err_empty_ref"))
+                return
+            try:
+                saved_path, saved_dur = bench_suite.save_custom_bench_sample(samples, ref_val, custom_dir=cdir)
+            except ValueError:
+                status_lbl.config(fg="#B91C1C")
+                status_var.set(i18n.t("custom_voice_err_too_short"))
+                return
+            except Exception as exc:
+                log("save custom voice sample failed: %s" % exc)
+                status_lbl.config(fg="#B91C1C")
+                status_var.set(i18n.t("custom_voice_err_save") % exc)
+                return
+            cnt = _refresh_count()
+            status_lbl.config(fg="#0F766E")
+            key = "custom_voice_status_saved_timeout" if auto_timeout else "custom_voice_status_saved"
+            status_var.set(i18n.t(key) % (Path(saved_path).name, saved_dur, cnt))
+
+        def _toggle_record():
+            if recorder.is_running():
+                _finish_record(auto_timeout=False)
+                return
+            if not ref_txt.get("1.0", "end").strip():
+                status_lbl.config(fg="#B91C1C")
+                status_var.set(i18n.t("custom_voice_err_empty_ref"))
+                return
+            ok_s, err = recorder.start()
+            if not ok_s:
+                status_lbl.config(fg="#B91C1C")
+                err_txt = i18n.t("err_mic_open") if err == "mic_open_failed" else i18n.t("err_mic_start", e=err)
+                status_var.set(err_txt)
+                return
+            ref_txt.config(state="disabled")
+            status_lbl.config(fg="#1F3A5F")
+            status_var.set(i18n.t("custom_voice_status_recording"))
+            rec_btn.config(text=i18n.t("custom_voice_btn_stop"))
+            _cancel_timers()
+            timers["meter"] = win.after(40, _poll_meter)
+            timers["auto_stop"] = win.after(30500, lambda: _finish_record(auto_timeout=True))
+
+        def _open_dir():
+            self._open_folder_safe(str(cdir))
+
+        def _clear_all(confirm=True):
+            if recorder.is_running():
+                recorder.stop()
+                _cancel_timers()
+                try:
+                    meter["value"] = 0
+                    rec_btn.config(text=i18n.t("custom_voice_btn_start"))
+                    ref_txt.config(state="normal")
+                except Exception:
+                    pass
+            cnt = bench_suite.count_custom_bench_samples(custom_dir=cdir)
+            if cnt <= 0:
+                return
+            if confirm:
+                try:
+                    go = messagebox.askyesno(
+                        i18n.t("custom_voice_title"),
+                        i18n.t("custom_voice_clear_confirm") % cnt,
+                        parent=win,
+                    )
+                except Exception:
+                    go = True
+                if not go:
+                    return
+            removed = bench_suite.clear_custom_bench_samples(custom_dir=cdir)
+            _refresh_count()
+            status_lbl.config(fg="#1F3A5F")
+            status_var.set(i18n.t("custom_voice_status_cleared") % removed)
+
+        def _close(_ev=None):
+            _cancel_timers()
+            try:
+                recorder.stop()
+            except Exception:
+                pass
+            if self._custom_voice_recorder is recorder:
+                self._custom_voice_recorder = None
+            with self._state_lock:
+                self._recording_custom_sample = False
+            if self._custom_voice_win is win:
+                self._custom_voice_win = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+        def _rerun_benchmark():
+            # 必须先停止录制并释放麦克风互斥锁再启动测速，避免 _bench_precheck 自拦截
+            _close()
+            self._start_benchmark()
+
+        open_btn = tk.Button(btn_bar, text=i18n.t("custom_voice_btn_open_dir"), command=_open_dir, padx=8, pady=3)
+        open_btn.pack(side="left")
+        clear_btn = tk.Button(btn_bar, text=i18n.t("custom_voice_btn_clear"), command=_clear_all, padx=8, pady=3)
+        clear_btn.pack(side="left", padx=(6, 0))
+
+        close_btn = tk.Button(btn_bar, text=i18n.t("help_close"), command=_close, padx=10, pady=3)
+        close_btn.pack(side="right")
+        rerun_btn = tk.Button(btn_bar, text=i18n.t("custom_voice_btn_rerun"), command=_rerun_benchmark, padx=10, pady=3)
+        rerun_btn.pack(side="right", padx=(0, 6))
+        rec_btn = tk.Button(btn_bar, text=i18n.t("custom_voice_btn_start"), command=_toggle_record, padx=12, pady=3)
+        rec_btn.pack(side="right", padx=(0, 6))
+
+        _refresh_count()
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+        win.bind("<Escape>", _close)
+        win.bind("<Destroy>", lambda ev: _close() if ev.widget is win else None)
+
+        win.update_idletasks()
+        win_w = max(530, win.winfo_reqwidth() + 16)
+        wrap_w = max(472, win_w - 58)
+        try:
+            banner_lbl.config(wraplength=wrap_w)
+            status_lbl.config(wraplength=wrap_w + 18)
+        except Exception:
+            pass
+        win.update_idletasks()
+        req_h = max(win.winfo_reqheight(), 280)
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry("%dx%d+%d+%d" % (win_w, req_h, max(20, (sw - win_w) // 2), max(40, (sh - req_h) // 3)))
+
+        win._voice_state = {
+            "recorder": recorder,
+            "custom_dir": cdir,
+            "ref_txt": ref_txt,
+            "meter": meter,
+            "status_var": status_var,
+            "count_var": count_var,
+            "open_btn": open_btn,
+            "rec_btn": rec_btn,
+            "clear_btn": clear_btn,
+            "rerun_btn": rerun_btn,
+            "close_btn": close_btn,
+            "win_w": win_w,
+            "toggle_record": _toggle_record,
+            "finish_record": _finish_record,
+            "clear_all": _clear_all,
+            "rerun_benchmark": _rerun_benchmark,
+            "cancel_timers": _cancel_timers,
+            "close": _close,
+        }
+
     def _open_hotkeys_dialog(self):
         """单实例「快捷键设置…」弹窗：支持录键期防自激、合法与冲突校验、毫秒微调与热生效。"""
         with self._state_lock:
@@ -2866,14 +3294,18 @@ class Controller:
                 or self._hold_state != _HOLD_IDLE
                 or self._polishing_wait
             )
-            cal_busy = bool(getattr(self, "_calibrating_gain", False))
+            cal_busy = bool(
+                getattr(self, "_calibrating_gain", False)
+                or getattr(self, "_recording_custom_sample", False)
+            )
+            cal_key = "notify_busy_custom_voice" if getattr(self, "_recording_custom_sample", False) else "notify_busy_calibrating"
         if busy:
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
             return
         if cal_busy:
             if self.notify:
-                self.notify(i18n.t("notify_busy_calibrating"))
+                self.notify(i18n.t(cal_key))
             return
 
         existing = self._hotkeys_win
@@ -3410,9 +3842,9 @@ class Controller:
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
             return False
-        if self._is_calibrating_gain():
+        if self._is_mic_dialog_busy():
             if self.notify:
-                self.notify(i18n.t("notify_busy_calibrating"))
+                self.notify(i18n.t(self._mic_dialog_busy_key()))
             return False
         if getattr(self, "_model_switching", False):
             if self.notify:
@@ -3723,16 +4155,17 @@ class Controller:
         selected_row = {"row": None}
 
         if has_acc:
-            cols = ("model", "type", "load", "speed", "accuracy", "punct")
+            cols = ("model", "type", "field_acc", "accuracy", "punct", "speed", "load")
             heads = (
                 i18n.t("bench_col_model"),
                 i18n.t("bench_col_type"),
-                i18n.t("bench_col_load"),
-                i18n.t("bench_col_speed"),
+                i18n.t("bench_col_field_acc"),
                 i18n.t("bench_col_accuracy"),
                 i18n.t("bench_col_punct"),
+                i18n.t("bench_col_speed"),
+                i18n.t("bench_col_load"),
             )
-            widths = (240, 105, 65, 165, 85, 85)
+            widths = (205, 105, 85, 80, 70, 175, 60)
         else:
             cols = ("model", "type", "load", "rtf_short", "rtf_long", "verdict")
             heads = (
@@ -3770,6 +4203,14 @@ class Controller:
                         if r.get("ok")
                         else tier_txt
                     )
+                    f_val = r.get("field_accuracy_pct")
+                    if f_val is None:
+                        f_val = r.get("accuracy_pct")
+                    field_cell = (
+                        "%.1f%%" % float(f_val)
+                        if r.get("ok") and f_val is not None
+                        else "-"
+                    )
                     acc_cell = (
                         "%.1f%%" % float(r["accuracy_pct"])
                         if r.get("ok") and r.get("accuracy_pct") is not None
@@ -3780,7 +4221,7 @@ class Controller:
                         if r.get("ok") and r.get("punct_pct") is not None
                         else "-"
                     )
-                    vals = (r["name"], pipeline.format_model_type(r["type"]), r["load_s"], speed_cell, acc_cell, punct_cell)
+                    vals = (r["name"], pipeline.format_model_type(r["type"]), field_cell, acc_cell, punct_cell, speed_cell, r["load_s"])
                 else:
                     if not r.get("ok"):
                         verdict = i18n.t("bench_verdict_fail")
@@ -3795,6 +4236,7 @@ class Controller:
         except Exception:
             tree = None
 
+        custom_cnt = int(result.get("custom_count", 0))
         if result.get("suite_version"):
             info = i18n.t("bench_audio_info") % (
                 result.get("suite_version", ""),
@@ -3802,6 +4244,8 @@ class Controller:
                 float(result.get("audio_sec", 0)),
                 float(result.get("long_sec", 0)),
             )
+            if custom_cnt > 0:
+                info += i18n.t("bench_custom_count_note") % custom_cnt
         else:
             info = i18n.t("bench_audio_info_legacy") % (
                 float(result.get("audio_sec", 0)),
@@ -3809,19 +4253,36 @@ class Controller:
             )
         reco_fast = result.get("reco_fast") or ""
         reco_acc = result.get("reco_accurate") or ""
+        rows_by_name = {r.get("name"): r for r in rows}
+
+        def _reco_suffix(mname):
+            mr = rows_by_name.get(mname) or {}
+            notes_p = []
+            rtf_v = float(mr.get("rtf_long", 0.0) or 0.0)
+            wait_10s = mr.get("est_wait_10s")
+            if wait_10s is None:
+                wait_10s = round(10.0 * rtf_v, 1)
+            if float(wait_10s) >= 2.0:
+                notes_p.append(i18n.t("bench_wait_10s_note") % float(wait_10s))
+            pp = mr.get("punct_pct")
+            if pp is not None and float(pp) < 30.0:
+                notes_p.append(i18n.t("bench_nopunct_tip"))
+            return ("（" + "；".join(notes_p) + "）" if lang == "zh" else " (" + "; ".join(notes_p) + ")") if notes_p else ""
+
         if has_acc and (reco_fast or reco_acc):
             if reco_fast and reco_acc and reco_fast == reco_acc:
-                info += "\n" + i18n.t("bench_reco_both_same") % reco_fast
-            elif reco_fast and reco_acc:
-                info += "\n" + i18n.t("bench_reco_split") % (reco_fast, reco_acc)
+                info += "\n" + (i18n.t("bench_reco_both_same") % reco_acc) + _reco_suffix(reco_acc)
+            elif reco_acc and reco_fast:
+                info += "\n" + (i18n.t("bench_reco_split") % (reco_acc + _reco_suffix(reco_acc), reco_fast + _reco_suffix(reco_fast)))
             else:
-                info += "\n" + i18n.t("bench_reco") % (reco_fast or reco_acc)
+                pick = reco_acc or reco_fast
+                info += "\n" + (i18n.t("bench_reco") % pick) + _reco_suffix(pick)
         elif result.get("reco"):
             info += "\n" + i18n.t("bench_reco") % result["reco"]
         else:
             info += "\n" + i18n.t("bench_reco_none")
 
-        lbl = tk.Label(top, text=info, font=("Microsoft YaHei", 10, "bold"), justify="left", anchor="w")
+        lbl = tk.Label(top, text=info, font=("Microsoft YaHei", 10, "bold"), justify="left", anchor="w", wraplength=780)
         lbl.pack(fill="x", padx=12, pady=(2, 4))
 
         if has_acc:
@@ -3842,12 +4303,13 @@ class Controller:
             det_sb.pack(side="right", fill="y")
             detail_txt.pack(side="left", fill="both", expand=True)
             detail_txt.tag_configure("case_hdr", foreground="#1F3A5F", font=("Microsoft YaHei", 9, "bold"))
+            detail_txt.tag_configure("custom_hdr", foreground="#0F766E", font=("Microsoft YaHei", 9, "bold"))
             detail_txt.tag_configure("diff", foreground="#C0392B", background="#FDECEC")
             detail_txt.tag_configure("muted", foreground="#5F6B76")
 
         expl = tk.Label(
             top, text=i18n.t("bench_explain"), font=("Microsoft YaHei", 9),
-            fg="#5F6B76", justify="left", anchor="w", wraplength=740,
+            fg="#5F6B76", justify="left", anchor="w", wraplength=780,
         )
         expl.pack(fill="x", padx=12, pady=(2, 6))
 
@@ -3864,9 +4326,16 @@ class Controller:
 
         switch_btn = tk.Button(
             btn_bar, text=i18n.t("bench_switch_btn"),
-            command=_switch_selected, state="disabled", width=22,
+            command=_switch_selected, state="disabled", width=20,
         )
         switch_btn.pack(side="left")
+        voice_btn = None
+        if has_acc:
+            voice_btn = tk.Button(
+                btn_bar, text=i18n.t("bench_record_custom_btn"),
+                command=lambda: self._open_custom_voice_dialog(), padx=10,
+            )
+            voice_btn.pack(side="left", padx=(8, 0))
         close_btn = tk.Button(btn_bar, text=i18n.t("help_close"), command=_close, width=12)
         close_btn.pack(side="right")
 
@@ -3885,22 +4354,36 @@ class Controller:
                 detail_hdr_var.set(i18n.t("bench_detail_empty"))
                 detail_txt.config(state="disabled")
                 return
-            detail_hdr_var.set(i18n.t("bench_detail_header") % row["name"])
-            cases = row.get("cases") or []
+            wait_10s = row.get("est_wait_10s")
+            if wait_10s is None:
+                wait_10s = round(10.0 * float(row.get("rtf_long", 0.0) or 0.0), 1)
+            detail_hdr_var.set(i18n.t("bench_detail_header") % (row["name"], float(wait_10s)))
+            cases = list(row.get("cases") or [])
             if not cases:
                 err_msg = row.get("error") or i18n.t("bench_verdict_fail")
                 detail_txt.insert("end", str(err_msg) + "\n", "diff")
-            for c in cases:
+            # 优先展示本人真声 -> 困难实战工况 -> 清晰基线
+            ordered_cases = sorted(
+                cases,
+                key=lambda c: (0 if c.get("is_custom") else (1 if c.get("is_field") else 2)),
+            )
+            for c in ordered_cases:
                 cname = c.get("label_zh") if lang == "zh" else c.get("label_en")
                 acc_s = ("%.1f%%" % c["accuracy_pct"]) if c.get("accuracy_pct") is not None else "-"
                 pnc_s = ("%.1f%%" % c["punct_pct"]) if c.get("punct_pct") is not None else "-"
+                hdr_tag = "custom_hdr" if c.get("is_custom") else "case_hdr"
+                prefix = (i18n.t("bench_tag_custom") + " ") if c.get("is_custom") else (
+                    (i18n.t("bench_tag_field") + " ") if c.get("is_field") else ""
+                )
+                acc_lbl = i18n.t("bench_col_accuracy").rstrip("% ").strip()
+                pnc_lbl = i18n.t("bench_col_punct").rstrip("% ").strip()
                 detail_txt.insert(
                     "end",
-                    "[%s] RTF %.2f | %s %s | %s %s\n"
-                    % (cname or c.get("id", ""), float(c.get("rtf", 0.0)),
-                       i18n.t("bench_col_accuracy"), acc_s,
-                       i18n.t("bench_col_punct"), pnc_s),
-                    "case_hdr",
+                    "%s[%s] RTF %.2f | %s %s | %s %s\n"
+                    % (prefix, cname or c.get("id", ""), float(c.get("rtf", 0.0)),
+                       acc_lbl, acc_s,
+                       pnc_lbl, pnc_s),
+                    hdr_tag,
                 )
                 ref = c.get("ref", "")
                 hyp = c.get("hyp", "")
@@ -3933,9 +4416,9 @@ class Controller:
                 if sel and sel[0] in row_map:
                     _render_detail(row_map[sel[0]])
             tree.bind("<<TreeviewSelect>>", _on_select)
-            # 默认选中推荐模型（或第一行），打开即能直接看到差异明细
+            # 准确度优先：默认选中实战最准推荐模型（无则取第一行）
             default_iid = None
-            target_name = result.get("reco_fast") or result.get("reco") or ""
+            target_name = result.get("reco_accurate") or result.get("reco") or ""
             for iid, r in row_map.items():
                 if target_name and r.get("name") == target_name:
                     default_iid = iid
@@ -3948,6 +4431,7 @@ class Controller:
         top._result_state = {
             "tree": tree,
             "detail_text": detail_txt,
+            "voice_btn": voice_btn,
             "rows": rows,
             "row_map": row_map,
             "select_row": _select_row,
@@ -3956,8 +4440,8 @@ class Controller:
         }
         top.update_idletasks()
         sw, sh = top.winfo_screenwidth(), top.winfo_screenheight()
-        ww = max(760 if has_acc else 660, top.winfo_reqwidth())
-        wh = max(560 if has_acc else 340, top.winfo_reqheight())
+        ww = max(820 if has_acc else 660, top.winfo_reqwidth())
+        wh = max(570 if has_acc else 340, top.winfo_reqheight())
         top.geometry("%dx%d+%d+%d" % (min(ww, sw - 40), min(wh, sh - 80), max(20, (sw - ww) // 2), max(30, (sh - wh) // 3)))
 
     def _show_semantic_bench_result(self, result):
@@ -4327,9 +4811,9 @@ class Controller:
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
             return False
-        if self._is_calibrating_gain():
+        if self._is_mic_dialog_busy():
             if self.notify:
-                self.notify(i18n.t("notify_busy_calibrating"))
+                self.notify(i18n.t(self._mic_dialog_busy_key()))
             return False
         if getattr(self, "_model_switching", False):
             if self.notify:
@@ -4409,9 +4893,9 @@ class Controller:
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
             return
-        if self._is_calibrating_gain():
+        if self._is_mic_dialog_busy():
             if self.notify:
-                self.notify(i18n.t("notify_busy_calibrating"))
+                self.notify(i18n.t(self._mic_dialog_busy_key()))
             return
         if getattr(self, "_model_switching", False):
             if self.notify:
@@ -4521,6 +5005,59 @@ class Controller:
             return
         Controller._commit_switched_engine(self, chosen, new_engine)
 
+    def _select_asr_language(self, lang_code):
+        """切换语音识别语言提示（zh/auto/en）：落盘并仅在当前为 SenseVoice/Whisper 时后台热重载。"""
+        if self._is_dictation_busy():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_recording"))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return False
+        if self._is_mic_dialog_busy():
+            if self.notify:
+                self.notify(i18n.t(self._mic_dialog_busy_key()))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return False
+        if self._bench_running:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_benchmark"))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return False
+        if getattr(self, "_model_switching", False):
+            if self.notify:
+                self.notify(i18n.t("notify_model_switching_busy"))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return False
+        norm = str(lang_code or "").strip().lower()
+        if norm not in pipeline.VALID_ASR_LANGUAGES:
+            return False
+        cur_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh").strip().lower()
+        if norm == cur_lang and str(load_config_dict().get("asr_language", "") or "").strip().lower() == norm:
+            return True
+        try:
+            save_config_dict({"asr_language": norm})
+        except Exception as exc:
+            log("save asr_language failed: %s" % exc)
+            if self.notify:
+                self.notify(i18n.t("notify_asr_lang_save_failed") % exc)
+            return False
+        pipeline.set_asr_language(norm)
+        tray = getattr(self, "tray", None)
+        if tray is not None and hasattr(tray, "refresh"):
+            tray.refresh()
+        lang_label = Tray._format_asr_lang_short(norm)
+        eng = getattr(self, "engine", None)
+        if eng is not None and pipeline.model_uses_asr_language(getattr(eng, "model_type", "")):
+            if self.notify:
+                self.notify(i18n.t("notify_asr_lang_reloading") % lang_label)
+            return self._switch_model_dir(getattr(eng, "model_dir", pipeline.MODEL_DIR))
+        if self.notify:
+            self.notify(i18n.t("notify_asr_lang_saved_other") % lang_label)
+        return True
+
     def _switch_model_dir(self, chosen):
         if not chosen:
             return False
@@ -4540,6 +5077,8 @@ class Controller:
                     busy_key = "notify_busy_recording"
                 elif getattr(self, "_calibrating_gain", False):
                     busy_key = "notify_busy_calibrating"
+                elif getattr(self, "_recording_custom_sample", False):
+                    busy_key = "notify_busy_custom_voice"
                 elif getattr(self, "_bench_running", False):
                     busy_key = "notify_busy_benchmark"
                 elif getattr(self, "_model_switching", False):
@@ -4559,6 +5098,8 @@ class Controller:
                 busy_key = "notify_busy_recording"
             elif getattr(self, "_calibrating_gain", False):
                 busy_key = "notify_busy_calibrating"
+            elif getattr(self, "_recording_custom_sample", False):
+                busy_key = "notify_busy_custom_voice"
             elif getattr(self, "_bench_running", False):
                 busy_key = "notify_busy_benchmark"
             elif getattr(self, "_model_switching", False):
@@ -4613,6 +5154,10 @@ class Controller:
         if getattr(self, "_calibrating_gain", False):
             if getattr(self, "notify", None):
                 self.notify(i18n.t("notify_busy_calibrating"))
+            return
+        if getattr(self, "_recording_custom_sample", False):
+            if getattr(self, "notify", None):
+                self.notify(i18n.t("notify_busy_custom_voice"))
             return
         if getattr(self, "_bench_running", False):
             if getattr(self, "notify", None):
@@ -4908,6 +5453,7 @@ def main():
                 except Exception:
                     pass
         ctrl.close_gain_calibration()
+        ctrl.close_custom_voice_recorder()
         ctrl.cancel_benchmark()
         ctrl.shutdown_semantic()
         ctrl.hook.stop()

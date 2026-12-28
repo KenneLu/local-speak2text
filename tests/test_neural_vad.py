@@ -74,7 +74,7 @@ try:
           and P.MIN_SPEECH_SECONDS == 0.18
           and P.VAD_ONSET_PADDING_SECONDS == 0.3
           and P.MAX_SEGMENT_SECONDS == 30.0
-          and P.ASR_LANGUAGE == "auto"
+          and P.ASR_LANGUAGE == "zh"
           and P.AUTO_GAIN is False
           and P.MIC_GAIN_DB == 0
           and P.MODEL_DIR == str(_CUSTOM_MODEL)
@@ -108,7 +108,7 @@ try:
           and P.VAD_ONSET_PADDING_SECONDS == 0.3
           and P.MAX_SEGMENT_SECONDS == 60.0
           and P.NUM_THREADS_CFG == P.NUM_THREADS
-          and P.ASR_LANGUAGE == "auto"
+          and P.ASR_LANGUAGE == "zh"
           and len(warns) >= 8,
           f"model={P.MODEL_DIR} warns={len(warns)}")
 
@@ -434,6 +434,34 @@ try:
     lives_s = [e for e in evs_s if e[0] == "live"]
     check("6b slow-model adaptive backoff prevents partial pileup",
           1 <= len(lives_s) <= 2, f"slow lives={len(lives_s)}")
+
+    # 6b2. 超慢模型（>= 0.8s，如 FireRedASR2-AED / Whisper）首拍退避至 min(2.5, 1.5x)，续拍 3.5x
+    P.FIRST_PARTIAL_INTERVAL = 0.7
+    P.PARTIAL_INTERVAL = 1.0
+    P.PARTIAL_ADAPTIVE_FACTOR = 2.5
+    p_slow_chk = P.Pipeline(object(), queue.Queue())
+    s_chk = P.DictationSession("hold")
+    s_chk.active_seg_id = 1
+    s_chk.last_decode_s = 1.2
+    s_chk.last_partial = 100.0
+    s_chk.partial_count_in_seg = 0
+    mv_chk = _MockStreamingVad()
+    mv_chk.accept_samples(np.ones(4800, dtype=np.float32) * 0.1)
+    # 1.2 * 1.5 = 1.8s -> 1.0s 时不应触发首拍，2.0s 时才触发
+    p_slow_chk._maybe_schedule_partial(s_chk, mv_chk, 101.0)
+    first_blocked = (s_chk.partial_count_in_seg == 0)
+    p_slow_chk._maybe_schedule_partial(s_chk, mv_chk, 102.0)
+    first_fired = (s_chk.partial_count_in_seg == 1)
+    s_chk.partial_pending = False
+    mv_chk.accept_samples(np.ones(4800, dtype=np.float32) * 0.1)
+    # 续拍 1.2 * 3.5 = 4.2s -> +3.0s 拦截，+4.5s 触发
+    p_slow_chk._maybe_schedule_partial(s_chk, mv_chk, 105.0)
+    second_blocked = (s_chk.partial_count_in_seg == 1)
+    p_slow_chk._maybe_schedule_partial(s_chk, mv_chk, 106.5)
+    second_fired = (s_chk.partial_count_in_seg == 2)
+    check("6b2 slow ASR (>=0.8s) throttles first partial (1.5x cap 2.5s) & subsequent partials (3.5x)",
+          first_blocked and first_fired and second_blocked and second_fired,
+          repr((first_blocked, first_fired, second_blocked, second_fired)))
 finally:
     P.FIRST_PARTIAL_INTERVAL = _orig_first
     P.PARTIAL_INTERVAL = _orig_part

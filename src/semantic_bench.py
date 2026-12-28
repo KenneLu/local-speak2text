@@ -325,7 +325,8 @@ def evaluate_case(case, out, reasoning):
         reasons.append("chat_prefix")
     if len(out) > max(int(len(raw) * 1.8), len(raw) + 25):
         reasons.append("length_bloat:%d>%d" % (len(out), len(raw)))
-    if len(out) < max(2, int(len(raw) * 0.25)):
+    min_ratio = 0.45 if len(raw) >= 15 else 0.25
+    if len(raw) >= 8 and len(out) < max(2, int(len(raw) * min_ratio)):
         reasons.append("length_drop:%d<%d" % (len(out), len(raw)))
     for kw in case.get("must_contain", []):
         if isinstance(kw, (tuple, list)):

@@ -434,11 +434,12 @@ def validate_polished_output(raw_text, polished_text, reasoning_text="", finish_
     if not out:
         return raw, "fallback"
 
-    # 长度边界：防大幅扩写幻觉与异常截断（兼顾列表编号开销与去口癖精简）
+    # 长度边界：防大幅扩写幻觉与异常截断（>=15 字长句收紧下限至 0.45x 防 2B 过度缩句，短句保留 0.25x 兼容去口癖）
     max_len = max(int(len(raw) * 1.8), len(raw) + 25)
     if len(out) > max_len:
         return raw, "fallback"
-    if len(raw) >= 8 and len(out) < max(2, int(len(raw) * 0.25)):
+    min_ratio = 0.45 if len(raw) >= 15 else 0.25
+    if len(raw) >= 8 and len(out) < max(2, int(len(raw) * min_ratio)):
         return raw, "fallback"
 
     return out, "polished"

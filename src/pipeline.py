@@ -44,8 +44,11 @@ MAX_SEGMENT_SECONDS = 30.0    # 单片段硬上限（秒）
 MIN_SEGMENT = 0.30            # RMS 兜底短于该时长的片段丢弃
 FIRST_PARTIAL_INTERVAL = 0.7  # 首拍实时预览间隔（秒，缩短起口盲窗）
 PARTIAL_INTERVAL = 1.0        # 后续实时预览基础间隔（秒）
-PARTIAL_ADAPTIVE_FACTOR = 2.5 # 慢模型自适应退避倍率（max(1.0, last_decode_s * 2.5)）
+PARTIAL_ADAPTIVE_FACTOR = 2.5 # 常规模型自适应退避倍率（max(1.0, last_decode_s * 2.5)）
+SLOW_PARTIAL_THRESHOLD_SEC = 0.8   # 慢模型判定阈值（秒，如 FireRedASR2-AED / Whisper）
+SLOW_PARTIAL_ADAPTIVE_FACTOR = 3.5 # 慢模型后续预览退避倍率，避免松手后预览积压
 PARTIAL_MIN_AUDIO_SEC = 0.15  # 触发预览的最短语音时长（秒）
+WHISPER_CHUNK_SECONDS = 28.0  # Whisper 30s 编码器硬窗口安全分块上限（秒）
 SEGMENT_PADDING = 0.15        # RMS 兜底断句前后余量（秒）
 VAD_FLOOR = 0.005             # RMS 兜底绝对音量下限
 
@@ -56,8 +59,9 @@ VAD_THRESHOLD = vad_mod.DEFAULT_VAD_THRESHOLD
 MIN_SILENCE_SECONDS = vad_mod.DEFAULT_MIN_SILENCE_SECONDS
 MIN_SPEECH_SECONDS = vad_mod.DEFAULT_MIN_SPEECH_SECONDS
 VAD_ONSET_PADDING_SECONDS = vad_mod.DEFAULT_VAD_ONSET_PADDING_SECONDS
-ASR_LANGUAGE = "auto"
+ASR_LANGUAGE = "zh"
 VALID_ASR_LANGUAGES = frozenset({"auto", "zh", "en", "yue", "ja", "ko"})
+LANGUAGE_SENSITIVE_MODEL_TYPES = frozenset({"sense_voice", "whisper"})
 PUNCT_MODEL_DIR = ""
 
 # 离线语义整理配置（默认关闭，仅在用户勾选托盘开关且 llm-modules 资产完整时启用）
@@ -77,8 +81,8 @@ _MODELS_CACHE = {}
 NATIVE_HOTWORD_MODEL_TYPES = frozenset({"qwen3_asr", "funasr_nano", "zipformer"})
 NON_PUNCT_MODEL_TYPES = frozenset({"fire_red_asr_ctc", "paraformer"})
 
-# 麦克风前置 dB 增益（在进入 VAD 与 ASR 前统一放大/衰减 + 0.85 连续软膝限幅防削波）
-MIC_GAIN_DB_OPTIONS = (-10, -5, 0, 5, 10, 15, 20, 25, 30)
+# 麦克风前置 dB 增益（在进入 VAD 与 ASR 前统一放大/衰减 + 0.85 连续软膝限幅防削波；3 dB 精细步长 11 档）
+MIC_GAIN_DB_OPTIONS = (-6, -3, 0, 3, 6, 9, 12, 15, 18, 21, 24)
 MIC_GAIN_DB = 0
 DEFAULT_FINISH_TAIL_DRAIN_SECONDS = 0.15
 
@@ -373,7 +377,7 @@ def load_config(log=None):
     MAX_SEGMENT_SECONDS = _cfg_float(
         cfg, "max_segment_seconds", vad_mod.DEFAULT_MAX_SEGMENT_SECONDS, 5.0, 60.0, warn
     )
-    ASR_LANGUAGE = _cfg_choice(cfg, "asr_language", "auto", VALID_ASR_LANGUAGES, warn)
+    ASR_LANGUAGE = _cfg_choice(cfg, "asr_language", "zh", VALID_ASR_LANGUAGES, warn)
     PUNCT_MODEL_DIR = _cfg_str(cfg, "punct_model_dir", "", warn)
     SEMANTIC_POLISH = _cfg_bool(cfg, "semantic_polish", False, warn)
     SEMANTIC_SERVER_PATH = _cfg_str(cfg, "semantic_server_path", "", warn)
@@ -410,6 +414,19 @@ def set_mic_gain_db(db):
         val = 0
     MIC_GAIN_DB = max(-10, min(30, val))
     return MIC_GAIN_DB
+
+
+def set_asr_language(lang):
+    global ASR_LANGUAGE
+    norm = str(lang or "").strip().lower()
+    if norm not in VALID_ASR_LANGUAGES:
+        norm = "zh"
+    ASR_LANGUAGE = norm
+    return ASR_LANGUAGE
+
+
+def model_uses_asr_language(model_type):
+    return str(model_type or "") in LANGUAGE_SENSITIVE_MODEL_TYPES
 
 
 def apply_mic_gain(samples, gain_db=None):
@@ -584,6 +601,126 @@ class MicGainCalibrator:
             stats = list(self._frames)
             self._frames = []
         return recommend_mic_gain_db(stats)
+
+
+class CustomVoiceRecorder:
+    """个人真声自定义评测样本录音器：仅在用户主动点「开始录音」时采集，最长 30 秒，仅本地落盘。"""
+
+    def __init__(self, stream_opener=None, max_seconds=30.0, apply_gain=True):
+        self._stream_opener = stream_opener or open_mic_stream
+        self._max_samples = max(SAMPLE_RATE, int(SAMPLE_RATE * float(max_seconds)))
+        self._apply_gain = bool(apply_gain)
+        self._lock = threading.Lock()
+        self._audio = None
+        self._running = False
+        self._chunks = []
+        self._total_samples = 0
+        self._level = 0.0
+        self._capped = False
+
+    def is_running(self):
+        with self._lock:
+            return self._running
+
+    def is_capped(self):
+        with self._lock:
+            return self._capped
+
+    def current_level(self):
+        with self._lock:
+            return float(self._level)
+
+    def elapsed_seconds(self):
+        with self._lock:
+            return round(self._total_samples / float(SAMPLE_RATE), 2)
+
+    def _on_audio(self, indata, frames, time_info, status):
+        if indata is None or len(indata) == 0:
+            return
+        ch = np.asarray(indata[:, 0], dtype=np.float32).reshape(-1)
+        if self._apply_gain:
+            ch = apply_mic_gain(ch)
+        ch = np.asarray(ch, dtype=np.float32).copy()
+        rms = float(np.sqrt(np.mean(ch * ch))) if ch.size else 0.0
+        if not math.isfinite(rms):
+            rms = 0.0
+        with self._lock:
+            if not self._running:
+                return
+            rem = self._max_samples - self._total_samples
+            if rem <= 0:
+                self._capped = True
+                return
+            if ch.size > rem:
+                ch = ch[:rem]
+                self._capped = True
+            self._chunks.append(ch)
+            self._total_samples += ch.size
+            norm = min(1.0, max(0.0, (math.log10(max(rms, 1e-4)) + 4.0) / 3.2))
+            self._level = 0.65 * self._level + 0.35 * norm
+
+    def start(self):
+        self.stop()
+        with self._lock:
+            self._chunks = []
+            self._total_samples = 0
+            self._level = 0.0
+            self._capped = False
+            self._running = True
+        started_inside = False
+        try:
+            if self._stream_opener is open_mic_stream:
+                audio = open_mic_stream(self._on_audio, start_stream=True)
+                started_inside = True
+            else:
+                audio = self._stream_opener(self._on_audio)
+        except Exception as exc:
+            perf_log("custom voice recorder mic open failed: %s" % exc)
+            with self._lock:
+                self._running = False
+            return False, str(exc)
+        if audio is None:
+            with self._lock:
+                self._running = False
+            return False, "mic_open_failed"
+        with self._lock:
+            self._audio = audio
+        if not started_inside:
+            try:
+                audio.start()
+            except Exception as exc:
+                perf_log("custom voice recorder mic start failed: %s" % exc)
+                self.stop()
+                return False, str(exc)
+        return True, ""
+
+    def stop(self):
+        with self._lock:
+            audio = self._audio
+            self._audio = None
+            self._running = False
+            self._level = 0.0
+        if audio is not None:
+            _ensure_thread_com()
+            try:
+                audio.stop()
+            except Exception:
+                pass
+            try:
+                audio.close()
+            except Exception:
+                pass
+
+    def stop_and_get_samples(self):
+        self.stop()
+        with self._lock:
+            chunks = list(self._chunks)
+            self._chunks = []
+            self._total_samples = 0
+        if not chunks:
+            return np.zeros(0, dtype=np.float32), 0.0
+        arr = np.concatenate(chunks).astype(np.float32, copy=False)
+        return arr, round(len(arr) / float(SAMPLE_RATE), 2)
 
 
 def perf_log(msg):
@@ -794,11 +931,59 @@ MODEL_REQUIREMENTS = {
     "qwen3_asr": ("conv_frontend*.onnx", "encoder*.onnx", "decoder*.onnx", "tokenizer_dir"),
     "funasr_nano": ("encoder_adaptor*.onnx", "llm*.onnx", "embedding*.onnx", "tokenizer_dir"),
     "zipformer": ("encoder*.onnx", "decoder*.onnx", "joiner*.onnx", "tokens.txt"),
+    "whisper": ("*encoder*.onnx", "*decoder*.onnx", "*tokens*.txt"),
     "fire_red_asr": ("encoder*.onnx", "decoder*.onnx", "tokens.txt"),
     "fire_red_asr_ctc": ("model*.onnx", "tokens.txt"),
     "sense_voice": ("model*.onnx", "tokens.txt"),
     "paraformer": ("model*.onnx", "tokens.txt"),
 }
+
+
+def _find_whisper_files(model_dir):
+    """查找 Whisper 模型的 encoder/decoder/tokens（支持 turbo-encoder.int8.onnx 等前缀命名，优先 int8）。"""
+    try:
+        names = sorted(os.listdir(model_dir))
+    except OSError:
+        return None
+    enc_int8, enc_fp = [], []
+    dec_int8, dec_fp = [], []
+    tok_hits = []
+    for name in names:
+        low = name.lower()
+        full = os.path.join(model_dir, name)
+        if not os.path.isfile(full):
+            continue
+        if low.endswith(".onnx"):
+            if "adaptor" in low:
+                continue
+            if "encoder" in low:
+                (enc_int8 if ".int8." in low else enc_fp).append(full)
+            elif "decoder" in low:
+                (dec_int8 if ".int8." in low else dec_fp).append(full)
+        elif low == "tokens.txt" or low.endswith("-tokens.txt") or low.endswith("_tokens.txt"):
+            tok_hits.append(full)
+    enc = (enc_int8 or enc_fp or [None])[0]
+    dec = (dec_int8 or dec_fp or [None])[0]
+    tok = None
+    if tok_hits:
+        tok_hits.sort(key=lambda p: (0 if os.path.basename(p).lower() == "tokens.txt" else 1, os.path.basename(p).lower()))
+        tok = tok_hits[0]
+    if enc and dec and tok:
+        return {"encoder": enc, "decoder": dec, "tokens": tok}
+    return None
+
+
+def _is_whisper_onnx(encoder_onnx, model_dir):
+    """依据 ONNX 元数据（n_text_ctx / n_text_state / n_mels / model_type）严格区分 Whisper 与 FireRedASR2-AED。"""
+    meta = read_onnx_metadata(encoder_onnx)
+    if all(k in meta for k in ("n_text_ctx", "n_text_state", "n_mels")):
+        return True
+    mt = (meta.get("model_type") or "").strip().lower()
+    if mt:
+        return "whisper" in mt
+    # 仅在极小桩文件（单测）或元数据为空时按目录名/前缀文件名兜底，真实大文件后续仍由兼容校验拦截
+    folder = os.path.basename(os.path.normpath(model_dir)).lower()
+    return "whisper" in folder
 
 
 def _find_onnx_file(model_dir, prefix):
@@ -886,6 +1071,9 @@ def _resolve_model_files(model_dir, mtype):
             return {"encoder": enc, "decoder": dec, "joiner": joi, "tokens": tokens}
         return None
 
+    if mtype == "whisper":
+        return _find_whisper_files(model_dir)
+
     if mtype == "fire_red_asr":
         enc = _find_onnx_file(model_dir, "encoder")
         dec = _find_onnx_file(model_dir, "decoder")
@@ -945,6 +1133,9 @@ def _detect_model_type(model_dir):
     joi = _find_onnx_file(model_dir, "joiner")
     if enc and dec and joi and has_tokens:
         return "zipformer"
+    wf = _find_whisper_files(model_dir)
+    if wf and _is_whisper_onnx(wf["encoder"], model_dir):
+        return "whisper"
     if enc and dec and has_tokens:
         return "fire_red_asr"
     mdl = _find_onnx_file(model_dir, "model")
@@ -963,6 +1154,7 @@ def _model_dir_complete(model_dir, mtype):
 _MODEL_TYPE_DISPLAY = {
     "sense_voice": "SenseVoice",
     "zipformer": "Zipformer",
+    "whisper": "Whisper",
     "qwen3_asr": "Qwen3-ASR",
     "fire_red_asr_ctc": "FireRedASR2-CTC",
     "fire_red_asr": "FireRedASR2-AED",
@@ -1014,6 +1206,17 @@ def _verify_model_onnx_compatible(model_dir, mtype, files):
     if mtype == "qwen3_asr":
         if mt and ("punct" in mt or "ct-transformer" in mt or "ct_transformer" in mt):
             raise ValueError(f"ONNX metadata mismatch: {primary} is a punctuation model ({mt!r}), not {mtype}")
+        return
+    if mtype == "whisper":
+        if mt and any(h in mt for h in ("punct", "ct-transformer", "ct_transformer", "fire_red_asr", "fire-red-asr", "sense_voice")):
+            raise ValueError(
+                f"ONNX metadata model_type={mt!r} does not match Whisper loader ({os.path.basename(model_dir)})"
+            )
+        missing_keys = [k for k in ("n_text_ctx", "n_text_state", "n_mels") if k not in meta]
+        if missing_keys:
+            raise ValueError(
+                f"ONNX metadata missing required Whisper keys {missing_keys} ({os.path.basename(model_dir)})"
+            )
         return
     if not mt:
         raise ValueError(
@@ -1170,14 +1373,16 @@ def run_benchmark(
     manifest_path=None,
     use_suite=None,
     on_detail_progress=None,
+    custom_dir=None,
 ):
-    """准确度感知性能检测核心（无 UI）：支持 6 条版本差分标准评测集、实时进度/ETA 与协作取消。
+    """实战准确度优先的性能检测核心（无 UI）：支持版本差分实战压力集、个人真声槽位、实时进度/ETA 与协作取消。
 
     参数：
       cancel_event       可选 threading.Event，置位时在加载/用例间隙立即中止并返回 {"cancelled": True}
-      use_suite          True 强制使用 6 条程序化标准评测集；False 使用本地单 wav；
+      use_suite          True 强制使用程序化标准评测集；False 使用本地单 wav；
                          None 时优先兼容已有单 wav（供既有单测），缺 wav 时自动切标准评测集
       on_detail_progress 可选详细进度回调（接收包含 phase/model_idx/case_idx/fraction/elapsed_s/eta_s 的字典）
+      custom_dir         可选个人真声目录（仅测试或显式指定时覆盖；未显式传 suite_dir/manifest_path 时自动读取本地 custom-bench）
     """
     def _cancelled():
         return cancel_event is not None and cancel_event.is_set()
@@ -1193,7 +1398,7 @@ def run_benchmark(
     if _cancelled():
         return {"cancelled": True, "results": []}
 
-    # 决定素材来源：标准 6 条版本化评测集 vs 本地单 WAV
+    # 决定素材来源：标准版本化实战评测集 vs 本地单 WAV
     want_suite = use_suite
     legacy_audio_path = None
     if want_suite is None:
@@ -1202,7 +1407,8 @@ def run_benchmark(
 
     suite_version = ""
     has_accuracy = False
-    case_clips = []  # [{"id", "label_zh", "label_en", "ref_text", "is_long", "samples", "dur"}]
+    custom_count = 0
+    case_clips = []  # [{"id", "category", "is_field", "is_custom", "label_zh", "label_en", "ref_text", "is_long", "samples", "dur"}]
     models = iter_model_dirs(models_dir)
 
     if want_suite and not models:
@@ -1212,6 +1418,8 @@ def run_benchmark(
             "suite_version": "",
             "has_accuracy": True,
             "case_count": 0,
+            "field_case_count": 0,
+            "custom_count": 0,
             "results": [],
             "reco": "",
             "reco_fast": "",
@@ -1237,6 +1445,8 @@ def run_benchmark(
                 case_clips.append({
                     "id": c["id"],
                     "category": c.get("category", ""),
+                    "is_field": bool(c.get("is_field", False)),
+                    "is_custom": False,
                     "label_zh": c.get("label_zh", c["id"]),
                     "label_en": c.get("label_en", c["id"]),
                     "ref_text": c["ref_text"],
@@ -1244,6 +1454,15 @@ def run_benchmark(
                     "samples": arr,
                     "dur": len(arr) / SAMPLE_RATE,
                 })
+            # 附加用户纯本地真声样本（仅当显式传 custom_dir，或未传自定义测试夹具时自动扫描默认 custom-bench）
+            if custom_dir is not False and custom_dir != "":
+                use_custom_dir = custom_dir
+                if use_custom_dir is None and suite_dir is None and manifest_path is None:
+                    use_custom_dir = bench_mod.default_custom_bench_dir()
+                if use_custom_dir is not None:
+                    custom_cases = bench_mod.load_custom_bench_cases(custom_dir=use_custom_dir)
+                    custom_count = len(custom_cases)
+                    case_clips.extend(custom_cases)
         except Exception as exc:
             perf_log("bench suite unavailable (%s); trying local wav fallback" % exc)
             want_suite = False
@@ -1261,14 +1480,15 @@ def run_benchmark(
         audio_sec_s = len(seg) / SAMPLE_RATE
         long_audio = np.concatenate([seg] * 3) if audio_sec_s < 10 else seg
         case_clips = [
-            {"id": "short", "category": "short", "label_zh": "短句", "label_en": "Short",
+            {"id": "short", "category": "short", "is_field": False, "is_custom": False, "label_zh": "短句", "label_en": "Short",
              "ref_text": "", "is_long": False, "samples": seg, "dur": audio_sec_s},
-            {"id": "long", "category": "long", "label_zh": "长音频", "label_en": "Long",
+            {"id": "long", "category": "long", "is_field": False, "is_custom": False, "label_zh": "长音频", "label_en": "Long",
              "ref_text": "", "is_long": True, "samples": long_audio, "dur": len(long_audio) / SAMPLE_RATE},
         ]
 
     total_models = len(models)
     total_cases = len(case_clips)
+    field_case_count = sum(1 for c in case_clips if c.get("is_field"))
     short_sec_total = sum(c["dur"] for c in case_clips if not c["is_long"]) or case_clips[0]["dur"]
     long_sec_total = sum(c["dur"] for c in case_clips if c["is_long"]) or case_clips[-1]["dur"]
     all_audio_sec = sum(c["dur"] for c in case_clips)
@@ -1315,6 +1535,10 @@ def run_benchmark(
             total_hyp_tokens = 0
             total_tok_denom = 0
             total_edit_dist = 0
+            field_tok_denom = 0
+            field_edit_dist = 0
+            custom_tok_denom = 0
+            custom_edit_dist = 0
             punct_scores = []
             case_details = []
             done_audio_in_model = 0.0
@@ -1359,6 +1583,9 @@ def run_benchmark(
 
                 item_detail = {
                     "id": clip["id"],
+                    "category": clip.get("category", ""),
+                    "is_field": bool(clip.get("is_field", False)),
+                    "is_custom": bool(clip.get("is_custom", False)),
                     "label_zh": clip["label_zh"],
                     "label_en": clip["label_en"],
                     "dur": round(clip["dur"], 2),
@@ -1368,9 +1595,16 @@ def run_benchmark(
                 }
                 if has_accuracy and clip["ref_text"]:
                     sc = bench_mod.score_transcript(clip["ref_text"], hyp)
+                    denom = max(sc["ref_tokens"], sc["hyp_tokens"], 1)
                     total_hyp_tokens += sc["hyp_tokens"]
-                    total_tok_denom += max(sc["ref_tokens"], sc["hyp_tokens"], 1)
+                    total_tok_denom += denom
                     total_edit_dist += sc["edit_distance"]
+                    if clip.get("is_field"):
+                        field_tok_denom += denom
+                        field_edit_dist += sc["edit_distance"]
+                    if clip.get("is_custom"):
+                        custom_tok_denom += denom
+                        custom_edit_dist += sc["edit_distance"]
                     punct_scores.append(sc["punct_pct"])
                     item_detail["accuracy_pct"] = sc["accuracy_pct"]
                     item_detail["punct_pct"] = sc["punct_pct"]
@@ -1381,6 +1615,16 @@ def run_benchmark(
             acc_pct = (
                 round(max(0.0, (1.0 - total_edit_dist / max(total_tok_denom, 1)) * 100.0), 1)
                 if has_accuracy
+                else None
+            )
+            field_acc_pct = (
+                round(max(0.0, (1.0 - field_edit_dist / max(field_tok_denom, 1)) * 100.0), 1)
+                if has_accuracy and field_tok_denom > 0
+                else None
+            )
+            custom_acc_pct = (
+                round(max(0.0, (1.0 - custom_edit_dist / max(custom_tok_denom, 1)) * 100.0), 1)
+                if has_accuracy and custom_tok_denom > 0
                 else None
             )
             punct_pct = (
@@ -1400,8 +1644,12 @@ def run_benchmark(
                 "load_s": round(load_s, 1),
                 "rtf_short": rtf_s,
                 "rtf_long": rtf_l,
+                "est_wait_10s": round(10.0 * rtf_l, 1),
                 "speed_tier": bench_mod.speed_tier_key(rtf_l, ok),
                 "accuracy_pct": acc_pct,
+                "field_accuracy_pct": field_acc_pct,
+                "custom_accuracy_pct": custom_acc_pct,
+                "custom_count": custom_count,
                 "punct_pct": punct_pct,
                 "chars": len(case_details[0]["hyp"]) if case_details else 0,
                 "ok": ok,
@@ -1416,8 +1664,12 @@ def run_benchmark(
                 "load_s": round(time.perf_counter() - t0, 1),
                 "rtf_short": 0.0,
                 "rtf_long": 0.0,
+                "est_wait_10s": 0.0,
                 "speed_tier": "bench_speed_fail",
                 "accuracy_pct": 0.0 if has_accuracy else None,
+                "field_accuracy_pct": 0.0 if (has_accuracy and field_case_count > 0) else None,
+                "custom_accuracy_pct": 0.0 if (has_accuracy and custom_count > 0) else None,
+                "custom_count": custom_count,
                 "punct_pct": 0.0 if has_accuracy else None,
                 "chars": 0,
                 "ok": False,
@@ -1434,6 +1686,15 @@ def run_benchmark(
         return {"cancelled": True, "results": results}
 
     if has_accuracy:
+        # 严格按「实战识别准确度第一」降序排列（困难工况+真声优先 -> 综合字准 -> 速度更优；失败模型沉底）
+        results.sort(
+            key=lambda r: (
+                0 if r.get("ok") else 1,
+                -(float(r["field_accuracy_pct"]) if r.get("field_accuracy_pct") is not None else (float(r["accuracy_pct"]) if r.get("accuracy_pct") is not None else -1.0)),
+                -(float(r["accuracy_pct"]) if r.get("accuracy_pct") is not None else -1.0),
+                float(r.get("rtf_long", 99.0)),
+            )
+        )
         recos = bench_mod.pick_recommendations(results)
     else:
         usable = [r for r in results if r["ok"] and r["rtf_long"] < 1.0]
@@ -1452,6 +1713,8 @@ def run_benchmark(
         "suite_version": suite_version,
         "has_accuracy": has_accuracy,
         "case_count": total_cases,
+        "field_case_count": field_case_count,
+        "custom_count": custom_count,
         "results": results,
         "reco": recos["reco"],
         "reco_fast": recos["reco_fast"],
@@ -1603,6 +1866,24 @@ class AsrEngine:
                     perf_log("punctuation model skipped (%s): %s" % (p_mdl, exc))
                     self.punct = None
             return rec
+        if t == "whisper":
+            enc_meta = read_onnx_metadata(files["encoder"])
+            is_multi = str(enc_meta.get("is_multilingual", "1")).strip().lower()
+            if is_multi in ("0", "false"):
+                w_lang = "en"
+            elif self.asr_language == "auto":
+                w_lang = ""
+            else:
+                w_lang = self.asr_language
+            return sherpa_onnx.OfflineRecognizer.from_whisper(
+                encoder=files["encoder"],
+                decoder=files["decoder"],
+                tokens=files["tokens"],
+                language=w_lang,
+                task="transcribe",
+                num_threads=num_threads,
+                decoding_method="greedy_search",
+            )
         if t == "fire_red_asr":
             return sherpa_onnx.OfflineRecognizer.from_fire_red_asr(
                 encoder=files["encoder"],
@@ -1679,16 +1960,54 @@ class AsrEngine:
             hotwords=",".join(self.hotwords),
         )
 
+    def _decode_one_chunk(self, arr):
+        stream = self.recognizer.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, arr)
+        self.recognizer.decode_stream(stream)
+        return stream.result.text.strip()
+
+    @staticmethod
+    def _split_whisper_chunks(arr, max_sec=WHISPER_CHUNK_SECONDS):
+        """将超过 Whisper 28s 安全窗的音频按低能量静音点切分，杜绝 30s C++ 硬截断。"""
+        max_len = int(SAMPLE_RATE * max_sec)
+        n = len(arr)
+        if n <= max_len:
+            return [arr]
+        chunks = []
+        pos = 0
+        min_step = min(max_len, int(SAMPLE_RATE * max(1.0, float(max_sec) - 4.0)))
+        win = int(SAMPLE_RATE * 0.1)
+        while pos < n:
+            if n - pos <= max_len:
+                chunks.append(arr[pos:])
+                break
+            lo = pos + min_step
+            hi = pos + max_len
+            best_cut = hi
+            best_e = float("inf")
+            for c in range(lo, hi - win + 1, win):
+                seg = arr[c : c + win]
+                e = float(np.mean(seg * seg))
+                if e < best_e:
+                    best_e = e
+                    best_cut = c + win // 2
+            chunks.append(arr[pos:best_cut])
+            pos = best_cut
+        return chunks
+
     def recognize(self, samples):
         """识别一段 16kHz 单声道 float32 音频，返回文本。"""
         if samples is None or len(samples) == 0:
             return ""
         t0 = time.perf_counter()
-        stream = self.recognizer.create_stream()
-        stream.accept_waveform(SAMPLE_RATE, np.asarray(samples, dtype=np.float32))
-        self.recognizer.decode_stream(stream)
-        text = stream.result.text.strip()
-        if getattr(self, "model_type", "") == "zipformer" and text:
+        arr = np.asarray(samples, dtype=np.float32)
+        mtype = getattr(self, "model_type", "")
+        if mtype == "whisper" and len(arr) > int(SAMPLE_RATE * WHISPER_CHUNK_SECONDS):
+            parts = [self._decode_one_chunk(c) for c in self._split_whisper_chunks(arr)]
+            text = join_segments(parts)
+        else:
+            text = self._decode_one_chunk(arr)
+        if mtype == "zipformer" and text:
             # 清理 SentencePiece ▁ 词表在中文全角标点后引入的多余空格
             text = re.sub(r"([，。？！：；、])\s+", r"\1", text)
         punct = getattr(self, "punct", None)
@@ -1699,7 +2018,7 @@ class AsrEngine:
                 perf_log("punctuation failed: %s" % exc)
         dt = time.perf_counter() - t0
         self.last_decode_seconds = dt
-        audio_sec = len(samples) / SAMPLE_RATE
+        audio_sec = len(arr) / SAMPLE_RATE
         rtf = dt / audio_sec if audio_sec else 0.0
         if os.environ.get("LST_DEBUG", "") == "1":
             perf_log(
@@ -1976,11 +2295,19 @@ class Pipeline:
             last_t = s.last_partial
             last_len = s.last_partial_samples
 
-        interval = (
-            FIRST_PARTIAL_INTERVAL
-            if count == 0
-            else max(PARTIAL_INTERVAL, last_dec * PARTIAL_ADAPTIVE_FACTOR)
-        )
+        if count == 0:
+            interval = (
+                max(FIRST_PARTIAL_INTERVAL, min(2.5, last_dec * 1.5))
+                if last_dec >= SLOW_PARTIAL_THRESHOLD_SEC
+                else FIRST_PARTIAL_INTERVAL
+            )
+        else:
+            factor = (
+                SLOW_PARTIAL_ADAPTIVE_FACTOR
+                if last_dec >= SLOW_PARTIAL_THRESHOLD_SEC
+                else PARTIAL_ADAPTIVE_FACTOR
+            )
+            interval = max(PARTIAL_INTERVAL, last_dec * factor)
         if now - last_t < interval:
             return
 

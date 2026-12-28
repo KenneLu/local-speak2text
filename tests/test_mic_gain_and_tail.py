@@ -82,15 +82,15 @@ r_peak_cap = P.recommend_mic_gain_db(_make_frames(0.001, 0.02, 0.40))  # 峰值�
 r_silent = P.recommend_mic_gain_db([(0.0, 0.0)] * 20)
 r_fan = P.recommend_mic_gain_db([(0.004, 0.012)] * 25)  # 恒定底噪无语音起伏
 
-check("2a recommend_mic_gain_db snaps ultra-quiet / quiet / normal / loud mics accurately",
-      r_ultra["ok"] and r_ultra["recommended_db"] == 30
+check("2a recommend_mic_gain_db snaps ultra-quiet / quiet / normal / loud mics accurately (3 dB stops -6..+24)",
+      r_ultra["ok"] and r_ultra["recommended_db"] == 24
       and r_quiet["ok"] and r_quiet["recommended_db"] == 15
       and r_norm["ok"] and r_norm["recommended_db"] == 0
-      and r_loud["ok"] and r_loud["recommended_db"] == -10,
+      and r_loud["ok"] and r_loud["recommended_db"] == -6,
       repr((r_ultra["recommended_db"], r_quiet["recommended_db"], r_norm["recommended_db"], r_loud["recommended_db"])))
 
-check("2b recommend_mic_gain_db honors peak headroom constraint (<= +5 dB when peak=0.40)",
-      r_peak_cap["ok"] and r_peak_cap["recommended_db"] == 5,
+check("2b recommend_mic_gain_db honors peak headroom constraint (+6 dB when peak=0.40 on 3 dB grid)",
+      r_peak_cap["ok"] and r_peak_cap["recommended_db"] == 6,
       repr(r_peak_cap))
 
 check("2c recommend_mic_gain_db rejects digital silence and constant steady fan noise",
@@ -249,16 +249,20 @@ try:
           and ctrl._gain_cal_win is None
           and active_stream.stopped and active_stream.closed)
 
-    # 4g. 托盘子菜单包含「自动校准」+ 9 档 dB，0 dB 带默认标记，无旧「自动增益」开关
+    # 4g. 托盘子菜单包含「自动校准」+ 11 档 3 dB 步进（-6 ~ +24 dB），0 dB 带默认标记，无旧「自动增益」开关
     sub = M.Tray._build_mic_gain_submenu(tray_stub)
     sub_texts = [str(it.text) for it in sub.items if it != M.pystray.Menu.SEPARATOR]
-    check("4g mic gain submenu has calibrate + all 9 dB options with default label on 0 dB",
-          len(sub_texts) == 10
+    check("4g mic gain submenu has calibrate + all 11 dB options (-6..+24 by 3 dB) with default label on 0 dB",
+          len(sub_texts) == 12
           and sub_texts[0] == i18n.t("menu_mic_gain_calibrate")
-          and any("-10 dB" in t for t in sub_texts)
-          and any("+30 dB" in t for t in sub_texts)
+          and any("-6 dB" in t for t in sub_texts)
+          and any("+3 dB" in t for t in sub_texts)
+          and any("+24 dB" in t for t in sub_texts)
           and any("默认" in t and "0 dB" in t for t in sub_texts),
           repr(sub_texts))
+    # 4h. 旧配置遗留非 3 倍数档位（如 +5 dB / +30 dB）仍可平滑加载与显示
+    check("4h legacy non-3dB gain values (+5 / -10 / +30) remain backward-compatible in runtime",
+          P.set_mic_gain_db(5) == 5 and P.set_mic_gain_db(30) == 30 and P.set_mic_gain_db(-10) == -10)
 finally:
     P.set_mic_gain_db(0)
     ctrl.exit_requested = True

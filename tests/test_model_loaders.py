@@ -18,6 +18,8 @@ import time
 import wave
 from pathlib import Path
 
+import numpy as np
+
 from _cleanup import rmtree_cleanup, scratch_dir  # noqa: E402
 
 _TMP = scratch_dir("l-s2t-wave3-")
@@ -129,6 +131,15 @@ _make_fake_onnx(d_aed / "encoder.int8.onnx", {"model_type": "fire_red_asr"})
 _make_fake_onnx(d_aed / "decoder.int8.onnx", {})
 (d_aed / "tokens.txt").write_text("<blank> 0\n", encoding="utf-8")
 
+# 2.5b Whisper (prefixed turbo-encoder/decoder/tokens + Whisper metadata keys)
+d_wh = _mk_dir("m-whisper-turbo")
+_make_fake_onnx(
+    d_wh / "turbo-encoder.int8.onnx",
+    {"model_type": "whisper-turbo", "n_text_ctx": "448", "n_text_state": "1280", "n_mels": "128", "is_multilingual": "1"},
+)
+_make_fake_onnx(d_wh / "turbo-decoder.int8.onnx", {})
+(d_wh / "turbo-tokens.txt").write_text("a 0\n", encoding="utf-8")
+
 # 2.6 Qwen3-ASR (conv_frontend + encoder + decoder + tokenizer/)
 d_q3 = _mk_dir("m-qwen3")
 _make_fake_onnx(d_q3 / "conv_frontend.onnx", {})
@@ -161,18 +172,19 @@ _make_fake_onnx(d_punct_bad / "model.int8.onnx", {"model_type": "sense_voice"})
 d_bad = _mk_dir("m-incomplete")
 _make_fake_onnx(d_bad / "model.int8.onnx", {"model_type": "sense_voice"})
 
-expected_7 = {
+expected_8 = {
     "m-sensevoice": "sense_voice",
     "m-firered-ctc": "fire_red_asr_ctc",
     "m-paraformer": "paraformer",
     "m-zipformer": "zipformer",
     "m-firered-aed": "fire_red_asr",
+    "m-whisper-turbo": "whisper",
     "m-qwen3": "qwen3_asr",
     "m-funasr-nano": "funasr_nano",
 }
 found = {name: mtype for name, _p, mtype in P.iter_model_dirs(str(mroot))}
-check("2a all 7 model types detected & punctuation/incomplete dirs excluded",
-      found == expected_7, "found=%r" % (found,))
+check("2a all 8 model types (incl. Whisper) detected & punctuation/incomplete dirs excluded",
+      found == expected_8, "found=%r" % (found,))
 
 # 2b 标点伴随自动发现
 found_punct = P._find_punctuation_model(str(d_ctc))
@@ -193,6 +205,8 @@ for wrong_type, target_dir in (
     ("sense_voice", d_nometa),
     ("fire_red_asr_ctc", d_aed),
     ("fire_red_asr", d_ctc),
+    ("fire_red_asr", d_wh),
+    ("whisper", d_aed),
     ("zipformer", d_sv),
 ):
     files = P._resolve_model_files(str(target_dir), wrong_type)
@@ -233,6 +247,15 @@ if vad_real.is_file():
     check("2d subprocess guard intercepts real metadata-less ONNX in Python (rc=0, no C++ _Exit(-1))",
           sub_r.returncode == 0 and "SUBPROC_GUARD_OK" in sub_r.stdout,
           "rc=%d out=%r err=%r" % (sub_r.returncode, sub_r.stdout.strip(), sub_r.stderr.strip()[:200]))
+# 2e Whisper 超过 28s 自动低能量分块，避免 30s C++ 硬截断
+long_wh = np.zeros(int(16000 * 35.0), dtype=np.float32)
+long_wh[: int(16000 * 24.5)] = 0.05
+long_wh[int(16000 * 25.5) :] = 0.05
+wh_chunks = P.AsrEngine._split_whisper_chunks(long_wh)
+check("2e Whisper >28s audio splits cleanly into <=28s chunks at quiet window",
+      len(wh_chunks) == 2 and all(len(c) <= int(16000 * 28.0) for c in wh_chunks)
+      and sum(len(c) for c in wh_chunks) == len(long_wh),
+      repr([len(c) for c in wh_chunks]))
 # 清掉 d_nometa 避免影响后续目录计数
 for f in list(d_nometa.iterdir()):
     f.unlink()
@@ -293,16 +316,23 @@ check("3d removing case prunes stale wav cleanly",
       r4["pruned"] == ["02_b"] and not (suite_root / "02_b.wav").exists() and (suite_root / "01_a.wav").is_file(),
       repr(r4["pruned"]))
 
-# 校验随仓 shipped manifest.json 合法且包含 6 条用例
+# 校验随仓 shipped manifest.json 合法且包含 v2.0.0 8 条实战压力用例（2 清晰 + 6 实战）
 shipped_manifest = BS.load_manifest()
-check("3e shipped resources/bench/manifest.json valid with 6 cases",
-      len(shipped_manifest.get("cases", [])) == 6 and shipped_manifest.get("suite_version") == "1.0.0")
+shipped_cases = shipped_manifest.get("cases", [])
+check("3e shipped resources/bench/manifest.json valid v2.0.0 with 8 cases (6 field + 2 clean)",
+      len(shipped_cases) == 8
+      and shipped_manifest.get("suite_version") == "2.0.0"
+      and sum(1 for c in shipped_cases if c.get("is_field")) == 6,
+      repr((shipped_manifest.get("suite_version"), len(shipped_cases))))
 
-# 评分：标点不扣字词匹配分、单独算标点完整度
+# 评分：标点不扣字词匹配分、中阿数字对称等价消除无 ITN 偏心
 sc_nopunct = BS.score_transcript("我在VS Code里写Python，真顺手！", "我在 vs code 里写 python 真顺手")
 check("3f score_transcript gives 100% token match ignoring punctuation, 0% punct when missing",
       sc_nopunct["accuracy_pct"] == 100.0 and sc_nopunct["punct_pct"] == 0.0,
       repr(sc_nopunct))
+sc_num = BS.score_transcript("2026年12月26日下午3点半，增长12.5%，预算3800元。", "二零二六年十二月二十六日下午三点半增长百分之十二点五预算三千八百元")
+check("3f2 symmetric Chinese<->Arabic numeral canonicalizer eliminates -9% non-ITN bias",
+      sc_num["accuracy_pct"] == 100.0, repr(sc_num))
 sc_err = BS.score_transcript("提交到GitHub测试API接口。", "提交到吉哈测试API接口。")
 check("3g score_transcript penalizes wrong words and keeps punct 100%",
       50.0 < sc_err["accuracy_pct"] < 100.0 and sc_err["punct_pct"] == 100.0,
@@ -314,13 +344,30 @@ check("3h diff_transcript_spans flags differing segment",
       and any(tag == "equal" and "天开会" in txt for tag, txt in hyp_spans),
       repr((ref_spans, hyp_spans)))
 recos = BS.pick_recommendations([
-    {"name": "fast-m", "ok": True, "rtf_long": 0.04, "accuracy_pct": 91.0},
-    {"name": "acc-m", "ok": True, "rtf_long": 0.22, "accuracy_pct": 98.5},
-    {"name": "slow-m", "ok": True, "rtf_long": 1.35, "accuracy_pct": 99.5},
+    {"name": "fast-m", "ok": True, "rtf_long": 0.04, "accuracy_pct": 88.0, "field_accuracy_pct": 85.0, "punct_pct": 90.0},
+    {"name": "acc-nopunct-m", "ok": True, "rtf_long": 0.52, "accuracy_pct": 95.0, "field_accuracy_pct": 96.0, "punct_pct": 0.0},
+    {"name": "too-slow-m", "ok": True, "rtf_long": 1.65, "accuracy_pct": 99.5, "field_accuracy_pct": 99.5, "punct_pct": 90.0},
 ])
-check("3i pick_recommendations separates fast daily vs accurate (and excludes RTF>=1.0)",
-      recos["reco_fast"] == "fast-m" and recos["reco_accurate"] == "acc-m",
+check("3i accuracy-first pick_recommendations ranks pure word field accuracy first (no punct penalty, RTF<1.5)",
+      recos["reco"] == "acc-nopunct-m"
+      and recos["reco_accurate"] == "acc-nopunct-m"
+      and recos["reco_fast"] == "fast-m",
       repr(recos))
+
+# 3m 本地个人真声槽位保存/宽容重采样/读取/一键清空
+cdir_test = Path(_TMP) / "custom-voice-test"
+saved_wp, saved_dur = BS.save_custom_bench_sample(np.full(16000, 0.05, dtype=np.float32), "测试本人真声样本。", custom_dir=cdir_test)
+loaded_custom = BS.load_custom_bench_cases(custom_dir=cdir_test)
+cleared_n = BS.clear_custom_bench_samples(custom_dir=cdir_test)
+check("3m custom personal voice slot saves, loads with is_custom=True, and clears cleanly",
+      Path(saved_wp).is_file() is False  # already cleared
+      and saved_dur == 1.0
+      and len(loaded_custom) == 1
+      and loaded_custom[0]["is_custom"] is True
+      and loaded_custom[0]["is_field"] is True
+      and cleared_n == 1
+      and BS.count_custom_bench_samples(custom_dir=cdir_test) == 0,
+      repr((saved_dur, len(loaded_custom), cleared_n)))
 
 # 3j 仅输出孤立句号、准确度 0.0% 的故障模型（如异常量化模型）绝不可判可用或被推荐
 recos_broken = BS.pick_recommendations([
@@ -433,7 +480,7 @@ try:
     l1 = P.list_models_cached(str(mroot))
     l2 = P.list_models_cached(str(mroot))
     check("5a list_models_cached hits cache on unchanged dir (1 scan for 2 calls)",
-          len(l1) == 7 and l1 == l2 and scan_count["n"] == 1,
+          len(l1) == 8 and l1 == l2 and scan_count["n"] == 1,
           "len=%d scans=%d" % (len(l1), scan_count["n"]))
     # 新增一个有效模型子目录应自动使缓存失效
     d_new = _mk_dir("m-sensevoice-2")
@@ -441,7 +488,7 @@ try:
     (d_new / "tokens.txt").write_text("<blk> 0\n", encoding="utf-8")
     l3 = P.list_models_cached(str(mroot))
     check("5b list_models_cached invalidates automatically on new model dir",
-          len(l3) == 8 and scan_count["n"] == 2,
+          len(l3) == 9 and scan_count["n"] == 2,
           "len=%d scans=%d" % (len(l3), scan_count["n"]))
 finally:
     P.iter_model_dirs = orig_iter
@@ -468,12 +515,14 @@ try:
     tray_stub.controller = _StubCtrl(str(mroot))
     sub_populated = M.Tray._build_model_submenu(tray_stub)
     sub_items = list(sub_populated.items)
-    # 8 models + sep + refresh + choose_other + open_dir + sep + benchmark = 14 items
-    check("6a populated submenu contains friendly labels + radio check + refresh + choose/open + benchmark",
-          len(sub_items) == 14
+    # 9 models + sep + asr_lang_submenu + sep + refresh + choose_other + open_dir + sep + benchmark + custom_voice = 18 items
+    check("6a populated submenu contains friendly labels + radio check + asr_lang + actions + benchmark + custom voice",
+          len(sub_items) == 18
           and any("m-zipformer [Zipformer]" in str(it.text) and getattr(it, "radio", False) for it in sub_items)
+          and any("m-whisper-turbo [Whisper]" in str(it.text) and getattr(it, "radio", False) for it in sub_items)
           and any(i18n.t("menu_open_asr_dir") == str(it.text) for it in sub_items)
-          and any(i18n.t("menu_benchmark") == str(it.text) for it in sub_items),
+          and any(i18n.t("menu_benchmark") == str(it.text) for it in sub_items)
+          and any(i18n.t("menu_custom_voice_record") == str(it.text) for it in sub_items),
           "count=%d" % len(sub_items))
 finally:
     P.MODEL_DIR = orig_p_mdir
@@ -486,9 +535,9 @@ try:
     tray_stub.controller = _StubCtrl(str(empty_dir))
     sub_empty = M.Tray._build_model_submenu(tray_stub)
     empty_items = list(sub_empty.items)
-    # 1 placeholder + sep + refresh + choose_other + open_dir + sep + benchmark = 7 items
-    check("6b empty dir submenu never empty (shows disabled placeholder + actions + benchmark)",
-          len(empty_items) == 7
+    # 1 placeholder + sep + asr_lang + sep + refresh + choose_other + open_dir + sep + benchmark + custom_voice = 10 items
+    check("6b empty dir submenu never empty (shows disabled placeholder + asr_lang + actions + benchmark)",
+          len(empty_items) == 10
           and any(i18n.t("menu_models_empty") in str(it.text) for it in empty_items)
           and any(i18n.t("menu_benchmark") == str(it.text) for it in empty_items),
           "count=%d" % len(empty_items))

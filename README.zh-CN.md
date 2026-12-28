@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-Windows 上的本地离线语音转文字听写工具：按住热键说话，松手文字就落在光标处。多引擎 ASR（SenseVoice / x-asr-zipformer / Qwen3-ASR / FireRedASR2-CTC 与 AED / Fun-ASR-Nano / Paraformer）通过 ONNX 元数据自动识别，内置 Silero 神经 VAD 断句，全程本机运行。
+Windows 上的本地离线语音转文字听写工具：按住热键说话，松手文字就落在光标处。多引擎 ASR（SenseVoice / x-asr-zipformer / Whisper / Qwen3-ASR / FireRedASR2-CTC 与 AED / Fun-ASR-Nano / Paraformer）通过 ONNX 元数据自动识别，内置 Silero 神经 VAD 断句，全程本机运行。
 
 一个小巧的 Windows 托盘工具：默认按住**右 Ctrl** 说话——浮窗里实时出字，松手后文字自动键入你正在用的窗口；默认**左 Ctrl+空格** 切换持续模式（均可在托盘「快捷键设置…」中自由修改、清除或恢复默认，并内置轻碰防误触与松手瞬断续录）。语音不离开本机。同一时间只运行一个实例：再次启动不会弹出报错框，只会请常驻实例弹一个托盘气泡提醒你。
 
@@ -22,7 +22,7 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 | 左 Ctrl+空格（`lctrl+space`） | 切换持续模式：一直说话一直出字；再按一次结束并键入（不劫持 `Ctrl+Shift+Space` 等其他组合键） |
 | Esc | 取消本次内容（不键入，保留为全局取消键） |
 
-托盘菜单（右键图标）：**使用指引**、**语音模型 ▸**（自动检测级联单选列表、后台无卡顿切换、刷新/选目录/打开目录、**检测语音模型性能**）、**语义整理 ▸**（顶部状态可见的开关、多 `.gguf` 体积列表单选、刷新/选文件/打开目录、**检测语义模型性能**）、**编辑热词表…**、**复制 AI 一键导入模型提示词**（一体化 ASR + 多档 LLM 硬件向导）、**打开日志目录**、**麦克风增益 (0 dB) ▸**（隐私零录音自动校准向导 + `-10 dB` 到 `+30 dB` 共 9 档前置增益）、**快捷键设置…**、**开机自启**、**English / 中文**、检查更新/立即更新、退出。
+托盘菜单（右键图标）：**使用指引**、**语音模型 ▸**（自动检测级联单选列表、**识别语言 (中文优先) ▸**、后台无卡顿切换、刷新/选目录/打开目录、**检测语音模型性能**、**录制我的真声样本…**）、**语义整理 ▸**（顶部状态可见的开关、多 `.gguf` 体积列表单选、刷新/选文件/打开目录、**检测语义模型性能**）、**编辑热词表…**、**复制 AI 一键导入模型提示词**（一体化实战准确度优先 ASR + 多档 LLM 硬件向导）、**打开日志目录**、**麦克风增益 (0 dB) ▸**（隐私零录音自动校准向导 + `-6 dB` 到 `+24 dB` 共 11 档 3 dB 精细前置增益）、**快捷键设置…**、**开机自启**、**English / 中文**、检查更新/立即更新、退出。
 
 ## 模型
 
@@ -32,6 +32,7 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 |---|---|---|---|
 | `model*.onnx` + `tokens.txt`（`sense_voice` 元数据） | SenseVoice | 标点 + 数字 ITN | 否 |
 | `encoder*.onnx` + `decoder*.onnx` + `joiner*.onnx` + `tokens.txt` | Zipformer Transducer（`x-asr-zipformer`） | 自带标点 | 是（自动 `modified_beam_search`） |
+| `*encoder*.onnx` + `*decoder*.onnx` + `*tokens*.txt`（Whisper 元数据） | Whisper（如 `whisper-large-v3-turbo`） | 部分标点（超 28s 自动分块） | 否 |
 | `conv_frontend*.onnx` + `encoder*.onnx` + `decoder*.onnx` + `tokenizer/` | Qwen3-ASR | 自带标点 | 是 |
 | `model*.onnx` + `tokens.txt`（`fire-red-asr-2-ctc` 元数据） | FireRedASR2-CTC | 可旁配 CT-Transformer | 否 |
 | `model*.onnx` + `tokens.txt`（`paraformer` 元数据） | Paraformer | 可旁配 CT-Transformer | 否 |
@@ -40,21 +41,23 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 
 现成的 int8 包：[sherpa-onnx ASR 发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) 与 [标点模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models)。更推荐直接点托盘里的**复制 AI 一键导入模型提示词**交给 AI 助手——提示词强制要求先摸底本机 CPU/内存/显卡与目录、先分析架构路线（纯 ASR / 纯 CPU 快·均衡·高质多档 LLM / 独显加速）并列出 1～3 个主流方案与估算性能、**暂停等你确认**后再下载，导入完成后自动做一遍隔离自测汇报。
 
-托盘 **语音模型 ▸ 检测语音模型性能** 采用内置 6 类版本化离线标准测试集（调用 Windows `System.Speech` 程序化生成并做版本差分缓存，总计约 50.6 秒，零外网、零新增依赖），支持进度条与动态预计剩余时间（关闭进度窗即协作中止后台线程；点「后台运行」切至后台并在完成后自动弹窗），输出通俗速度档位（含 RTF）、中英混读参考匹配度、独立标点完整度、主从逐条红字差异对比、两档推荐与一键切换按钮。
+托盘 **语音模型 ▸ 检测语音模型性能** 采用内置 **v2.0.0 实战压力测试集**（共 8 条约 80.8 秒，其中仅 25% 为清晰基线，75% 覆盖轻声+办公底噪、气泡音轻声模拟、快语速+房间反射、慢速停顿+中英、变速停顿+要点、长段复合底噪实战，调用 Windows `System.Speech` + 确定性声学退化程序化生成并做版本差分缓存），同时支持通过 **录制我的真声样本…** 在纯本地 `%LOCALAPPDATA%\local-speak2text\custom-bench\` 补充您本人的真实语音（不入库、不上传、可一键清空）。评分与推荐严格奉行**实战识别准确度第一**（对称规整中阿数字消除无 ITN 扣分偏心、彻底移除无标点扣分），支持进度条与预计剩余时间、后台运行、逐条红字差异对比与一键切换。
 
-开发机同机实测（Intel Core i7-10700，纯 CPU 8 线程，标准测试集 v1.0.0 共 6 类 50.56 秒）：
+开发机同机实测（Intel Core i7-10700，纯 CPU 8 线程，实战压力测试集 v2.0.0 共 8 类 80.8 秒，按**实战准确度**降序排列）：
 
-| 模型 | 磁盘体量 | 加载 | 内存增量 | RTF（短/长） | 参考匹配度 | 标点完整度 | 实测评价 |
-|---|---|---|---|---|---|---|---|
-| **SenseVoice-Small int8** | 228.5 MB | 1.31s | +347 MB | **0.024 / 0.023** | **99.5%** | **92.5%** | 默认综合首选，极快且自带标点与数字日期 ITN |
-| **x-asr-zipformer-zh-en-punct int8**（贪心） | 167.9 MB | 2.17s | +394 MB | **0.028 / 0.024** | 89.7%\* | 88.7% | 极轻极快，除 ITN 外其余 5 类 92.3%～100%（中英缩写略拆字母） |
-| **x-asr-zipformer-zh-en-punct int8**（束搜索+热词） | 167.9 MB | 2.07s | +395 MB | 0.040 / 0.040 | 90.5%\* | 88.7% | 除 ITN 外 5 类全 100%；原生热词精准修正 `VS Code`/`GitHub` |
-| Qwen3-ASR-0.6B int8 | 941.3 MB | 4.08s | +1858 MB | 0.209 / 0.239 | 90.5%\* | 84.1% | 裸测除 ITN 外 5 类即全 100%，但内存占用约 1.86 GB |
-| FireRedASR2-CTC + CT-Transformer int8 | 817.9 MB | 1.77s | +975 MB | 0.252 / 0.244 | 88.3%\* | 80.5% | 非自回归中文可用，英文技术词偏弱（88.0%），需兄弟目录旁配标点模型 |
-| FireRedASR2-AED int8 | 1177.5 MB | 3.97s | +1557 MB | 0.416 / 0.526 | 89.6%\* | 0.0% | 无标点且长句耗时高，不建议日常主力 |
-| Fun-ASR-Nano-2512 int8（`2025-12-30`） | 971.5 MB | 4.81s | +1189 MB | — | 0.0% | 4.8% | Windows `sherpa-onnx 2.0.4` 下存在上游 `u8u8` 量化空输出/复读缺陷，暂避开该 int8 包 |
+| 模型（`int8`） | 磁盘体量 | 加载 | RTF | 说10秒约等 | **实战准确度(6题)** | 综合字准(8题) | 标点 | 实测评价 |
+|---|---|---|---|---|---|---|---|---|
+| **x-asr-zipformer-zh-en-punct** | 167.9 MB | 2.1s | **0.025** | **0.2s** | **92.9%** | **94.1%** | **88.4%** | **实战综合第一**：极轻极快、抗噪/气泡音/快语速/长段全线领先，自带标点与原生热词 |
+| **Paraformer-zh** | 213.0 MB | 1.2s | **0.018** | **0.2s** | **90.3%** | **91.9%** | 0.0% | **纯中文抗噪超轻黑马**：轻声底噪(97%)/快语速(98%)极强；无标点，搭配离线 LLM 效果极佳，英文技术词偏弱 |
+| **SenseVoice-Small (`zh`)** | 228.5 MB | 1.2s | **0.023** | **0.2s** | **88.8%** | **90.7%** | **88.2%** | **出厂默认基线**：自带标点与数字日期 ITN，默认 `zh` 兼顾中英且彻底根治 `auto` 误切英文崩坏 |
+| SenseVoice-Small (`auto`) | 228.5 MB | 1.2s | 0.023 | 0.2s | 88.8% | 90.7% | 86.7% | 轻声/气泡音下有语种误切风险，已不再作为默认选项 |
+| FireRedASR2-CTC (+ CT-Transformer) | 817.9 MB | 1.6s | 0.255 | 2.5s | 87.5% | 89.5% | 78.4% | 中文抗噪稳健，英文技术词(71%)偏弱，需兄弟目录旁配标点模型 |
+| Qwen3-ASR-0.6B | 941.3 MB | 3.6s | 0.214 | 2.1s | 86.9% | 89.0% | 82.9% | 清晰播音腔 100%，但工位底噪/中英停顿(59%)易产生幻觉，内存占用 ~1.86 GB |
+| FireRedASR2-AED | 1177.5 MB | 3.4s | 0.445 | 4.5s | 69.1% | 74.2% | 0.0% | 轻声底噪(97%)/快语速(100%)强，但无标点、长句延迟高且对重度气声闷音敏感（建议录个人真声复测） |
+| Whisper-Large-v3-Turbo (`zh`) | 988.7 MB | 1.8s | 0.561 | 5.6s | 37.9% | 47.6% | 5.0% | 清晰语音 100%，但在 `sherpa-onnx` 贪心解码下遇底噪易触发复读死循环与繁体混出（仅推荐安静环境英文/多语种） |
+| Fun-ASR-Nano-2512 (`2025-12-30`) | 971.5 MB | 4.9s | — | — | 0.0% | 0.0% | 7.7% | Windows `sherpa-onnx 2.0.4` 下存在上游 `u8u8` 量化空输出缺陷，避开该 int8 包 |
 
-\* 不带原生 ITN 的模型在 `03_itn_numbers` 输出中文数字（如「二零二六年」），综合匹配度因此低约 9 个百分点；其中 `x-asr-zipformer（束搜索+热词）` 与 `Qwen3-ASR-0.6B` 其余 5 类均达 100%。RTF（实时率）= 处理耗时 ÷ 音频时长，低于 1.0 表示跟得上说话速度，越小越快。
+\* 所有可用模型在 2 条清晰基线用例上均为 `100.0%`，证明中阿数字对称规整已彻底消除旧版无 ITN 模型的 -9% 偏差，实战准确度差异完全来自真实工位底噪、气声、语速与停顿抗压能力。RTF（实时率）= 处理耗时 ÷ 音频时长，越小越快。
 
 ## 离线语义整理（可选）
 
@@ -84,11 +87,12 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 config.json    设置（模型目录、语言、热键调优、VAD 参数）
 hotwords.txt   热词表（每行一个词条，# 注释；托盘「编辑热词表…」一键打开）
 bench-suite\   程序化版本差分离线评测集缓存（按版本自动跳过/增量重生成）
+custom-bench\  个人真声评测样本（仅主动录制时生成，纯本地不上传、可一键清空）
 logs\          滚动运行日志与识别耗时指标（默认不记录口述全文）
 logs\crash\    崩溃日志（每次独立文件，保留最近 10 份；不可写时兜底至 %TEMP%\local-speak2text\crash\）
 ```
 
-常用配置：`language`（界面语言 `zh` / `en` / `auto`）、`asr_language`（识别语言提示 `auto` / `zh` / `en` / `yue` / `ja` / `ko`）、`mic_gain_db`（前置麦克风 dB 增益 `-10～+30` dB，步进 5 dB，带 `0.85` 连续软膝限幅，默认 `0`；亦可通过托盘「麦克风增益 ▸ 自动校准麦克风增益…」零录音自动匹配）、`vad_engine`（断句后端，默认内置神经 VAD `silero`，预留 `ten` 与 `rms` 兜底）、`vad_threshold`（Silero 语音激活阈值，默认 `0.35`）、`min_silence_seconds`（停顿断句秒数，默认 `0.7`）、`vad_onset_padding_seconds`（首段起音回填秒数，默认 `0.3`）、`semantic_polish`（离线语义整理开关，默认 `false`）、`semantic_model_path` / `semantic_n_gpu_layers`（GPU 层数卸载，默认 `0` 纯 CPU，`-1` 全层卸载并失败自动回落纯 CPU）/ `semantic_threads` / `semantic_seg_timeout_seconds`（默认 `10.0`）/ `semantic_finish_timeout_seconds`（默认 `8.0`）、`update_repo`（`用户名/仓库名`，填了才启用更新检查）、`num_threads`（ONNX 线程数——实测 16 线程 CPU 上 8 最快）、`model_dir`、`hotkey_hold`（默认 `rctrl`）、`hotkey_toggle`（默认 `lctrl+space`）、`hold_tap_ms`（按住轻碰防误触延迟，默认 `150` 毫秒，`0～500`，`0` 为关闭）、`hold_release_debounce_ms`（松手瞬断续录宽限，默认 `200` 毫秒，`0～500`，`0` 为关闭）。测试/便携模式可用环境变量 `LOCAL_SPEAK2TEXT_CONFIG` 指定配置文件；`LOCAL_SPEAK2TEXT_DATA_DIR` 重定向整个数据根（测试/CI 必须用它，绝不能与常驻托盘实例共享任何落盘文件）。
+常用配置：`language`（界面语言 `zh` / `en` / `auto`）、`asr_language`（识别语言提示，默认 `zh` 兼顾中英且杜绝 `SenseVoice auto` 误切英文，可选 `auto` / `en` / `yue` / `ja` / `ko`）、`mic_gain_db`（前置麦克风 dB 增益 `-6～+24` dB，3 dB 精细步进共 11 档，带 `0.85` 连续软膝限幅，默认 `0`，向后兼容 `-10～+30`；亦可通过托盘「麦克风增益 ▸ 自动校准麦克风增益…」零录音自动匹配）、`vad_engine`（断句后端，默认内置神经 VAD `silero`，预留 `ten` 与 `rms` 兜底）、`vad_threshold`（Silero 语音激活阈值，默认 `0.35`）、`min_silence_seconds`（停顿断句秒数，默认 `0.7`）、`vad_onset_padding_seconds`（首段起音回填秒数，默认 `0.3`）、`semantic_polish`（离线语义整理开关，默认 `false`）、`semantic_model_path` / `semantic_n_gpu_layers`（GPU 层数卸载，默认 `0` 纯 CPU，`-1` 全层卸载并失败自动回落纯 CPU）/ `semantic_threads` / `semantic_seg_timeout_seconds`（默认 `10.0`）/ `semantic_finish_timeout_seconds`（默认 `8.0`）、`update_repo`（`用户名/仓库名`，填了才启用更新检查）、`num_threads`（ONNX 线程数——实测 16 线程 CPU 上 8 最快）、`model_dir`、`hotkey_hold`（默认 `rctrl`）、`hotkey_toggle`（默认 `lctrl+space`）、`hold_tap_ms`（按住轻碰防误触延迟，默认 `150` 毫秒，`0～500`，`0` 为关闭）、`hold_release_debounce_ms`（松手瞬断续录宽限，默认 `200` 毫秒，`0～500`，`0` 为关闭）。测试/便携模式可用环境变量 `LOCAL_SPEAK2TEXT_CONFIG` 指定配置文件；`LOCAL_SPEAK2TEXT_DATA_DIR` 重定向整个数据根（测试/CI 必须用它，绝不能与常驻托盘实例共享任何落盘文件）。
 
 ## 更新
 

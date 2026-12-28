@@ -106,6 +106,9 @@ check("2g guard preserves intentional newlines for natural lists & collapses exc
 check("2h guard falls back losslessly to raw text when finish_reason == 'length'",
       S.validate_polished_output("这是一段很长的口述原文", "这是一段被截断的", finish_reason="length")
       == ("这是一段很长的口述原文", "fallback"))
+check("2i tightened 0.45x over-shrink guard protects >=15 char utterances while keeping short utterances flexible",
+      S.validate_polished_output("今天下午三点半开项目评审会记得带原型图文档", "今天开会带图。")[1] == "fallback"
+      and S.validate_polished_output("呃那个就是明天开会吧", "明天开会。")[1] == "polished")
 
 
 # ---------- 3. 回环 SSE 模拟服务端 ----------
