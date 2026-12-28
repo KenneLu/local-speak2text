@@ -389,6 +389,79 @@ check("5d AsrEngine.recognize no longer applies legacy 20x post-ASR auto_gain",
       len(seen_wave) == 1 and float(np.max(np.abs(seen_wave[0]))) < 0.006,
       f"max_seen={float(np.max(np.abs(seen_wave[0]))):.5f}")
 
+
+# ---------- 6. open_mic_stream start_stream=True 异常自动回退 MME + 工作线程 COM 初始化 ----------
+_fake_sd2 = types.ModuleType("sounddevice")
+_stream_events = []
+
+
+class _FakeWasapiSettings2:
+    def __init__(self, **kw):
+        self.kw = kw
+
+
+class _FallbackInputStream:
+    def __init__(self, **kw):
+        self.kw = kw
+        self.is_wasapi = "extra_settings" in kw
+        self.closed = False
+        _stream_events.append(("init", "wasapi" if self.is_wasapi else "mme"))
+
+    def start(self):
+        if self.is_wasapi:
+            _stream_events.append(("start_fail", "wasapi"))
+            raise RuntimeError("PaErrorCode -9999 WASAPI start failed")
+        _stream_events.append(("start_ok", "mme"))
+
+    def stop(self):
+        _stream_events.append(("stop", "wasapi" if self.is_wasapi else "mme"))
+
+    def close(self):
+        self.closed = True
+        _stream_events.append(("close", "wasapi" if self.is_wasapi else "mme"))
+
+
+_fake_sd2.WasapiSettings = _FakeWasapiSettings2
+_fake_sd2.InputStream = _FallbackInputStream
+_fake_sd2.query_devices = lambda: [
+    {"name": "USB Mic", "max_input_channels": 1, "hostapi": 0},
+    {"name": "USB Mic", "max_input_channels": 1, "hostapi": 1},
+]
+_fake_sd2.query_hostapis = lambda: [{"name": "Windows WASAPI"}, {"name": "MME"}]
+_fake_sd2.default = types.SimpleNamespace(device=(1, 1))
+_saved_sd2 = sys.modules.get("sounddevice")
+sys.modules["sounddevice"] = _fake_sd2
+try:
+    st_fb = P.open_mic_stream(lambda *a: None, start_stream=True)
+    check("6a open_mic_stream(start_stream=True) closes failed WASAPI stream and falls back to MME",
+          st_fb is not None
+          and (not st_fb.is_wasapi)
+          and ("start_fail", "wasapi") in _stream_events
+          and ("close", "wasapi") in _stream_events
+          and ("start_ok", "mme") in _stream_events,
+          repr(_stream_events))
+finally:
+    if _saved_sd2 is None:
+        sys.modules.pop("sounddevice", None)
+    else:
+        sys.modules["sounddevice"] = _saved_sd2
+
+# 6b. 工作线程调用 _ensure_thread_com 后具备独立 COM 初始化状态（防跨线程 WASAPI -9999）
+_com_res = {}
+
+
+def _worker_com_probe():
+    P._ensure_thread_com()
+    _com_res["init"] = bool(getattr(P._COM_TLS, "initialized", False))
+
+
+_t_com = threading.Thread(target=_worker_com_probe)
+_t_com.start()
+_t_com.join(timeout=2.0)
+check("6b worker thread initializes Windows COM cleanly via _ensure_thread_com",
+      _com_res.get("init") is True if sys.platform == "win32" else True,
+      repr(_com_res))
+
 check("temp dir cleaned up (no %TEMP% leak)", rmtree_cleanup(_TMP), str(_TMP))
 print("MIC GAIN & TAIL PROTECTION TEST " + ("FAILED: " + ",".join(FAILS) if FAILS else "OK"), flush=True)
 sys.exit(1 if FAILS else 0)

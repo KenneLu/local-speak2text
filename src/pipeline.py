@@ -530,19 +530,35 @@ class MicGainCalibrator:
 
     def start(self):
         self.stop()
-        audio = self._stream_opener(self._on_audio)
-        if audio is None:
-            return False, "mic_open_failed"
         with self._lock:
             self._frames = []
             self._level = 0.0
-            self._audio = audio
             self._running = True
+        started_inside = False
         try:
-            audio.start()
+            if self._stream_opener is open_mic_stream:
+                audio = open_mic_stream(self._on_audio, start_stream=True)
+                started_inside = True
+            else:
+                audio = self._stream_opener(self._on_audio)
         except Exception as exc:
-            self.stop()
+            perf_log("calibrator mic open failed: %s" % exc)
+            with self._lock:
+                self._running = False
             return False, str(exc)
+        if audio is None:
+            with self._lock:
+                self._running = False
+            return False, "mic_open_failed"
+        with self._lock:
+            self._audio = audio
+        if not started_inside:
+            try:
+                audio.start()
+            except Exception as exc:
+                perf_log("calibrator mic start failed: %s" % exc)
+                self.stop()
+                return False, str(exc)
         return True, ""
 
     def stop(self):
@@ -552,6 +568,7 @@ class MicGainCalibrator:
             self._running = False
             self._level = 0.0
         if audio is not None:
+            _ensure_thread_com()
             try:
                 audio.stop()
             except Exception:
@@ -1804,6 +1821,7 @@ class Pipeline:
             self.audio = None
         if audio is None:
             return
+        _ensure_thread_com()
         try:
             audio.stop()
         except Exception:
@@ -1835,7 +1853,12 @@ class Pipeline:
         self.recog_q = queue.PriorityQueue()
         self._seq = itertools.count(1)
         if use_audio:
-            audio = open_mic_stream(self._on_audio)
+            started_inside = True
+            try:
+                audio = open_mic_stream(self._on_audio, start_stream=True)
+            except TypeError:
+                started_inside = False
+                audio = open_mic_stream(self._on_audio)
             if audio is None:
                 from template.i18n import t
                 self._emit("error", t("err_mic_open"))
@@ -1843,14 +1866,16 @@ class Pipeline:
                 return False
             with self._audio_lock:
                 self.audio = audio
-            try:
-                audio.start()
-            except Exception as e:
-                from template.i18n import t
-                self._close_audio()
-                self._emit("error", t("err_mic_start", e=e))
-                self.session = None
-                return False
+            if not started_inside:
+                try:
+                    audio.start()
+                except Exception as e:
+                    from template.i18n import t
+                    perf_log("mic start failed: %s" % e)
+                    self._close_audio()
+                    self._emit("error", t("err_mic_start", e=e))
+                    self.session = None
+                    return False
         try:
             vad_sess = self._injected_vad if self._injected_vad is not None else create_vad_session()
         except Exception as exc:
@@ -2161,8 +2186,31 @@ class Pipeline:
             s.clear_buf()
 
 
-def open_mic_stream(callback, sample_rate=SAMPLE_RATE):
-    """按优先级尝试打开麦克风：WASAPI 共享(自动转换) -> MME 默认 -> MME 显式设备。"""
+_COM_TLS = threading.local()
+
+
+def _ensure_thread_com():
+    """确保当前 Windows 线程具备 COM 上下文，防止主线程先导入 sounddevice 后工作线程启动 WASAPI 报 -9999。"""
+    if sys.platform != "win32" or getattr(_COM_TLS, "initialized", False):
+        return
+    try:
+        import ctypes
+
+        # COINIT_MULTITHREADED (0x0)：S_OK(0) / S_FALSE(1) / RPC_E_CHANGED_MODE(0x80010106 已有 STA) 均表示 COM 就绪
+        hr = ctypes.windll.ole32.CoInitializeEx(None, 0) & 0xFFFFFFFF
+        if hr in (0, 1, 0x80010106):
+            _COM_TLS.initialized = True
+    except Exception:
+        pass
+
+
+def open_mic_stream(callback, sample_rate=SAMPLE_RATE, start_stream=False):
+    """按优先级尝试打开（并可选启动）麦克风：WASAPI 共享(自动转换) -> MME 默认 -> MME 显式设备。
+
+    start_stream=True 时将 `stream.start()` 纳入同一回退循环：若 WASAPI 打开成功但启动抛错，
+    自动释放该句柄、写日志并回退 MME，避免卡死在单一坏后端。
+    """
+    _ensure_thread_com()
     import sounddevice as sd
 
     devices = sd.query_devices()
@@ -2231,11 +2279,24 @@ def open_mic_stream(callback, sample_rate=SAMPLE_RATE):
         ))
 
     for desc, kw in attempts:
+        stream = None
         try:
             stream = sd.InputStream(**kw)
+            if start_stream:
+                stream.start()
             perf_log("mic opened: %s" % desc)
             return stream
-        except Exception:
+        except Exception as exc:
+            perf_log("mic attempt failed (%s): %s" % (desc, exc))
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
             continue
     return None
 
