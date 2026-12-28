@@ -1,7 +1,7 @@
 {
-  "suite_version": "2.0.0",
+  "suite_version": "2.1.0",
   "sample_rate": 16000,
-  "description": "Practical 8-case field-stress offline ASR suite (25% clean baseline + 75% office noise, simulated vocal fry, fast speech, slow paused CN/EN, mixed cadence & noisy long speech).",
+  "description": "Practical 8-case general-purpose field-stress offline ASR suite (25% clean baseline + 75% office noise, simulated vocal fry, fast speech, slow paused CN/EN, mixed cadence & noisy long speech).",
   "cases": [
     {
       "id": "01_daily_cn",
@@ -47,7 +47,7 @@
     },
     {
       "id": "04_vocal_fry_whisper",
-      "version": 2,
+      "version": 3,
       "category": "vocal_fry",
       "is_field": true,
       "label_zh": "气泡音轻声模拟",
@@ -56,8 +56,8 @@
       "rate": 0,
       "is_long": false,
       "profile": {"kind": "vocal_fry", "lp_cutoff_hz": 1650.0, "mod_hz": 44.0, "mod_depth": 0.45, "breath_mix": 0.22, "breath_snr_db": 6.0, "target_rms": 0.022, "seed": 704},
-      "speak_text": "然后我现在说得慢一点，总体来看，CPU占用不多，GPU占用在百分之二十左右，偶尔有几个错别字需要分点核对。",
-      "ref_text": "然后我现在说得慢一点，总体来看，CPU占用不多，GPU占用在20%左右，偶尔有几个错别字需要分点核对。"
+      "speak_text": "我现在压低声音说慢一点，整体来看进度基本稳定，目前完成度在百分之八十左右，剩下两处细节下午再核对一下。",
+      "ref_text": "我现在压低声音说慢一点，整体来看进度基本稳定，目前完成度在80%左右，剩下两处细节下午再核对一下。"
     },
     {
       "id": "05_fast_coarticulated",
@@ -94,7 +94,7 @@
     },
     {
       "id": "07_mixed_cadence_list",
-      "version": 2,
+      "version": 3,
       "category": "mixed_cadence",
       "is_field": true,
       "label_zh": "变速停顿+要点",
@@ -104,12 +104,12 @@
       "is_long": false,
       "profile": {"kind": "vocal_fry", "lp_cutoff_hz": 1850.0, "mod_hz": 48.0, "mod_depth": 0.35, "breath_mix": 0.16, "breath_snr_db": 7.0, "target_rms": 0.026, "seed": 707},
       "segments": [
-        {"text": "今天要讲的主要是两点：", "rate": 3, "pause_ms": 420},
-        {"text": "第一点，中午前要把比赛比完；", "rate": -1, "pause_ms": 500},
-        {"text": "第二点，晚上做好抽签安排，别漏掉细节。", "rate": 2, "pause_ms": 0}
+        {"text": "今天主要同步两点：", "rate": 3, "pause_ms": 420},
+        {"text": "第一点，中午前把需求文档发到群里；", "rate": -1, "pause_ms": 500},
+        {"text": "第二点，下午四点前确认上线清单，别漏掉细节。", "rate": 2, "pause_ms": 0}
       ],
-      "speak_text": "今天要讲的主要是两点：第一点，中午前要把比赛比完；第二点，晚上做好抽签安排，别漏掉细节。",
-      "ref_text": "今天要讲的主要是两点：第一点，中午前要把比赛比完；第二点，晚上做好抽签安排，别漏掉细节。"
+      "speak_text": "今天主要同步两点：第一点，中午前把需求文档发到群里；第二点，下午四点前确认上线清单，别漏掉细节。",
+      "ref_text": "今天主要同步两点：第一点，中午前把需求文档发到群里；第二点，下午四点前确认上线清单，别漏掉细节。"
     },
     {
       "id": "08_long_field_noisy",

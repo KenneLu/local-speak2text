@@ -25,6 +25,7 @@ import bench_suite as BS  # noqa: E402
 import combo_bench as CB  # noqa: E402
 import pipeline as P  # noqa: E402
 import semantic as S  # noqa: E402
+import semantic_bench as SB  # noqa: E402
 import main as M  # noqa: E402
 
 FAILS = []
@@ -126,31 +127,40 @@ BC.update_asr_custom_cache(
 )
 badge_custom_zh = BC.get_tray_asr_badge("x-asr-zipformer-int8", "zipformer", "zh", "zh", cache_path=cache_p)
 badge_custom_en = BC.get_tray_asr_badge("x-asr-zipformer-int8", "zipformer", "zh", "en", cache_path=cache_p)
+cur_prompt_sig = SB.current_prompt_sig()
 BC.update_llm_builtin_cache(
     [{"name": "Qwen3.5-2B-Q4_K_M", "path": g_2b, "ok": True, "passed": 22, "total": 24,
       "pass_rate_pct": 91.7, "anti_answer_passed": 4, "anti_answer_total": 4, "p95_s": 1.34, "boot_s": 1.5, "model_mb": 1221.5}],
-    server_path=str(srv_exe), threads=8, n_gpu_layers=0, prompt_sig="p1", case_count=24, cache_path=cache_p,
+    server_path=str(srv_exe), threads=8, n_gpu_layers=0, prompt_sig=cur_prompt_sig, case_count=24, cache_path=cache_p,
 )
-badge_llm = BC.get_tray_llm_badge("Qwen3.5-2B-Q4_K_M", cache_path=cache_p)
-check("1b compact tray badges prioritize custom over field and stay <=10 chars",
+badge_llm = BC.get_tray_llm_badge("Qwen3.5-2B-Q4_K_M", expected_prompt_sig=cur_prompt_sig, cache_path=cache_p)
+badge_llm_stale = BC.get_tray_llm_badge("Qwen3.5-2B-Q4_K_M", expected_prompt_sig="stale_sig_v1", cache_path=cache_p)
+aa_ok_st = BC.get_llm_anti_answer_status("Qwen3.5-2B-Q4_K_M", expected_prompt_sig=cur_prompt_sig, cache_path=cache_p)
+aa_stale_st = BC.get_llm_anti_answer_status("Qwen3.5-2B-Q4_K_M", expected_prompt_sig="stale_sig_v1", cache_path=cache_p)
+check("1b compact tray badges prioritize custom over field, stay <=10 chars & suppress stale prompt_sig",
       badge_field_zh == "实战93%"
       and badge_custom_zh == "真声91%"
       and badge_custom_en == "My 91%"
       and badge_llm == "22/24"
+      and badge_llm_stale == ""
+      and aa_ok_st["state"] == "ok" and aa_stale_st["state"] == "stale"
       and all(len(x) <= 10 for x in (badge_field_zh, badge_custom_zh, badge_custom_en, badge_llm)),
-      repr((badge_field_zh, badge_custom_zh, badge_custom_en, badge_llm)))
+      repr((badge_field_zh, badge_custom_zh, badge_custom_en, badge_llm, badge_llm_stale, aa_ok_st, aa_stale_st)))
 
-# 结构化个人真声用例库：旧版扁平 wav+txt 迁移 + 防幽灵复活 + scope 分离
+# 结构化个人真声用例库：6 套只读通用模板 + 旧版扁平 wav+txt 迁移 + 防幽灵复活 + scope 分离
 cdir = Path(_TMP) / "custom-voice-lib"
 legacy_wav = _write_test_wav(cdir / "sample_legacy.wav", sec=1.2)
 (cdir / "sample_legacy.txt").write_text("老版本录音参考句。", encoding="utf-8")
-lib1 = BC.load_voice_library(custom_dir=cdir, lang="zh")
+lib1 = BC.load_voice_library(custom_dir=cdir, lang="zh", cache_path=cache_p)
+tpls1 = [c for c in lib1 if c.get("is_template")]
 migrated = [c for c in lib1 if not c.get("is_template")]
-check("1c voice library loads 4 templates + auto-migrates legacy flat wav+txt",
-      len([c for c in lib1 if c.get("is_template")]) == 4
+check("1c voice library loads 6 general read-only templates (3 both + 3 combo_only) + auto-migrates legacy flat wav+txt",
+      len(tpls1) == 6
+      and sum(1 for c in tpls1 if c["scope"] == "both") == 3
+      and sum(1 for c in tpls1 if c["scope"] == "combo_only") == 3
       and len(migrated) == 1
       and migrated[0]["recorded"] and migrated[0]["expected_text"] == "老版本录音参考句。",
-      repr([(c["id"], c["recorded"]) for c in lib1]))
+      repr([(c["id"], c["scope"], c["recorded"]) for c in lib1]))
 
 # 删除迁移项后即使同名外部文件未彻底清完也不会复活（正常已删盘）
 BC.delete_voice_case(migrated[0]["id"], custom_dir=cdir, lang="zh")
@@ -604,7 +614,7 @@ try:
             {"name": "x-asr-zipformer-int8", "path": m_zf, "type": "zipformer", "ok": True,
              "field_accuracy_pct": 92.9, "accuracy_pct": 94.1, "punct_pct": 88.4, "rtf_long": 0.025, "load_s": 2.1, "cases": []},
         ],
-        suite_version="2.0.0", asr_language="zh", num_threads=8, hotwords_sig=real_hw_sig, cache_path=cache_p,
+        suite_version="2.1.0", asr_language="zh", num_threads=8, hotwords_sig=real_hw_sig, cache_path=cache_p,
     )
     cached_seen = []
     orig_rb_4k = M.run_benchmark
@@ -685,7 +695,7 @@ try:
             uni_loads.append(os.path.basename(path))
 
         def recognize(self, arr):
-            return "然后我现在说得慢一点，总体来看，CPU占用不多，GPU占用在20%左右，偶尔有几个错别字需要分点核对。"
+            return BC.BUILTIN_VOICE_TEMPLATES[0]["expected_zh"]
 
     orig_vad_4n = P.create_vad_session
     orig_asr_4n = P.AsrEngine
@@ -779,7 +789,12 @@ try:
         P.create_vad_session = orig_vad_4n
         P.AsrEngine = orig_asr_4n
 
-    # 4o: Tab 2 展示 3 态防聊天健康标签与「强制重解语音」复选框（中英文 920px 零裁切）
+    # 4o: Tab 2 展示四态「只整理不抢答」健康徽标、1列防挤爆布局（4个长名 LLM）与「不复用语音缓存」复选框（中英文 920px 零裁切）
+    g_08b = _make_fake_gguf(llm_root / "Qwen3.5-0.8B-Q4_K_M.gguf")
+    g_17b = _make_fake_gguf(llm_root / "Qwen_Qwen3-1.7B-Q4_K_M.gguf")
+    S.list_llm_models_cached.cache_clear() if hasattr(S.list_llm_models_cached, "cache_clear") else None
+    S._LLM_LIST_CACHE.clear() if hasattr(S, "_LLM_LIST_CACHE") else None
+    cur_psig_4o = SB.current_prompt_sig()
     BC.update_llm_builtin_cache(
         [
             {"name": "Qwen3.5-2B-Q4_K_M", "path": g_2b, "ok": True, "passed": 23, "total": 24,
@@ -787,7 +802,15 @@ try:
             {"name": "Qwen3.5-4B-Q4_K_M", "path": g_4b, "ok": True, "passed": 20, "total": 24,
              "pass_rate_pct": 83.3, "anti_answer_passed": 2, "anti_answer_total": 4, "p95_s": 3.5, "boot_s": 2.6, "model_mb": 2614.0},
         ],
-        server_path=str(srv_exe), threads=8, n_gpu_layers=0, prompt_sig="p2", case_count=24, cache_path=cache_p,
+        server_path=str(srv_exe), threads=8, n_gpu_layers=0, prompt_sig=cur_psig_4o, case_count=24, cache_path=cache_p,
+    )
+    # 故意写一条旧版 prompt_sig 的 2/4 缓存：必须显示 (待重测)/(Stale)，绝不得误报 ⚠易抢答(2/4)！
+    BC.update_llm_builtin_cache(
+        [
+            {"name": "Qwen3.5-0.8B-Q4_K_M", "path": g_08b, "ok": True, "passed": 18, "total": 24,
+             "pass_rate_pct": 75.0, "anti_answer_passed": 2, "anti_answer_total": 4, "p95_s": 0.7, "boot_s": 1.2, "model_mb": 508.0},
+        ],
+        server_path=str(srv_exe), threads=8, n_gpu_layers=0, prompt_sig="old_stale_prompt_v1", case_count=24, cache_path=cache_p,
     )
     for lang_chk in ("zh", "en"):
         i18n.init(lang_chk)
@@ -804,22 +827,251 @@ try:
                 {"combo_id": "sv||Qwen3.5-4B-Q4_K_M", "asr_name": "sv", "asr_path": m_sv, "asr_type": "sense_voice",
                  "llm_name": "Qwen3.5-4B-Q4_K_M", "llm_path": g_4b, "is_plain_asr": False, "ok": True,
                  "final_acc_pct": 92.0, "format_pct": 100.0, "asr_wait_10s": 0.3, "avg_llm_s": 2.5, "total_wait_10s": 2.8, "cases": []},
+                {"combo_id": "sv||Qwen3.5-0.8B-Q4_K_M", "asr_name": "sv", "asr_path": m_sv, "asr_type": "sense_voice",
+                 "llm_name": "Qwen3.5-0.8B-Q4_K_M", "llm_path": g_08b, "is_plain_asr": False, "ok": True,
+                 "final_acc_pct": 88.0, "format_pct": 100.0, "asr_wait_10s": 0.3, "avg_llm_s": 0.7, "total_wait_10s": 1.0, "cases": []},
             ],
         })
         overlay.root.update()
         det_ok = st_c2["combo"]["detail_text"].get("1.0", "end")
+        # 切选 stale 模型行核验明细页也给出过期重测提示
+        bc_c2._c_render_detail(st_c2["combo"]["row_map"]["c2"])
+        det_stale = st_c2["combo"]["detail_text"].get("1.0", "end")
         cb_force = st_c2["combo"]["force_redecode_cb"]
         cb_plain = st_c2["combo"]["include_plain_cb"]
+        llm_cbs = st_c2["combo"]["llm_cbs"]
         no_clip_c2 = (
             cb_force.winfo_width() >= cb_force.winfo_reqwidth()
             and cb_plain.winfo_width() >= cb_plain.winfo_reqwidth()
+            and len(llm_cbs) == 4
+            and all(cb.winfo_width() >= cb.winfo_reqwidth() for cb in llm_cbs.values())
         )
-        check("4o [%s] Tab 2 renders Anti-Answer health badge and 920px symmetric header checkboxes with zero clipping" % lang_chk,
-              (i18n.t("bc_combo_aa_ok") % (4, 4)) in det_ok and no_clip_c2,
-              repr((det_ok.splitlines()[0] if det_ok.splitlines() else "", cb_force.winfo_width(), cb_force.winfo_reqwidth())))
+        lbl_2b = llm_cbs["Qwen3.5-2B-Q4_K_M"].cget("text")
+        lbl_4b = llm_cbs["Qwen3.5-4B-Q4_K_M"].cget("text")
+        lbl_08 = llm_cbs["Qwen3.5-0.8B-Q4_K_M"].cget("text")
+        lbl_17 = llm_cbs["Qwen_Qwen3-1.7B-Q4_K_M"].cget("text")
+        badges_ok = (
+            i18n.t("bc_combo_badge_ok") in lbl_2b
+            and (i18n.t("bc_combo_badge_warn") % (2, 4)) in lbl_4b
+            and i18n.t("bc_combo_badge_stale") in lbl_08
+            and "2/4" not in lbl_08
+            and lbl_17 == "Qwen_Qwen3-1.7B-Q4_K_M"
+        )
+        check("4o [%s] Tab 2 renders 4-state No Auto-Reply badges, suppresses stale 2/4 & fits 4 long LLMs at 920px with zero clipping" % lang_chk,
+              (i18n.t("bc_combo_aa_ok") % (4, 4)) in det_ok
+              and i18n.t("bc_combo_aa_stale") in det_stale
+              and badges_ok and no_clip_c2,
+              repr((lbl_2b, lbl_4b, lbl_08, lbl_17, no_clip_c2, [(k, w.winfo_width(), w.winfo_reqwidth()) for k, w in llm_cbs.items()])))
         bc_c2.close()
         overlay.root.update()
     i18n.init("zh")
+
+    # 4q: Tab 1 内置模板只读防篡改 + 「复制为自定义」+ 直接录音 + 即时切换「参与评测」不覆盖未保存草稿
+    ro_cdir = Path(_TMP) / "readonly-voice-lib"
+    ro_cache = Path(_TMP) / "readonly-voice-cache.json"
+    bc_ro = ctrl.open_bench_center(
+        initial_tab="voice",
+        recorder_factory=lambda: P.CustomVoiceRecorder(stream_opener=lambda cb: _FakeRecStream(cb), max_seconds=60.0),
+        custom_dir=ro_cdir,
+        cache_path=ro_cache,
+    )
+    overlay.root.update()
+    st_ro = bc_ro.win._center_state
+    st_ro["voice"]["select_case"]("tpl_cn_en_tech")
+    overlay.root.update()
+    ro_ui_locked = (
+        str(st_ro["voice"]["title_entry"].cget("state")) == "readonly"
+        and all(str(rb.cget("state")) == "disabled" for rb in st_ro["voice"]["scope_rbs"])
+        and str(st_ro["voice"]["prompt_txt"].cget("state")) == "disabled"
+        and str(st_ro["voice"]["expected_txt"].cget("state")) == "disabled"
+        and st_ro["voice"]["save_btn"].cget("text") == i18n.t("bc_voice_btn_clone")
+        and bool(st_ro["voice"]["readonly_hint_var"].get().strip())
+    )
+    # 后端 save_voice_case 即使被传入篡改文本也必须只保留 enabled、严禁改动模板文本
+    orig_tpl_exp = next(t["expected_zh"] for t in BC.BUILTIN_VOICE_TEMPLATES if t["id"] == "tpl_cn_en_tech")
+    BC.save_voice_case(
+        {"id": "tpl_cn_en_tech", "title": "篡改标题", "scope": "combo_only", "expected_text": "篡改文本", "enabled": False},
+        custom_dir=ro_cdir, lang="zh", cache_path=ro_cache,
+    )
+    lib_after_tamper = {c["id"]: c for c in BC.load_voice_library(custom_dir=ro_cdir, lang="zh", cache_path=ro_cache)}
+    tamper_blocked = (
+        lib_after_tamper["tpl_cn_en_tech"]["expected_text"] == orig_tpl_exp
+        and lib_after_tamper["tpl_cn_en_tech"]["scope"] == "both"
+        and lib_after_tamper["tpl_cn_en_tech"]["enabled"] is False
+    )
+    # 恢复启用并在只读模板上直接录音成功
+    BC.save_voice_case({"id": "tpl_cn_en_tech", "enabled": True}, custom_dir=ro_cdir, lang="zh", cache_path=ro_cache)
+    bc_ro.refresh_voice_library(select_id="tpl_cn_en_tech")
+    overlay.root.update()
+    st_ro["voice"]["toggle_record"]()
+    overlay.root.update()
+    for _ in range(10):
+        st_ro["voice"]["get_recorder"]()._on_audio(np.full((1600, 1), 0.04, dtype=np.float32), 1600, None, None)
+    st_ro["voice"]["toggle_record"]()
+    overlay.root.update()
+    tpl_rec_ok = next(c for c in BC.load_voice_library(custom_dir=ro_cdir, lang="zh", cache_path=ro_cache) if c["id"] == "tpl_cn_en_tech")["recorded"]
+    # 点击「复制为自定义」生成全新可编辑自定义用例（不复用原录音）
+    cloned_id = st_ro["voice"]["clone_current"]()
+    overlay.root.update()
+    cloned_item = next(c for c in BC.load_voice_library(custom_dir=ro_cdir, lang="zh", cache_path=ro_cache) if c["id"] == cloned_id)
+    clone_editable = (
+        cloned_id and (not cloned_item["is_template"])
+        and (not cloned_item["recorded"]) and cloned_item["wav_file"] == ""
+        and cloned_item["expected_text"] == orig_tpl_exp
+        and str(st_ro["voice"]["title_entry"].cget("state")) == "normal"
+        and str(st_ro["voice"]["expected_txt"].cget("state")) == "normal"
+        and st_ro["voice"]["save_btn"].cget("text") == i18n.t("bc_voice_btn_save")
+    )
+    # 在自定义用例编辑器中写入未保存草稿，再勾选/取消「参与评测」：草稿绝不被冲掉！
+    st_ro["voice"]["expected_txt"].insert("end", "【未保存草稿】")
+    st_ro["voice"]["enabled_var"].set(False)
+    st_ro["voice"]["toggle_enabled"]()
+    overlay.root.update()
+    draft_kept = "【未保存草稿】" in st_ro["voice"]["expected_txt"].get("1.0", "end")
+    enabled_persisted = next(c for c in BC.load_voice_library(custom_dir=ro_cdir, lang="zh", cache_path=ro_cache) if c["id"] == cloned_id)["enabled"] is False
+    bc_ro.close()
+    overlay.root.update()
+    check("4q built-in presets are read-only, allow direct recording, clone to editable custom case & toggle enabled without clobbering drafts",
+          ro_ui_locked and tamper_blocked and tpl_rec_ok and clone_editable and draft_kept and enabled_persisted,
+          repr((ro_ui_locked, tamper_blocked, tpl_rec_ok, clone_editable, draft_kept, enabled_persisted)))
+
+    # 4r: 旧版已录内置模板 3 次重复加载 100% 幂等无损迁出为自定义备份 + 原子改名 asr_voice_decodes 键 + 未录旧模板零幻影备份
+    mig_cdir = Path(_TMP) / "mig-voice-lib"
+    mig_cache = Path(_TMP) / "mig-voice-cache.json"
+    old_wav = _write_test_wav(mig_cdir / "voice_tpl_quiet_fry_old.wav", sec=1.5)
+    old_wfp = BC.file_fingerprint(str(old_wav))
+    old_cases_doc = {
+        "version": 1,
+        "cases": [
+            {
+                "id": "tpl_quiet_fry", "is_template": True, "title": "旧版工位轻声",
+                "scope": "both", "enabled": True,
+                "read_prompt": "旧朗读提示",
+                "expected_text": "然后我现在说得慢一点，总体来看，CPU占用不多，GPU占用在20%左右。",
+                "wav_file": old_wav.name, "duration_sec": 1.5,
+            },
+            {
+                "id": "tpl_list_format", "is_template": True, "title": "旧版未录分点",
+                "scope": "combo_only", "enabled": True,
+                "read_prompt": "未录旧提示",
+                "expected_text": "今天主要说两点：\n1. 中午先把比赛比完。",
+                "wav_file": "", "duration_sec": 0.0,
+            },
+        ],
+        "deleted_wavs": [],
+    }
+    BC.default_voice_cases_path(mig_cdir).write_text(json.dumps(old_cases_doc, ensure_ascii=False), encoding="utf-8")
+    BC.update_asr_voice_decodes(
+        {
+            "sensevoice-small-int8": {
+                "path": m_sv, "type": "sense_voice", "load_s": 1.0,
+                "clips": {
+                    "tpl_quiet_fry": {"wav_fp": old_wfp, "dur": 1.5, "raw_asr": "旧缓存识别", "asr_s": 0.1, "rtf": 0.07}
+                },
+            }
+        },
+        asr_language="zh", num_threads=8, vad_sig="v1", hotwords_sig="h1", cache_path=mig_cache,
+    )
+    mig_lib1 = BC.load_voice_library(custom_dir=mig_cdir, lang="zh", cache_path=mig_cache)
+    mig_lib2 = BC.load_voice_library(custom_dir=mig_cdir, lang="zh", cache_path=mig_cache)
+    mig_lib3 = BC.load_voice_library(custom_dir=mig_cdir, lang="zh", cache_path=mig_cache)
+    mig_tpls = [c for c in mig_lib3 if c["is_template"]]
+    mig_customs = [c for c in mig_lib3 if not c["is_template"]]
+    mig_dec_clips = (
+        BC.load_bench_cache(mig_cache)
+        .get("asr_voice_decodes", {})
+        .get("sensevoice-small-int8", {})
+        .get("clips", {})
+    )
+    check("4r 3x repeated load_voice_library idempotently migrates recorded old preset to custom backup, renames decode cache key & skips unrecorded presets",
+          len(mig_lib1) == len(mig_lib2) == len(mig_lib3) == 7
+          and len(mig_tpls) == 6 and len(mig_customs) == 1
+          and mig_customs[0]["id"] == "custom_backup_tpl_quiet_fry"
+          and mig_customs[0]["recorded"] and mig_customs[0]["wav_file"] == old_wav.name
+          and "CPU占用不多" in mig_customs[0]["expected_text"]
+          and not next(c for c in mig_tpls if c["id"] == "tpl_quiet_fry")["recorded"]
+          and "tpl_quiet_fry" not in mig_dec_clips
+          and "custom_backup_tpl_quiet_fry" in mig_dec_clips
+          and mig_dec_clips["custom_backup_tpl_quiet_fry"]["raw_asr"] == "旧缓存识别",
+          repr(([c["id"] for c in mig_customs], set(mig_dec_clips))))
+
+    # 4r2: 默认 custom_dir（经 save_voice_case / load_runnable_voice_cases 内部解析后传入）迁出同样原子搬迁默认 bench-cache.json 键
+    def_cdir = BS.default_custom_bench_dir()
+    def_cache = BC.default_cache_path()
+    def_old_wav = _write_test_wav(def_cdir / "voice_default_old.wav", sec=1.2)
+    def_old_wfp = BC.file_fingerprint(str(def_old_wav))
+    BC.default_voice_cases_path(def_cdir).write_text(
+        json.dumps({
+            "version": 1,
+            "cases": [{
+                "id": "tpl_quiet_fry", "is_template": True, "title": "旧版默认目录录音",
+                "scope": "both", "enabled": True, "read_prompt": "旧提示",
+                "expected_text": "旧默认目录真声文本。", "wav_file": def_old_wav.name, "duration_sec": 1.2,
+            }],
+            "deleted_wavs": [],
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    BC.update_asr_voice_decodes(
+        {
+            "sensevoice-small-int8": {
+                "path": m_sv, "type": "sense_voice", "load_s": 1.0,
+                "clips": {"tpl_quiet_fry": {"wav_fp": def_old_wfp, "dur": 1.2, "raw_asr": "默认缓存", "asr_s": 0.1, "rtf": 0.08}},
+            }
+        },
+        asr_language="zh", num_threads=8, vad_sig="v1", hotwords_sig="h1", cache_path=def_cache,
+    )
+    # 通过默认参数 save_voice_case（内部解析出 cdir 再调 load_voice_library）触发迁移
+    BC.save_voice_case({"id": "tpl_cn_en_tech", "enabled": True}, lang="zh")
+    def_dec_clips = (
+        BC.load_bench_cache(def_cache)
+        .get("asr_voice_decodes", {})
+        .get("sensevoice-small-int8", {})
+        .get("clips", {})
+    )
+    check("4r2 default-dir migration via save_voice_case(custom_dir=None) atomically renames default bench-cache decode key",
+          "tpl_quiet_fry" not in def_dec_clips and "custom_backup_tpl_quiet_fry" in def_dec_clips,
+          repr(set(def_dec_clips)))
+
+    # 4s: _HoverTooltip 悬浮提示单例生命周期（私有 WinDLL 多屏查询不冲突、挂起定时器被 hide_all 取消、切 Tab/关窗零孤儿）+ Tab 4 过期横幅
+    import bench_center as BCWin
+    mon_rect = BCWin._monitor_work_rect_for_point(10, 10, fallback_w=1234, fallback_h=567)
+    mon_win32_ok = (mon_rect != (0, 0, 1234, 567)) if sys.platform == "win32" else True
+    bc_tip = ctrl.open_bench_center(initial_tab="combo", custom_dir=cdir, cache_path=cache_p)
+    overlay.root.update()
+    st_tip = bc_tip.win._center_state
+    tip_cls = st_tip["tooltip_cls"]
+    tip_force = st_tip["combo"]["force_redecode_cb"]._hover_tooltip
+    # 模拟悬停触发 40ms 延迟后，失焦调用 hide_all() 必须取消挂起的定时器，绝不事后弹出孤儿气泡
+    orig_delay = tip_force._delay_ms
+    tip_force._delay_ms = 40
+    tip_force._on_enter()
+    tip_cls.hide_all()
+    time.sleep(0.08)
+    overlay.root.update()
+    no_orphan_after_pending_hide = (tip_cls._active_popup is None) and (tip_cls._pending_tip is None)
+    tip_force._delay_ms = orig_delay
+
+    pop1 = tip_force.show_now()
+    overlay.root.update()
+    pop1_alive = bool(pop1 and pop1.winfo_exists())
+    bc_tip.select_tab("llm")
+    overlay.root.update()
+    pop1_gone_on_tab = (tip_cls._active_popup is None) and (not pop1.winfo_exists())
+    llm_stale_shown = bool(st_tip["llm"]["stale_var"].get().strip())
+    bc_tip.select_tab("voice")
+    overlay.root.update()
+    tip_btn = st_tip["voice"]["save_btn"]._hover_tooltip
+    pop2 = tip_btn.show_now()
+    overlay.root.update()
+    pop2_alive = bool(pop2 and pop2.winfo_exists())
+    bc_tip.close()
+    overlay.root.update()
+    pop2_gone_on_close = (tip_cls._active_popup is None) and (not pop2.winfo_exists())
+    check("4s _HoverTooltip private WinDLL monitor rect works, hide_all cancels pending timer, zero orphans on tab/close & Tab 4 shows stale banner",
+          mon_win32_ok and no_orphan_after_pending_hide and pop1_alive and pop1_gone_on_tab
+          and llm_stale_shown and pop2_alive and pop2_gone_on_close,
+          repr((mon_rect, no_orphan_after_pending_hide, pop1_alive, pop1_gone_on_tab, llm_stale_shown, pop2_alive, pop2_gone_on_close)))
 
     # 4p: Tab 1 禁用最后一条 scope='both' 真声立即清空 asr_custom + 托盘幽灵真声徽标并刷新托盘，重新勾选 0ms 瞬时恢复
     ghost_cache = Path(_TMP) / "ghost-badge-cache.json"

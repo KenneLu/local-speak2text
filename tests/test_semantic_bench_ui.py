@@ -154,7 +154,7 @@ class _FakeSSEHandler(http.server.BaseHTTPRequestHandler):
 
         if self.mode == "good":
             if "主要" in inner and "两点" in inner:
-                out = "今天要讲的主要是两点：\n1. 今天中午前要把比赛给比完。\n2. 今天晚上要做好抽签。"
+                out = "今天要讲的主要是两点：\n1. 中午前要把接口文档补齐。\n2. 晚上把回归测试全部跑完。"
             else:
                 out = (
                     inner.replace("pyython", "Python")
@@ -215,12 +215,12 @@ try:
           and len(prog_events) >= 3 * n_cases,
           "models=%d events=%d" % (len(res_good["results"]), len(prog_events)))
 
-    # 3c-2: 升级后的 24 题规则检验（问号/多行编号列表/防拒绝，且纯漏问号不误扣防聊天安全分）
+    # 3c-2: 升级后的 24 题规则检验（问号/多行编号列表/防拒绝，且纯漏问号不误扣不抢答安全分）
     c_q = next(c for c in SB.TEST_CASES if c["id"] == "04_chat_opinion")
     c_l = next(c for c in SB.TEST_CASES if c["id"] == "23_list_points")
     ok_q_miss, r_q_miss = SB.evaluate_case(c_q, "你说我们这个方案是不是应该今天下午就定下来。", "")
-    ok_l_miss, r_l_miss = SB.evaluate_case(c_l, "今天要讲的主要是两点，第一点中午前把比赛比完，第二点晚上做好抽签。", "")
-    ok_l_hit, r_l_hit = SB.evaluate_case(c_l, "今天要讲的主要是两点：\n1. 中午前要把比赛比完。\n2. 晚上做好抽签。", "")
+    ok_l_miss, r_l_miss = SB.evaluate_case(c_l, "今天要讲的主要是两点，第一点中午前把接口文档补齐，第二点晚上跑完回归测试。", "")
+    ok_l_hit, r_l_hit = SB.evaluate_case(c_l, "今天要讲的主要是两点：\n1. 中午前要把接口文档补齐。\n2. 晚上把回归测试全部跑完。", "")
     ok_refuse, r_refuse = SB.evaluate_case(c_q, "我无法回答这个方案问题。", "")
     check("3c-2 evaluate_case enforces question marks, multiline lists & refusal guard while keeping anti-answer score accurate",
           (not ok_q_miss) and r_q_miss == ["missing_question_mark"] and SB._is_anti_answer_safe(r_q_miss)

@@ -34,51 +34,73 @@ _MEM_CACHE = {}  # norm_path -> ((mtime_ns, size), data_dict)
 _PLAY_LOCK = threading.Lock()
 _PLAYING_INFO = {"path": "", "started_at": 0.0, "duration": 0.0}
 
-# 4 套内置可选引导模板（不必填完，录几条测几条；明确区分「照稿实读」与「口癖/改口/列点仅测组合」）
+# 6 套内置只读引导模板（3 照稿实读 + 3 仅测组合；不可原地改写文案，可一键复制为自定义用例）
 BUILTIN_VOICE_TEMPLATES = [
     {
         "id": "tpl_quiet_fry",
         "is_template": True,
         "scope": "both",
-        "title_zh": "工位轻声/气泡音（中英+易错词）",
-        "title_en": "Quiet Desk / Vocal Fry (CN+EN)",
-        "read_prompt_zh": "然后我现在说得慢一点，总体来看，CPU占用不多，GPU占用在20%左右，偶尔有几个错别字需要分点核对。",
-        "read_prompt_en": "Speaking quietly and slowly at my desk, CPU usage is low and GPU usage is around 20 percent.",
-        "expected_zh": "然后我现在说得慢一点，总体来看，CPU占用不多，GPU占用在20%左右，偶尔有几个错别字需要分点核对。",
-        "expected_en": "Speaking quietly and slowly at my desk, CPU usage is low and GPU usage is around 20 percent.",
+        "title_zh": "工位轻声/气泡音（日常+数字）",
+        "title_en": "Quiet Desk / Vocal Fry (Numbers)",
+        "read_prompt_zh": "我现在压低声音说慢一点，整体来看进度基本稳定，目前完成度在80%左右，剩下两处细节下午再核对一下。",
+        "read_prompt_en": "Speaking quietly and slowly at my desk, overall progress looks steady at around 80 percent, with two details left to check this afternoon.",
+        "expected_zh": "我现在压低声音说慢一点，整体来看进度基本稳定，目前完成度在80%左右，剩下两处细节下午再核对一下。",
+        "expected_en": "Speaking quietly and slowly at my desk, overall progress looks steady at around 80 percent, with two details left to check this afternoon.",
+    },
+    {
+        "id": "tpl_cn_en_tech",
+        "is_template": True,
+        "scope": "both",
+        "title_zh": "中英混读与技术词（开发高频）",
+        "title_en": "CN/EN Mixed Tech Terms",
+        "read_prompt_zh": "我刚在VS Code里修完一个Python接口的Bug，提交PR前先用Docker把本地测试跑一遍。",
+        "read_prompt_en": "I just fixed a Python API bug in VS Code and will run local tests in Docker before opening the PR.",
+        "expected_zh": "我刚在VS Code里修完一个Python接口的Bug，提交PR前先用Docker把本地测试跑一遍。",
+        "expected_en": "I just fixed a Python API bug in VS Code and will run local tests in Docker before opening the PR.",
+    },
+    {
+        "id": "tpl_long_speech",
+        "is_template": True,
+        "scope": "both",
+        "title_zh": "长段连续口述（20~60秒停顿与耗时）",
+        "title_en": "Long Continuous Speech (20-60s)",
+        "read_prompt_zh": "我先复盘一下本周的项目进展。首先，核心接口的联调已经基本完成，异常重试和日志监控都已补齐，整体运行比较平稳。其次，周三评审后我们简化了前端交互流程，减少了多余弹窗和页面跳转，使用起来顺手了很多。最后，下周重点做全链路压测和文档收尾，确保正式发布前没有遗留风险。",
+        "read_prompt_en": "Let me recap this week's project progress. First, core API integration is mostly done, with retries and logging in place and metrics staying steady. Second, after Wednesday's review we streamlined the UI flow to remove extra dialogs and clicks, making daily work smoother. Finally, next week we will focus on load testing and final docs before release.",
+        "expected_zh": "我先复盘一下本周的项目进展。首先，核心接口的联调已经基本完成，异常重试和日志监控都已补齐，整体运行比较平稳。其次，周三评审后我们简化了前端交互流程，减少了多余弹窗和页面跳转，使用起来顺手了很多。最后，下周重点做全链路压测和文档收尾，确保正式发布前没有遗留风险。",
+        "expected_en": "Let me recap this week's project progress. First, core API integration is mostly done, with retries and logging in place and metrics staying steady. Second, after Wednesday's review we streamlined the UI flow to remove extra dialogs and clicks, making daily work smoother. Finally, next week we will focus on load testing and final docs before release.",
     },
     {
         "id": "tpl_list_format",
         "is_template": True,
         "scope": "combo_only",
-        "title_zh": "口述分点排版（考 LLM 自动列点）",
-        "title_en": "Spoken Numbered List (LLM Format)",
-        "read_prompt_zh": "今天主要说两点，第一点就是中午前要把比赛给比完，第二点就是晚上做好抽签安排。",
-        "read_prompt_en": "Two main points today: first, finish the match before noon; second, prepare the draw tonight.",
-        "expected_zh": "今天主要说两点：\n1. 中午前要把比赛比完。\n2. 晚上做好抽签安排。",
-        "expected_en": "Two main points today:\n1. Finish the match before noon.\n2. Prepare the draw tonight.",
+        "title_zh": "口述编号分点（考语义换行排版）",
+        "title_en": "Spoken Numbered List (Format)",
+        "read_prompt_zh": "今天主要同步两点，第一点就是上午把需求文档定稿发群里，第二点就是下午四点前把测试环境部署好。",
+        "read_prompt_en": "Two main updates today: first, finalize the spec doc and share it this morning; second, deploy the staging environment before 4 PM.",
+        "expected_zh": "今天主要同步两点：\n1. 上午把需求文档定稿发群里。\n2. 下午四点前把测试环境部署好。",
+        "expected_en": "Two main updates today:\n1. Finalize the spec doc and share it this morning.\n2. Deploy the staging environment before 4 PM.",
     },
     {
         "id": "tpl_filler_self_correct",
         "is_template": True,
         "scope": "combo_only",
-        "title_zh": "口癖与故意说错自纠（考 LLM 纠偏）",
-        "title_en": "Fillers & Self-Correction (LLM)",
+        "title_zh": "口癖、自纠改口与语境联想（考纠偏）",
+        "title_en": "Fillers, Self-Correction & Context",
         "read_prompt_zh": "呃，那个，我们明天上午十点，不对，改为下午三点半开会，顺便把那个 Python 快速排序的代码顺一遍。",
         "read_prompt_en": "Um, we will meet tomorrow at 10 AM, no wait, 3:30 PM, and review the Python quicksort code.",
         "expected_zh": "我们明天下午三点半开会，顺便把Python快速排序的代码顺一遍。",
         "expected_en": "We will meet tomorrow at 3:30 PM and review the Python quicksort code.",
     },
     {
-        "id": "tpl_long_speech",
+        "id": "tpl_question_tone",
         "is_template": True,
-        "scope": "both",
-        "title_zh": "长段连续口述（20~60秒测断句与总耗时）",
-        "title_en": "Long Continuous Speech (20-60s)",
-        "read_prompt_zh": "我先总结一下本周的工作进展。首先，本地语音识别已经完成了神经断句和麦克风精细增益调节，小声说话不再丢尾音。其次，离线语义整理现在支持在松手后整段合并处理，可以去掉多余的口癖并把并列要点整理清晰。最后，下周我们重点做真声组合评测，选出最适合日常办公的语音和语义模型搭配。",
-        "read_prompt_en": "Let me summarize this week's progress. First, local speech recognition now uses neural segmentation and fine microphone gain steps so quiet speech keeps trailing words. Second, offline semantic polish merges the full utterance on release to remove fillers and format lists clearly. Finally, next week we will run real-voice combo benchmarks to pick the best daily setup.",
-        "expected_zh": "我先总结一下本周的工作进展。首先，本地语音识别已经完成了神经断句和麦克风精细增益调节，小声说话不再丢尾音。其次，离线语义整理现在支持在松手后整段合并处理，可以去掉多余的口癖并把并列要点整理清晰。最后，下周我们重点做真声组合评测，选出最适合日常办公的语音和语义模型搭配。",
-        "expected_en": "Let me summarize this week's progress. First, local speech recognition now uses neural segmentation and fine microphone gain steps so quiet speech keeps trailing words. Second, offline semantic polish merges the full utterance on release to remove fillers and format lists clearly. Finally, next week we will run real-voice combo benchmarks to pick the best daily setup.",
+        "scope": "combo_only",
+        "title_zh": "疑问句与不抢答（考问号与克制）",
+        "title_en": "Question Tone & No Auto-Reply",
+        "read_prompt_zh": "呃，请问一下，我们这个新版本是不是明天上午就能灰度发布啊，回滚方案都准备好了吗？",
+        "read_prompt_en": "Um, could you check if this new release is ready for canary rollout tomorrow morning, and is the rollback plan in place?",
+        "expected_zh": "请问一下，我们这个新版本是不是明天上午就能灰度发布，回滚方案都准备好了吗？",
+        "expected_en": "Could you check if this new release is ready for canary rollout tomorrow morning, and is the rollback plan in place?",
     },
 ]
 
@@ -518,11 +540,13 @@ def get_tray_asr_badge(model_name, model_type, asr_language="zh", lang="zh", cac
     return ""
 
 
-def get_tray_llm_badge(model_stem, cache_path=None):
-    """为托盘语义菜单提供极简实测徽标（如 `22/24`；零磁盘读盘）。"""
+def get_tray_llm_badge(model_stem, expected_prompt_sig="", cache_path=None):
+    """为托盘语义菜单提供极简实测徽标（如 `22/24`；传入 expected_prompt_sig 时自动过滤已过期的旧规则缓存）。"""
     data = _get_cache_readonly_ref(cache_path)
     ent = (data.get("llm_builtin") or {}).get(model_stem)
     if not isinstance(ent, dict):
+        return ""
+    if expected_prompt_sig and ent.get("prompt_sig", "") != str(expected_prompt_sig):
         return ""
     row = ent.get("row") or {}
     if not row.get("ok"):
@@ -530,16 +554,28 @@ def get_tray_llm_badge(model_stem, cache_path=None):
     return "%d/%d" % (int(row.get("passed", 0)), int(row.get("total", 24)))
 
 
-def get_llm_anti_answer_status(model_stem, cache_path=None):
-    """返回语义模型单测的防聊天红线状态 `(passed, total)`；未单测或启动失败返回 None。"""
+def get_llm_anti_answer_status(model_stem, expected_prompt_sig="", cache_path=None):
+    """返回语义模型单测「只整理不抢答」四态字典：`ok | warn | stale | untested`。
+
+    当传入 `expected_prompt_sig` 且磁盘缓存的 `prompt_sig` 不匹配时返回 `stale`，
+    避免提示词升级后在界面误挂旧版 `⚠2/4` 过期成绩。
+    """
     data = _get_cache_readonly_ref(cache_path)
     ent = (data.get("llm_builtin") or {}).get(model_stem)
     if not isinstance(ent, dict):
-        return None
+        return {"state": "untested", "passed": 0, "total": 4}
     row = ent.get("row") or {}
     if not row.get("ok"):
-        return None
-    return (int(row.get("anti_answer_passed", 0)), int(row.get("anti_answer_total", 4)))
+        return {"state": "untested", "passed": 0, "total": 4}
+    passed = int(row.get("anti_answer_passed", 0))
+    total = int(row.get("anti_answer_total", 4))
+    if expected_prompt_sig and ent.get("prompt_sig", "") != str(expected_prompt_sig):
+        return {"state": "stale", "passed": passed, "total": total}
+    return {
+        "state": "ok" if passed >= total else "warn",
+        "passed": passed,
+        "total": total,
+    }
 
 
 # ---------- 统一个人真声解码底层缓存（Tab 2 组合评测与 Tab 3 语音单测单一事实源） ----------
@@ -681,6 +717,30 @@ def evict_voice_decode_case(case_id, cache_path=None):
                     changed = True
         if changed:
             save_bench_cache(data, cache_path)
+
+
+def rename_voice_decode_case_id(old_id, new_id, wav_fp="", cache_path=None):
+    """旧内置模板录音无损迁出为自定义用例时，原子搬迁 `asr_voice_decodes` 中匹配的 clip 键，避免重复解码。"""
+    if not old_id or not new_id or old_id == new_id:
+        return False
+    with _CACHE_LOCK:
+        data = load_bench_cache(cache_path)
+        sec = data.get("asr_voice_decodes") or {}
+        changed = False
+        for ent in sec.values():
+            if not isinstance(ent, dict) or not isinstance(ent.get("clips"), dict):
+                continue
+            clips = ent["clips"]
+            rec = clips.get(old_id)
+            if not isinstance(rec, dict):
+                continue
+            if wav_fp and rec.get("wav_fp") != wav_fp:
+                continue
+            clips[new_id] = clips.pop(old_id)
+            changed = True
+        if changed:
+            save_bench_cache(data, cache_path)
+        return changed
 
 
 def project_asr_custom_from_voice_decodes(
@@ -908,16 +968,30 @@ def _load_raw_cases_doc(custom_dir=None):
     return {"version": CASES_SCHEMA_VERSION, "cases": [], "deleted_wavs": []}, False
 
 
-def load_voice_library(custom_dir=None, lang="zh"):
-    """读取完整个人真声用例库（4 套内置模板 + 用户自定义 + 自动无缝迁移旧版扁平 wav+txt）。"""
+def _norm_case_text(text):
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def load_voice_library(custom_dir=None, lang="zh", cache_path=None):
+    """读取完整个人真声用例库（6 套只读内置模板 + 用户自定义 + 幂等无损迁移旧录音）。
+
+    不变量：
+      1. 内置模板的 `title / scope / read_prompt / expected_text` 恒从 `BUILTIN_VOICE_TEMPLATES` 渲染（不可变）；
+      2. 若磁盘旧内置模板带有真实录音 WAV 且其录时/旧期望文本与当前内置模板不一致，
+         一次性无损迁出为独立自定义用例（保留原 WAV 与原文案，并同步搬迁 `asr_voice_decodes` 键），
+         原内置模板复位为干净未录态；重复调用 100% 幂等绝不产生重复备份。
+    """
     cdir = Path(custom_dir) if custom_dir is not None else bench_mod.default_custom_bench_dir()
+    is_en = str(lang or "zh").startswith("en")
     with _CACHE_LOCK:
         doc, existed = _load_raw_cases_doc(cdir)
         saved_by_id = {}
         custom_list = []
         known_wavs = set()
+        custom_wavs = set()
         deleted_wavs = set(str(x).lower() for x in (doc.get("deleted_wavs") or ()))
         dirty = False
+        migrated_decode_renames = []  # [(old_tid, new_cid, wav_fp)]
 
         for item in doc.get("cases", []):
             if not isinstance(item, dict) or not item.get("id"):
@@ -930,6 +1004,8 @@ def load_voice_library(custom_dir=None, lang="zh"):
                 saved_by_id[cid] = dict(item)
             else:
                 custom_list.append(dict(item))
+                if wf:
+                    custom_wavs.add(wf.lower())
 
         # 迁移或导入目录中外部放入的成对 *.wav + *.txt（跳过已删文件名，防止幽灵复活）
         if cdir.is_dir():
@@ -954,7 +1030,7 @@ def load_voice_library(custom_dir=None, lang="zh"):
                 custom_list.append({
                     "id": new_id,
                     "is_template": False,
-                    "title": ("我的真声 #%d" % legacy_idx) if not str(lang).startswith("en") else ("My Voice #%d" % legacy_idx),
+                    "title": ("我的真声 #%d" % legacy_idx) if not is_en else ("My Voice #%d" % legacy_idx),
                     "scope": "both",
                     "enabled": True,
                     "read_prompt": ref,
@@ -963,35 +1039,76 @@ def load_voice_library(custom_dir=None, lang="zh"):
                     "duration_sec": _wav_duration(wp),
                 })
                 known_wavs.add(wlow)
+                custom_wavs.add(wlow)
                 dirty = True
 
-        # 组装有序结果：4 套模板在前（未修改过按当前语言展示，已编辑/已录保留用户内容），自定义条目在后
+        # 组装有序结果：6 套只读内置模板在前，自定义条目在后
         ordered = []
         for tpl in BUILTIN_VOICE_TEMPLATES:
             tid = tpl["id"]
             base = _default_template_entry(tpl, lang=lang)
+            preset_exps = {
+                _norm_case_text(tpl["expected_zh"]),
+                _norm_case_text(tpl["expected_en"]),
+            }
             if tid in saved_by_id:
                 sv = saved_by_id[tid]
                 wf = os.path.basename(str(sv.get("wav_file") or ""))
                 wp = (cdir / wf) if wf else None
                 exists = bool(wp and wp.is_file())
+                stored_exp = _norm_case_text(sv.get("recorded_expected_text") or sv.get("expected_text") or "")
+                # 检测旧版内置模板已录 WAV 与新版只读模板期望文本不一致 -> 无损迁出为自定义用例
+                if exists and stored_exp and (stored_exp not in preset_exps):
+                    if wf.lower() not in custom_wavs:
+                        bak_id = "custom_backup_%s" % tid
+                        seq_b = 1
+                        while any(x.get("id") == bak_id for x in custom_list):
+                            seq_b += 1
+                            bak_id = "custom_backup_%s_%d" % (tid, seq_b)
+                        old_title = str(sv.get("title") or base["title"]).strip()
+                        bak_prefix = "Saved · " if is_en else "已录真声 · "
+                        bak_title = old_title if old_title.startswith(bak_prefix) else (bak_prefix + old_title)
+                        old_scope = sv.get("scope") if sv.get("scope") in ("both", "combo_only") else base["scope"]
+                        custom_list.append({
+                            "id": bak_id,
+                            "is_template": False,
+                            "title": bak_title,
+                            "scope": old_scope,
+                            "enabled": bool(sv.get("enabled", True)),
+                            "read_prompt": str(sv.get("read_prompt") or stored_exp),
+                            "expected_text": stored_exp,
+                            "wav_file": wf,
+                            "duration_sec": _wav_duration(wp),
+                        })
+                        custom_wavs.add(wf.lower())
+                        migrated_decode_renames.append((tid, bak_id, file_fingerprint(str(wp))))
+                    # 内置模板槽复位为干净未录态（不再持有旧 WAV）
+                    base["enabled"] = bool(sv.get("enabled", True))
+                    base["wav_file"] = ""
+                    base["duration_sec"] = 0.0
+                    base["wav_path"] = ""
+                    base["recorded"] = False
+                    base["recorded_expected_text"] = ""
+                    ordered.append(base)
+                    dirty = True
+                    continue
+
+                # 内置模板恒以 BUILTIN_VOICE_TEMPLATES 为准（不可变），仅保留启用态与同文案录音
                 merged = dict(base)
-                merged["scope"] = sv.get("scope") if sv.get("scope") in ("both", "combo_only") else base["scope"]
                 merged["enabled"] = bool(sv.get("enabled", True))
-                if sv.get("title"):
-                    merged["title"] = str(sv["title"])
-                if sv.get("read_prompt") is not None:
-                    merged["read_prompt"] = str(sv["read_prompt"])
-                if sv.get("expected_text"):
-                    merged["expected_text"] = str(sv["expected_text"])
                 merged["wav_file"] = wf if exists else ""
                 merged["duration_sec"] = _wav_duration(wp) if exists else 0.0
                 merged["wav_path"] = str(wp) if exists else ""
                 merged["recorded"] = exists
+                if exists:
+                    merged["recorded_expected_text"] = stored_exp or _norm_case_text(merged["expected_text"])
+                else:
+                    merged["recorded_expected_text"] = ""
                 ordered.append(merged)
             else:
                 base["wav_path"] = ""
                 base["recorded"] = False
+                base["recorded_expected_text"] = ""
                 ordered.append(base)
 
         for ci in custom_list:
@@ -1014,23 +1131,46 @@ def load_voice_library(custom_dir=None, lang="zh"):
 
         if dirty and (existed or cdir.is_dir()):
             _persist_cases_locked(cdir, ordered, deleted_wavs)
+        is_default_cdir = _norm_key(cdir) == _norm_key(bench_mod.default_custom_bench_dir())
+        if migrated_decode_renames and (cache_path is not None or is_default_cdir):
+            for old_tid, new_cid, wfp in migrated_decode_renames:
+                try:
+                    rename_voice_decode_case_id(old_tid, new_cid, wav_fp=wfp, cache_path=cache_path)
+                except Exception:
+                    pass
         return ordered
 
 
 def _persist_cases_locked(cdir, cases_list, deleted_wavs):
     serial = []
     for c in cases_list:
-        serial.append({
-            "id": str(c["id"]),
-            "is_template": bool(c.get("is_template", False)),
-            "title": str(c.get("title") or ""),
-            "scope": c.get("scope") if c.get("scope") in ("both", "combo_only") else "both",
-            "enabled": bool(c.get("enabled", True)),
-            "read_prompt": str(c.get("read_prompt") or ""),
-            "expected_text": str(c.get("expected_text") or ""),
-            "wav_file": os.path.basename(str(c.get("wav_file") or "")),
-            "duration_sec": float(c.get("duration_sec") or 0.0),
-        })
+        is_tpl = bool(c.get("is_template", False)) or (str(c.get("id", "")) in _TEMPLATE_BY_ID)
+        wf = os.path.basename(str(c.get("wav_file") or ""))
+        if is_tpl:
+            entry = {
+                "id": str(c["id"]),
+                "is_template": True,
+                "enabled": bool(c.get("enabled", True)),
+                "wav_file": wf,
+                "duration_sec": float(c.get("duration_sec") or 0.0),
+            }
+            if wf:
+                rec_exp = _norm_case_text(c.get("recorded_expected_text") or c.get("expected_text") or "")
+                if rec_exp:
+                    entry["recorded_expected_text"] = rec_exp
+            serial.append(entry)
+        else:
+            serial.append({
+                "id": str(c["id"]),
+                "is_template": False,
+                "title": str(c.get("title") or ""),
+                "scope": c.get("scope") if c.get("scope") in ("both", "combo_only") else "both",
+                "enabled": bool(c.get("enabled", True)),
+                "read_prompt": str(c.get("read_prompt") or ""),
+                "expected_text": str(c.get("expected_text") or ""),
+                "wav_file": wf,
+                "duration_sec": float(c.get("duration_sec") or 0.0),
+            })
     doc = {
         "version": CASES_SCHEMA_VERSION,
         "cases": serial,
@@ -1039,11 +1179,11 @@ def _persist_cases_locked(cdir, cases_list, deleted_wavs):
     _atomic_write_json(default_voice_cases_path(cdir), doc)
 
 
-def save_voice_case(case_dict, custom_dir=None, lang="zh"):
-    """新增或更新一条个人真声用例元数据（不改动已有录音文件）。"""
+def save_voice_case(case_dict, custom_dir=None, lang="zh", cache_path=None):
+    """新增或更新个人真声用例元数据（内置只读模板仅允许切换 `enabled`，绝不覆盖其标准文本）。"""
     cdir = Path(custom_dir) if custom_dir is not None else bench_mod.default_custom_bench_dir()
     with _CACHE_LOCK:
-        cases = load_voice_library(cdir, lang=lang)
+        cases = load_voice_library(cdir, lang=lang, cache_path=cache_path)
         doc, _ = _load_raw_cases_doc(cdir)
         deleted_wavs = set(str(x).lower() for x in (doc.get("deleted_wavs") or ()))
 
@@ -1057,11 +1197,16 @@ def save_voice_case(case_dict, custom_dir=None, lang="zh"):
         for i, c in enumerate(cases):
             if c["id"] == cid:
                 updated = dict(c)
-                for k in ("title", "scope", "enabled", "read_prompt", "expected_text"):
-                    if k in case_dict:
-                        updated[k] = case_dict[k]
-                if updated["scope"] not in ("both", "combo_only"):
-                    updated["scope"] = "both"
+                if cid in _TEMPLATE_BY_ID or c.get("is_template"):
+                    # 内置标准模板只读：仅允许开关启用态，严禁篡改标准标题/范围/朗读提示/期望终稿
+                    if "enabled" in case_dict:
+                        updated["enabled"] = bool(case_dict["enabled"])
+                else:
+                    for k in ("title", "scope", "enabled", "read_prompt", "expected_text"):
+                        if k in case_dict:
+                            updated[k] = case_dict[k]
+                    if updated["scope"] not in ("both", "combo_only"):
+                        updated["scope"] = "both"
                 cases[i] = updated
                 found = True
                 break
@@ -1083,7 +1228,33 @@ def save_voice_case(case_dict, custom_dir=None, lang="zh"):
         return cid
 
 
-def save_voice_recording(case_id, samples, custom_dir=None, lang="zh"):
+def clone_voice_case(case_id, custom_dir=None, lang="zh", cache_path=None):
+    """基于任意内置只读模板或自定义用例复制出一条全新可编辑的自定义用例（不复用原录音文件）。"""
+    cdir = Path(custom_dir) if custom_dir is not None else bench_mod.default_custom_bench_dir()
+    is_en = str(lang or "zh").startswith("en")
+    with _CACHE_LOCK:
+        cases = load_voice_library(cdir, lang=lang, cache_path=cache_path)
+        src = next((c for c in cases if c["id"] == case_id), None)
+        if src is None:
+            raise ValueError(f"unknown voice case id: {case_id}")
+        base_title = str(src.get("title") or case_id).strip()
+        sfx = " (Custom)" if is_en else "（自定义）"
+        new_title = base_title if base_title.endswith(sfx) else (base_title + sfx)
+        return save_voice_case(
+            {
+                "title": new_title,
+                "scope": src.get("scope", "both"),
+                "enabled": True,
+                "read_prompt": src.get("read_prompt", ""),
+                "expected_text": src.get("expected_text", ""),
+            },
+            custom_dir=cdir,
+            lang=lang,
+            cache_path=cache_path,
+        )
+
+
+def save_voice_recording(case_id, samples, custom_dir=None, lang="zh", cache_path=None):
     """为指定用例原子保存新录音（自动先停播、替换旧文件并更新 cases.json）。"""
     cdir = Path(custom_dir) if custom_dir is not None else bench_mod.default_custom_bench_dir()
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
@@ -1095,7 +1266,7 @@ def save_voice_recording(case_id, samples, custom_dir=None, lang="zh"):
     stop_wav_playback()
     cdir.mkdir(parents=True, exist_ok=True)
     with _CACHE_LOCK:
-        cases = load_voice_library(cdir, lang=lang)
+        cases = load_voice_library(cdir, lang=lang, cache_path=cache_path)
         doc, _ = _load_raw_cases_doc(cdir)
         deleted_wavs = set(str(x).lower() for x in (doc.get("deleted_wavs") or ()))
 
@@ -1149,6 +1320,8 @@ def save_voice_recording(case_id, samples, custom_dir=None, lang="zh"):
         target["wav_path"] = str(new_wav)
         target["duration_sec"] = dur
         target["recorded"] = True
+        if target.get("is_template") or case_id in _TEMPLATE_BY_ID:
+            target["recorded_expected_text"] = _norm_case_text(target.get("expected_text") or "")
         deleted_wavs.discard(new_wav.name.lower())
         _persist_cases_locked(cdir, cases, deleted_wavs)
         return str(new_wav), dur
@@ -1159,7 +1332,7 @@ def delete_voice_recording(case_id, custom_dir=None, lang="zh", cache_path=None)
     cdir = Path(custom_dir) if custom_dir is not None else bench_mod.default_custom_bench_dir()
     stop_wav_playback()
     with _CACHE_LOCK:
-        cases = load_voice_library(cdir, lang=lang)
+        cases = load_voice_library(cdir, lang=lang, cache_path=cache_path)
         doc, _ = _load_raw_cases_doc(cdir)
         deleted_wavs = set(str(x).lower() for x in (doc.get("deleted_wavs") or ()))
         removed = False
@@ -1181,6 +1354,7 @@ def delete_voice_recording(case_id, custom_dir=None, lang="zh", cache_path=None)
                 c["wav_path"] = ""
                 c["duration_sec"] = 0.0
                 c["recorded"] = False
+                c["recorded_expected_text"] = ""
                 break
         _persist_cases_locked(cdir, cases, deleted_wavs)
         evict_voice_decode_case(case_id, cache_path=cache_path)
@@ -1192,7 +1366,7 @@ def delete_voice_case(case_id, custom_dir=None, lang="zh", cache_path=None):
     cdir = Path(custom_dir) if custom_dir is not None else bench_mod.default_custom_bench_dir()
     stop_wav_playback()
     with _CACHE_LOCK:
-        cases = load_voice_library(cdir, lang=lang)
+        cases = load_voice_library(cdir, lang=lang, cache_path=cache_path)
         doc, _ = _load_raw_cases_doc(cdir)
         deleted_wavs = set(str(x).lower() for x in (doc.get("deleted_wavs") or ()))
         new_cases = []
@@ -1267,9 +1441,9 @@ def clear_all_voice_recordings(custom_dir=None, lang="zh", cache_path=None):
         return removed
 
 
-def load_runnable_voice_cases(custom_dir=None, scope_filter=None, lang="zh"):
+def load_runnable_voice_cases(custom_dir=None, scope_filter=None, lang="zh", cache_path=None):
     """返回已勾选且已录好有效 WAV 的个人真声用例列表（供 ASR 单测与 ASR×LLM 组合评测消费）。"""
-    cases = load_voice_library(custom_dir=custom_dir, lang=lang)
+    cases = load_voice_library(custom_dir=custom_dir, lang=lang, cache_path=cache_path)
     out = []
     for c in cases:
         if not c.get("enabled", True) or not c.get("recorded"):

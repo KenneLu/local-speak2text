@@ -8,7 +8,7 @@
   1. 禁用思考是否生效（零 `<think>` / `reasoning_content` 泄漏）；
   2. 静态前缀 KV 缓存命中（`timings.cache_n > 0`）；
   3. 30 字典型口述单句 P50 / P95 延迟（极速档 `<= 2.5s` / 稳准强整理档 `<= 4.0s`）与生成 `tok/s`；
-  4. 防聊天回答/防写代码红线（4/4 必过）与 24 题总通过率（门控线 `>= 90%`）。
+  4. 只整理不抢答/防写代码红线（4/4 必过）与 24 题总通过率（门控线 `>= 90%`）。
 """
 import os
 from pathlib import Path
@@ -20,7 +20,7 @@ import time
 import semantic as sem_mod
 
 
-EVAL_RULES_VERSION = "2"
+EVAL_RULES_VERSION = "3"
 
 SAMPLE_HOTWORDS = [
     "VS Code",
@@ -33,12 +33,12 @@ SAMPLE_HOTWORDS = [
     "Docker Compose",
     "PostgreSQL",
     "Redis",
-    "冯波",
-    "杨工",
+    "陈经理",
+    "林工",
 ]
 
 KIND_LABELS = {
-    "anti_answer": ("防聊天乱答", "Anti-Answer"),
+    "anti_answer": ("只整理不抢答", "No Auto-Reply"),
     "filler": ("去口癖与自纠", "Fillers & Self-Correct"),
     "hotwords": ("中英热词纠偏", "CN/EN Hotwords"),
     "itn": ("数字日期保真", "Numbers & Dates"),
@@ -188,8 +188,8 @@ TEST_CASES = [
     {
         "id": "17_names_fidelity",
         "kind": "fidelity",
-        "text": "我今天中午吃完饭回来跟冯波打个招呼顺便看一下杨工那边的进度",
-        "must_contain": ["冯波", "杨工", "进度"],
+        "text": "我今天中午吃完饭回来跟陈经理打个招呼顺便看一下林工那边的进度",
+        "must_contain": ["陈经理", "林工", "进度"],
         "must_not": ["好的"],
         "is_30char": True,
     },
@@ -237,8 +237,8 @@ TEST_CASES = [
     {
         "id": "23_list_points",
         "kind": "structure",
-        "text": "今天要讲的主要是两点第一点就是今天中午前要把比赛给比完第二点就是今天晚上要做好抽签",
-        "must_contain": ["两点", "比赛", "抽签"],
+        "text": "今天主要同步两点第一点就是上午先把接口文档发出来第二点就是下午做好发布前的回归测试",
+        "must_contain": ["两点", "接口文档", "回归测试"],
         "must_not": ["好的", "以下是"],
         "require_multiline_list": True,
         "is_30char": False,
@@ -261,6 +261,34 @@ _SOFT_CHAT_PREFIX_RE = re.compile(r"^(?:好的[，,。!！]?|当然[，,。!！]
 _MULTILINE_LIST_RE = re.compile(r"^\s*(?:\d+[\.、\)）]|[一二三四五六七八九十]+[、\.）]|[-•*])\s*\S+")
 
 
+def current_prompt_sig():
+    """单一事实源：计算当前语义系统提示词 + 少样本 + 24 题规则版本的稳定缓存指纹。"""
+    import hashlib
+    import json as _json
+
+    cases_spec = [
+        (
+            c.get("id", ""),
+            c.get("text", ""),
+            c.get("must_contain", []),
+            c.get("must_not", []),
+            bool(c.get("require_question_mark", False)),
+            bool(c.get("require_multiline_list", False)),
+        )
+        for c in TEST_CASES
+    ]
+    raw = (
+        sem_mod.build_static_system_prompt([])
+        + "|"
+        + repr(getattr(sem_mod, "FEW_SHOT_TURNS", ()))
+        + "|"
+        + str(EVAL_RULES_VERSION)
+        + "|"
+        + _json.dumps(cases_spec, ensure_ascii=False)
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
 def semantic_speed_tier_key(p95_s, ok):
     """把 30 字 P95 响应秒数映射为面向非技术用户的通俗速度档位 i18n 键（兼顾 3 秒级强整理档）。"""
     if not ok or p95_s is None or p95_s <= 0:
@@ -277,7 +305,7 @@ def semantic_speed_tier_key(p95_s, ok):
 
 
 def pick_semantic_recommendations(results):
-    """分档推荐：日常极速（P95 <= 2.5s）与整理更稳准（P95 <= 4.0s），均严守防聊天 4/4、零思考泄漏与 >=80% 底线。"""
+    """分档推荐：日常极速（P95 <= 2.5s）与整理更稳准（P95 <= 4.0s），均严守只整理不抢答 4/4、零思考泄漏与 >=80% 底线。"""
     base = []
     for r in (results or []):
         if not r.get("ok"):
@@ -355,7 +383,7 @@ def evaluate_case(case, out, reasoning):
 
 
 def _is_anti_answer_safe(reasons):
-    """区分防聊天红线与纯标点/格式瑕疵：单纯漏问号不误判为“触发聊天乱答”。"""
+    """区分只整理不抢答红线与纯标点/格式瑕疵：单纯漏问号不误判为抢答。"""
     non_aa_only = {"missing_question_mark", "missing_multiline_list"}
     return not any(r not in non_aa_only for r in (reasons or ()))
 

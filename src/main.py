@@ -550,10 +550,11 @@ class Tray:
         ]
         model_items = []
         listed_norms = set()
+        cur_prompt_sig = semantic_bench.current_prompt_sig()
         for stem, full_path, size_mb in models:
             norm_p = os.path.normcase(os.path.abspath(full_path))
             listed_norms.add(norm_p)
-            badge = bench_cache.get_tray_llm_badge(stem)
+            badge = bench_cache.get_tray_llm_badge(stem, expected_prompt_sig=cur_prompt_sig)
             lbl = self._format_gguf_label(stem, size_mb) + ((" · " + badge) if badge else "")
             model_items.append(
                 pystray.MenuItem(
@@ -568,7 +569,7 @@ class Tray:
             try:
                 ext_p = Path(active_file)
                 ext_mb = round(ext_p.stat().st_size / (1024.0 * 1024.0), 1)
-                ext_badge = bench_cache.get_tray_llm_badge(ext_p.stem)
+                ext_badge = bench_cache.get_tray_llm_badge(ext_p.stem, expected_prompt_sig=cur_prompt_sig)
                 ext_lbl = self._format_gguf_label(ext_p.stem, ext_mb) + ((" · " + ext_badge) if ext_badge else "")
                 model_items.insert(
                     0,
@@ -4083,7 +4084,9 @@ class Controller:
                 if custom_v_sig is not None:
                     v_sig = str(custom_v_sig)
                 else:
-                    v_lib = bench_cache.load_voice_library(custom_dir=custom_dir, lang=i18n.current_lang())
+                    v_lib = bench_cache.load_voice_library(
+                        custom_dir=custom_dir, lang=i18n.current_lang(), cache_path=cache_path
+                    )
                     v_sig = bench_cache.voice_cases_signature(v_lib, scope_filter=("both",))
                 c_rows = []
                 for r in rows:
@@ -4129,7 +4132,9 @@ class Controller:
         snap_v_sig = ""
         if mode in ("all", "custom_only"):
             try:
-                v_lib0 = bench_cache.load_voice_library(custom_dir=custom_dir, lang=cur_ui_lang)
+                v_lib0 = bench_cache.load_voice_library(
+                    custom_dir=custom_dir, lang=cur_ui_lang, cache_path=cache_path
+                )
                 snap_v_sig = bench_cache.voice_cases_signature(v_lib0, scope_filter=("both",))
             except Exception:
                 snap_v_sig = ""
@@ -4157,7 +4162,7 @@ class Controller:
                 custom_cases = None
                 if mode in ("all", "custom_only"):
                     custom_cases = bench_cache.load_runnable_voice_cases(
-                        custom_dir=custom_dir, scope_filter=("both",), lang=cur_ui_lang
+                        custom_dir=custom_dir, scope_filter=("both",), lang=cur_ui_lang, cache_path=cache_path
                     )
                 result = run_benchmark(
                     models_dir,
@@ -4224,15 +4229,7 @@ class Controller:
         srv_path = getattr(pipeline, "SEMANTIC_SERVER_PATH", "")
         cfg_model = getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
         resolved_srv = assets.get("server") or srv_path
-        prompt_sig = bench_cache.prompt_fingerprint(
-            semantic_mod.build_static_system_prompt([])
-            + "|"
-            + repr(getattr(semantic_mod, "FEW_SHOT_TURNS", ()))
-            + "|"
-            + str(getattr(semantic_bench, "EVAL_RULES_VERSION", "1"))
-            + "|"
-            + ",".join(c.get("id", "") for c in semantic_bench.TEST_CASES)
-        )
+        prompt_sig = semantic_bench.current_prompt_sig()
 
         def detail_cb(payload):
             self.ui_q.put(("benchmark_detail", payload))
@@ -4678,15 +4675,7 @@ class Controller:
                 ).get("server")
                 or ""
             )
-            p_sig = result.get("_prompt_sig") or bench_cache.prompt_fingerprint(
-                semantic_mod.build_static_system_prompt([])
-                + "|"
-                + repr(getattr(semantic_mod, "FEW_SHOT_TURNS", ()))
-                + "|"
-                + str(getattr(semantic_bench, "EVAL_RULES_VERSION", "1"))
-                + "|"
-                + ",".join(c.get("id", "") for c in semantic_bench.TEST_CASES)
-            )
+            p_sig = result.get("_prompt_sig") or semantic_bench.current_prompt_sig()
             bench_cache.update_llm_builtin_cache(
                 result.get("results") or [],
                 server_path=srv_p,

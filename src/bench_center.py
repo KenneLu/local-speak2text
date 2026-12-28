@@ -2,8 +2,8 @@
 """一体化模型评测中心（非置顶、可缩放 4 Tab 窗口）。
 
 Tabs:
-  0 ("voice"): 我的真声用例库（4 套可选模板 + 无限自定义 + 60s 录音 + ▶ 试听 + 照稿实读/仅测组合分离）
-  1 ("combo"): ASR + LLM 组合评测（两阶段 O(M+N) 零重复解码 + 三行对照 + ▶ 试听 + 一键应用组合不关窗）
+  0 ("voice"): 我的真声用例库（6 套只读内置模板 + 复制为自定义 + 无限自定义 + 60s 录音 + ▶ 试听 + 照稿实读/仅测组合分离）
+  1 ("combo"): ASR + LLM 组合评测（两阶段 O(M+N) 零重复解码 + 四态不抢答提示 + 悬浮说明 + 三行对照 + ▶ 试听 + 一键应用组合不关窗）
   2 ("asr"):   语音模型单测 (ASR)（独立「本人真声」列 + 内置实战缓存复用 + 逐条 ▶ 试听 + 切换不关窗）
   3 ("llm"):   语义模型单测 (LLM)（24 题离线语义缓存复用 + 未通过置顶 + 切换不关窗）
 
@@ -13,9 +13,12 @@ Tabs:
   2. 所有 7 类边界（删录音/删用例、清空全部、开始录音、切 Tab、启动任意测速、切换模型/组合、关窗）
      前一律同步调用 `bench_cache.stop_wav_playback()` 释放文件句柄。
 """
+import ctypes
+from ctypes import wintypes
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -57,6 +60,178 @@ def _active_llm_norm(ctrl):
     return _norm_path(active) if active else ""
 
 
+class _BC_MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+_BC_USER32 = None
+if sys.platform == "win32":
+    try:
+        # 独立 WinDLL 实例，杜绝与 main.py 绑定到全局 ctypes.windll.user32.GetMonitorInfoW 的 argtypes 冲突
+        _BC_USER32 = ctypes.WinDLL("user32")
+        _BC_USER32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+        _BC_USER32.MonitorFromPoint.restype = ctypes.c_void_p
+        _BC_USER32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_BC_MONITORINFO)]
+        _BC_USER32.GetMonitorInfoW.restype = wintypes.BOOL
+    except Exception:
+        _BC_USER32 = None
+
+
+def _monitor_work_rect_for_point(px, py, fallback_w=1920, fallback_h=1080):
+    """返回点 (px, py) 所在显示器的工作区 `(left, top, right, bottom)`，多屏负坐标安全。"""
+    if _BC_USER32 is not None:
+        try:
+            pt = wintypes.POINT(int(px), int(py))
+            hmon = _BC_USER32.MonitorFromPoint(pt, 2)  # MONITOR_DEFAULTTONEAREST
+            if hmon:
+                mi = _BC_MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_BC_MONITORINFO)
+                if _BC_USER32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    rc = mi.rcWork
+                    return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+        except Exception:
+            pass
+    return (0, 0, int(fallback_w), int(fallback_h))
+
+
+class _HoverTooltip:
+    """轻量单例悬浮提示（纯 stdlib Tk，多屏防越界，失焦/切页/点击/销毁连同挂起定时器必清，零孤儿弹窗）。"""
+
+    _active_tip = None
+    _active_popup = None
+    _pending_tip = None
+
+    def __init__(self, widget, text_or_fn, delay_ms=350):
+        self.widget = widget
+        self._text_or_fn = text_or_fn
+        self._delay_ms = max(0, int(delay_ms))
+        self._after_id = None
+        widget.bind("<Enter>", self._on_enter, add="+")
+        widget.bind("<Leave>", self._on_leave, add="+")
+        widget.bind("<ButtonPress>", self._on_leave, add="+")
+        widget.bind("<FocusOut>", self._on_leave, add="+")
+        widget.bind("<Unmap>", self._on_leave, add="+")
+        widget.bind("<Destroy>", self._on_leave, add="+")
+
+    @classmethod
+    def attach(cls, widget, text_or_fn, delay_ms=350):
+        tip = cls(widget, text_or_fn, delay_ms=delay_ms)
+        widget._hover_tooltip = tip
+        return tip
+
+    @classmethod
+    def hide_all(cls):
+        pending = cls._pending_tip
+        cls._pending_tip = None
+        if pending is not None:
+            pending._cancel_timer()
+        active = cls._active_tip
+        cls._active_tip = None
+        if active is not None:
+            active._cancel_timer()
+        pop = cls._active_popup
+        cls._active_popup = None
+        if pop is not None:
+            try:
+                if pop.winfo_exists():
+                    pop.destroy()
+            except Exception:
+                pass
+
+    def _cancel_timer(self):
+        aid = self._after_id
+        self._after_id = None
+        if _HoverTooltip._pending_tip is self:
+            _HoverTooltip._pending_tip = None
+        if aid is not None:
+            try:
+                self.widget.after_cancel(aid)
+            except Exception:
+                pass
+
+    def _on_enter(self, _ev=None):
+        if _HoverTooltip._pending_tip is not None and _HoverTooltip._pending_tip is not self:
+            _HoverTooltip._pending_tip._cancel_timer()
+        self._cancel_timer()
+        try:
+            if not self.widget.winfo_exists():
+                return
+            _HoverTooltip._pending_tip = self
+            self._after_id = self.widget.after(self._delay_ms, self.show_now)
+        except Exception:
+            if _HoverTooltip._pending_tip is self:
+                _HoverTooltip._pending_tip = None
+            self._after_id = None
+
+    def _on_leave(self, _ev=None):
+        self._cancel_timer()
+        if _HoverTooltip._active_tip is self:
+            _HoverTooltip.hide_all()
+
+    def show_now(self):
+        self._after_id = None
+        if _HoverTooltip._pending_tip is self:
+            _HoverTooltip._pending_tip = None
+        try:
+            if not self.widget.winfo_exists() or not self.widget.winfo_ismapped():
+                return None
+            text = self._text_or_fn() if callable(self._text_or_fn) else self._text_or_fn
+            text = (text or "").strip()
+            if not text:
+                return None
+        except Exception:
+            return None
+
+        _HoverTooltip.hide_all()
+        try:
+            parent = self.widget.winfo_toplevel()
+            pop = tk.Toplevel(parent)
+            pop.wm_overrideredirect(True)
+            pop.wm_attributes("-topmost", True)
+            lbl = tk.Label(
+                pop,
+                text=text,
+                font=("Microsoft YaHei", 8),
+                bg="#FFFBEB",
+                fg="#1F2937",
+                justify="left",
+                wraplength=320,
+                padx=8,
+                pady=5,
+                bd=1,
+                relief="solid",
+            )
+            lbl.pack()
+            pop.update_idletasks()
+            tw = pop.winfo_reqwidth()
+            th = pop.winfo_reqheight()
+            px = self.widget.winfo_pointerx()
+            py = self.widget.winfo_pointery()
+            wl, wt, wr, wb = _monitor_work_rect_for_point(
+                px, py, self.widget.winfo_screenwidth(), self.widget.winfo_screenheight()
+            )
+            x = px + 14
+            y = py + 18
+            if x + tw > wr - 8:
+                x = max(wl + 8, px - tw - 10)
+            if y + th > wb - 8:
+                y = max(wt + 8, py - th - 12)
+            x = max(wl + 4, x)
+            y = max(wt + 4, y)
+            pop.wm_geometry(f"+{x}+{y}")
+            _HoverTooltip._active_tip = self
+            _HoverTooltip._active_popup = pop
+            return pop
+        except Exception:
+            _HoverTooltip.hide_all()
+            return None
+
+
 class BenchCenterWindow:
     """单实例一体化模型评测中心窗口（由 Controller 持有与调度）。"""
 
@@ -78,6 +253,7 @@ class BenchCenterWindow:
         # Tab 2 组合勾选与数据
         self._combo_asr_vars = {}  # name -> (BooleanVar, (name, path, mtype))
         self._combo_llm_vars = {}  # stem -> (BooleanVar, (stem, path, mb))
+        self._combo_llm_cbs = {}   # stem -> tk.Checkbutton
         self._combo_include_plain = tk.BooleanVar(value=True)
         self._combo_force_redecode = tk.BooleanVar(value=False)
         self._combo_row_map = {}
@@ -176,6 +352,8 @@ class BenchCenterWindow:
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.win.bind("<Escape>", self._on_escape)
         self.win.bind("<Destroy>", self._on_destroy)
+        self.win.bind("<FocusOut>", self._on_win_focus_out, add="+")
+        self.win.bind("<Unmap>", self._on_win_focus_out, add="+")
 
         # 初次加载各 Tab 缓存与用例库
         self.refresh_voice_library()
@@ -192,6 +370,7 @@ class BenchCenterWindow:
         self.win._center_state = {
             "window": self,
             "notebook": self.nb,
+            "tooltip_cls": _HoverTooltip,
             "select_tab": self.select_tab,
             "current_tab": self.current_tab_key,
             "close": self.close,
@@ -199,8 +378,12 @@ class BenchCenterWindow:
             "voice": {
                 "tree": self._v_tree,
                 "title_var": self._v_title_var,
+                "title_entry": self._v_title_entry,
                 "scope_var": self._v_scope_var,
+                "scope_rbs": (self._v_scope_rb_both, self._v_scope_rb_combo),
                 "enabled_var": self._v_enabled_var,
+                "enabled_cb": self._v_enabled_cb,
+                "readonly_hint_var": self._v_readonly_hint_var,
                 "prompt_txt": self._v_prompt_txt,
                 "expected_txt": self._v_expected_txt,
                 "status_var": self._v_status_var,
@@ -214,6 +397,8 @@ class BenchCenterWindow:
                 "del_btn": self._v_del_btn,
                 "toggle_record": self._v_toggle_record,
                 "save_current": self._v_save_current,
+                "clone_current": self._v_clone_current,
+                "toggle_enabled": self._v_on_toggle_enabled,
                 "add_case": self._v_add_case,
                 "delete_current": self._v_delete_current,
                 "clear_all": self._v_clear_all,
@@ -228,6 +413,7 @@ class BenchCenterWindow:
                 "apply_btn": self._c_apply_btn,
                 "asr_vars": self._combo_asr_vars,
                 "llm_vars": self._combo_llm_vars,
+                "llm_cbs": self._combo_llm_cbs,
                 "include_plain_var": self._combo_include_plain,
                 "force_redecode_var": self._combo_force_redecode,
                 "force_redecode_cb": self._c_force_redecode_cb,
@@ -254,6 +440,7 @@ class BenchCenterWindow:
                 "tree": self._l_tree,
                 "detail_text": self._l_detail_txt,
                 "reco_var": self._l_reco_var,
+                "stale_var": self._l_stale_var,
                 "missing_btn": self._l_missing_btn,
                 "all_btn": self._l_all_btn,
                 "switch_btn": self._l_switch_btn,
@@ -308,8 +495,13 @@ class BenchCenterWindow:
             return
         self.close()
 
+    def _on_win_focus_out(self, ev=None):
+        if ev is None or ev.widget is self.win:
+            _HoverTooltip.hide_all()
+
     def _on_tab_changed(self, _ev=None):
-        # 切换 Tab 必须立即停播试听，且若正在录音先安全停录释放热键互斥
+        # 切换 Tab 必须立即清理悬浮提示、停播试听，且若正在录音先安全停录释放热键互斥
+        _HoverTooltip.hide_all()
         bench_cache.stop_wav_playback()
         self._update_play_button_label()
         if self._recorder is not None and self._recorder.is_running():
@@ -339,6 +531,7 @@ class BenchCenterWindow:
             except Exception:
                 pass
         self._closed = True
+        _HoverTooltip.hide_all()
         bench_cache.stop_wav_playback()
         self._stop_meter_timer()
         if self._play_poll_job is not None:
@@ -405,7 +598,7 @@ class BenchCenterWindow:
             self._l_missing_btn, self._l_all_btn, self._c_run_btn,
             self._c_force_redecode_cb, self._c_include_plain_cb,
             self._v_add_btn, self._v_clear_btn, self._v_save_btn,
-            self._v_rec_btn, self._v_del_btn,
+            self._v_rec_btn, self._v_del_btn, self._v_enabled_cb,
         ):
             try:
                 b.config(state=btn_state)
@@ -454,6 +647,7 @@ class BenchCenterWindow:
                 self._prog_eta_var.set(i18n.t("bench_eta_line") % (elapsed, max(0, int(round(float(eta))))))
 
     def _on_run_in_bg(self):
+        _HoverTooltip.hide_all()
         self.ctrl._bench_bg = True
         try:
             self.win.withdraw()
@@ -602,10 +796,10 @@ class BenchCenterWindow:
         )
         vsb.config(command=self._v_tree.yview)
         for cid, head, w, anc in (
-            ("enabled", i18n.t("bc_vcol_en"), 38, "center"),
-            ("title", i18n.t("bc_vcol_title"), 185, "w"),
-            ("scope", i18n.t("bc_vcol_scope"), 82, "center"),
-            ("rec", i18n.t("bc_vcol_rec"), 64, "center"),
+            ("enabled", i18n.t("bc_vcol_en"), 36, "center"),
+            ("title", i18n.t("bc_vcol_title"), 198, "w"),
+            ("scope", i18n.t("bc_vcol_scope"), 78, "center"),
+            ("rec", i18n.t("bc_vcol_rec"), 60, "center"),
         ):
             self._v_tree.heading(cid, text=head)
             self._v_tree.column(cid, width=w, minwidth=34, anchor=anc)
@@ -628,29 +822,43 @@ class BenchCenterWindow:
         pane.add(right, minsize=460)
 
         r1 = tk.Frame(right)
-        r1.pack(fill="x", pady=(0, 6))
+        r1.pack(fill="x", pady=(0, 4))
         tk.Label(r1, text=i18n.t("bc_voice_lbl_title"), font=("Microsoft YaHei", 9)).pack(side="left")
         self._v_title_var = tk.StringVar(value="")
-        tk.Entry(r1, textvariable=self._v_title_var, font=("Microsoft YaHei", 9)).pack(
-            side="left", fill="x", expand=True, padx=(6, 10)
+        self._v_title_entry = tk.Entry(
+            r1, textvariable=self._v_title_var, font=("Microsoft YaHei", 9),
+            readonlybackground="#F3F4F6",
         )
+        self._v_title_entry.pack(side="left", fill="x", expand=True, padx=(6, 10))
         self._v_enabled_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(
+        self._v_enabled_cb = tk.Checkbutton(
             r1, text=i18n.t("bc_voice_lbl_enabled"), variable=self._v_enabled_var,
-            font=("Microsoft YaHei", 9),
-        ).pack(side="right")
+            command=self._v_on_toggle_enabled, font=("Microsoft YaHei", 9),
+        )
+        self._v_enabled_cb.pack(side="right")
+
+        self._v_readonly_hint_var = tk.StringVar(value="")
+        self._v_readonly_hint_lbl = tk.Label(
+            right, textvariable=self._v_readonly_hint_var, font=("Microsoft YaHei", 8),
+            fg="#1E40AF", anchor="w", justify="left",
+        )
+        self._v_readonly_hint_lbl.pack(fill="x", pady=(0, 4))
 
         r2 = tk.LabelFrame(right, text=i18n.t("bc_voice_lbl_scope"), font=("Microsoft YaHei", 9), padx=8, pady=4)
         r2.pack(fill="x", pady=(0, 6))
         self._v_scope_var = tk.StringVar(value="both")
-        tk.Radiobutton(
+        self._v_scope_rb_both = tk.Radiobutton(
             r2, text=i18n.t("bc_voice_scope_both_desc"), variable=self._v_scope_var,
             value="both", font=("Microsoft YaHei", 9), anchor="w", justify="left",
-        ).pack(fill="x")
-        tk.Radiobutton(
+            disabledforeground="#374151",
+        )
+        self._v_scope_rb_both.pack(fill="x")
+        self._v_scope_rb_combo = tk.Radiobutton(
             r2, text=i18n.t("bc_voice_scope_combo_desc"), variable=self._v_scope_var,
             value="combo_only", font=("Microsoft YaHei", 9), anchor="w", justify="left",
-        ).pack(fill="x")
+            disabledforeground="#374151",
+        )
+        self._v_scope_rb_combo.pack(fill="x")
 
         tk.Label(right, text=i18n.t("bc_voice_lbl_prompt"), font=("Microsoft YaHei", 9), anchor="w").pack(fill="x")
         self._v_prompt_txt = tk.Text(
@@ -685,11 +893,19 @@ class BenchCenterWindow:
             bg="#F5F7FA", fg="#1F3A5F", anchor="w", justify="left",
         ).pack(fill="x", pady=(4, 0))
 
-        # 右侧 4 按钮栏（清晰紧凑，中英文零裁切）
+        # 右侧 4 按钮栏（清晰紧凑，中英文零裁切；内置模板切换为「复制为自定义」）
         right_bar = tk.Frame(right)
         right_bar.pack(fill="x")
         self._v_save_btn = tk.Button(right_bar, text=i18n.t("bc_voice_btn_save"), command=self._v_save_current, padx=10, pady=3)
         self._v_save_btn.pack(side="left")
+        _HoverTooltip.attach(
+            self._v_save_btn,
+            lambda: (
+                i18n.t("bc_tip_voice_clone")
+                if (self._v_get_case(self._selected_voice_id) or {}).get("is_template")
+                else i18n.t("bc_tip_voice_save")
+            ),
+        )
         self._v_rec_btn = tk.Button(
             right_bar, text=i18n.t("custom_voice_btn_start"), command=self._v_toggle_record,
             bg="#1F5FBF", fg="#FFFFFF", activebackground="#174999", activeforeground="#FFFFFF",
@@ -719,12 +935,15 @@ class BenchCenterWindow:
         if not self.exists():
             return
         lang = i18n.current_lang()
-        self._voice_cases = bench_cache.load_voice_library(custom_dir=self._custom_dir, lang=lang)
+        self._voice_cases = bench_cache.load_voice_library(
+            custom_dir=self._custom_dir, lang=lang, cache_path=self._cache_path
+        )
         prev_id = select_id or self._selected_voice_id
         for iid in self._v_tree.get_children():
             self._v_tree.delete(iid)
         both_ready = 0
         total_ready = 0
+        builtin_tag = i18n.t("bc_voice_tag_builtin")
         for c in self._voice_cases:
             cid = c["id"]
             en_mark = "☑" if c.get("enabled", True) else "☐"
@@ -741,7 +960,8 @@ class BenchCenterWindow:
                         both_ready += 1
             else:
                 rec_lbl = i18n.t("bc_voice_unrecorded")
-            self._v_tree.insert("", "end", iid=cid, values=(en_mark, c["title"], sc_lbl, rec_lbl))
+            disp_title = ("%s %s" % (builtin_tag, c["title"])) if c.get("is_template") else c["title"]
+            self._v_tree.insert("", "end", iid=cid, values=(en_mark, disp_title, sc_lbl, rec_lbl))
 
         self._v_summary_var.set(i18n.t("bc_voice_summary") % (total_ready, both_ready))
         if prev_id and any(c["id"] == prev_id for c in self._voice_cases):
@@ -788,9 +1008,55 @@ class BenchCenterWindow:
         if not c:
             return
         new_en = not bool(c.get("enabled", True))
-        bench_cache.save_voice_case({"id": iid, "enabled": new_en}, custom_dir=self._custom_dir, lang=i18n.current_lang())
+        bench_cache.save_voice_case(
+            {"id": iid, "enabled": new_en},
+            custom_dir=self._custom_dir,
+            lang=i18n.current_lang(),
+            cache_path=self._cache_path,
+        )
+        c["enabled"] = new_en
+        self._v_update_tree_enabled_row(iid, new_en)
+        if iid == self._selected_voice_id:
+            self._loading_editor = True
+            try:
+                self._v_enabled_var.set(new_en)
+            finally:
+                self._loading_editor = False
         self._reproject_asr_custom_from_cache()
-        self.refresh_voice_library(select_id=iid)
+
+    def _v_update_tree_enabled_row(self, case_id, enabled):
+        try:
+            vals = list(self._v_tree.item(case_id, "values"))
+            if vals:
+                vals[0] = "☑" if enabled else "☐"
+                self._v_tree.item(case_id, values=vals)
+        except Exception:
+            pass
+        total_ready = sum(1 for x in self._voice_cases if x.get("recorded") and x.get("enabled", True))
+        both_ready = sum(
+            1 for x in self._voice_cases
+            if x.get("recorded") and x.get("enabled", True) and x.get("scope", "both") == "both"
+        )
+        self._v_summary_var.set(i18n.t("bc_voice_summary") % (total_ready, both_ready))
+
+    def _v_on_toggle_enabled(self):
+        """勾选/取消「参与评测」立即落盘并同步重投影真声成绩，不覆盖自定义用例尚未保存的编辑草稿。"""
+        if self._loading_editor or getattr(self.ctrl, "_bench_running", False):
+            return
+        cid = self._selected_voice_id
+        c = self._v_get_case(cid)
+        if not c:
+            return
+        new_en = bool(self._v_enabled_var.get())
+        bench_cache.save_voice_case(
+            {"id": cid, "enabled": new_en},
+            custom_dir=self._custom_dir,
+            lang=i18n.current_lang(),
+            cache_path=self._cache_path,
+        )
+        c["enabled"] = new_en
+        self._v_update_tree_enabled_row(cid, new_en)
+        self._reproject_asr_custom_from_cache()
 
     def _v_load_into_editor(self, case_id):
         if self._recorder is not None and self._recorder.is_running():
@@ -802,6 +1068,12 @@ class BenchCenterWindow:
         self._loading_editor = True
         try:
             self._selected_voice_id = case_id
+            is_tpl = bool(c.get("is_template"))
+            running = bool(getattr(self.ctrl, "_bench_running", False))
+            self._v_title_entry.config(state="normal")
+            self._v_prompt_txt.config(state="normal")
+            self._v_expected_txt.config(state="normal")
+
             self._v_title_var.set(c.get("title", ""))
             self._v_enabled_var.set(bool(c.get("enabled", True)))
             self._v_scope_var.set(c.get("scope", "both"))
@@ -809,21 +1081,57 @@ class BenchCenterWindow:
             self._v_prompt_txt.insert("1.0", c.get("read_prompt", ""))
             self._v_expected_txt.delete("1.0", "end")
             self._v_expected_txt.insert("1.0", c.get("expected_text", ""))
+
+            if is_tpl:
+                self._v_title_entry.config(state="readonly", fg="#374151")
+                self._v_scope_rb_both.config(state="disabled")
+                self._v_scope_rb_combo.config(state="disabled")
+                self._v_prompt_txt.config(state="disabled", bg="#F3F4F6", fg="#374151")
+                self._v_expected_txt.config(state="disabled", bg="#F3F4F6", fg="#374151")
+                self._v_readonly_hint_var.set(i18n.t("bc_voice_readonly_hint"))
+                self._v_save_btn.config(
+                    text=i18n.t("bc_voice_btn_clone"),
+                    command=self._v_clone_current,
+                    state="disabled" if running else "normal",
+                )
+            else:
+                self._v_title_entry.config(state="normal", fg="#111827")
+                self._v_scope_rb_both.config(state="normal")
+                self._v_scope_rb_combo.config(state="normal")
+                self._v_prompt_txt.config(state="normal", bg="#FFFFFF", fg="#374151")
+                self._v_expected_txt.config(state="normal", bg="#FFFFFF", fg="#111827")
+                self._v_readonly_hint_var.set("")
+                self._v_save_btn.config(
+                    text=i18n.t("bc_voice_btn_save"),
+                    command=self._v_save_current,
+                    state="disabled" if running else "normal",
+                )
+            self._v_enabled_cb.config(state="disabled" if running else "normal")
+
             if c.get("recorded"):
                 self._v_status_var.set(i18n.t("bc_voice_status_recorded") % float(c.get("duration_sec") or 0.0))
-                self._v_rec_btn.config(text=i18n.t("bc_voice_btn_rerecord"))
+                self._v_rec_btn.config(
+                    text=i18n.t("bc_voice_btn_rerecord"),
+                    state="disabled" if running else "normal",
+                )
                 self._v_play_btn.config(state="normal")
             else:
                 self._v_status_var.set(i18n.t("bc_voice_status_idle"))
-                self._v_rec_btn.config(text=i18n.t("custom_voice_btn_start"))
+                self._v_rec_btn.config(
+                    text=i18n.t("custom_voice_btn_start"),
+                    state="disabled" if running else "normal",
+                )
                 self._v_play_btn.config(state="disabled")
-            if c.get("is_template"):
+            if is_tpl:
                 self._v_del_btn.config(
                     text=i18n.t("bc_voice_btn_del_rec"),
-                    state="normal" if c.get("recorded") else "disabled",
+                    state="normal" if (c.get("recorded") and not running) else "disabled",
                 )
             else:
-                self._v_del_btn.config(text=i18n.t("bc_voice_btn_del_case"), state="normal")
+                self._v_del_btn.config(
+                    text=i18n.t("bc_voice_btn_del_case"),
+                    state="disabled" if running else "normal",
+                )
             self._v_timer_var.set("0.0s / 60s")
             self._update_play_button_label()
         finally:
@@ -838,7 +1146,10 @@ class BenchCenterWindow:
         try:
             models = pipeline.list_models_cached(self.ctrl._active_models_dir())
             both_cases = bench_cache.load_runnable_voice_cases(
-                custom_dir=self._custom_dir, scope_filter=("both",), lang=i18n.current_lang()
+                custom_dir=self._custom_dir,
+                scope_filter=("both",),
+                lang=i18n.current_lang(),
+                cache_path=self._cache_path,
             )
             if not both_cases:
                 bench_cache.clear_asr_custom_cache(cache_path=self._cache_path)
@@ -869,6 +1180,19 @@ class BenchCenterWindow:
         cid = self._selected_voice_id
         if not cid:
             return False
+        c = self._v_get_case(cid)
+        if c and c.get("is_template"):
+            # 内置标准模板只读：仅允许同步 enabled 开关，严禁覆盖标准文本
+            bench_cache.save_voice_case(
+                {"id": cid, "enabled": bool(self._v_enabled_var.get())},
+                custom_dir=self._custom_dir,
+                lang=i18n.current_lang(),
+                cache_path=self._cache_path,
+            )
+            self._reproject_asr_custom_from_cache()
+            if refresh_tree:
+                self.refresh_voice_library(select_id=cid)
+            return True
         title = self._v_title_var.get().strip()
         exp = self._v_expected_txt.get("1.0", "end").strip()
         prompt = self._v_prompt_txt.get("1.0", "end").strip()
@@ -888,6 +1212,7 @@ class BenchCenterWindow:
             },
             custom_dir=self._custom_dir,
             lang=i18n.current_lang(),
+            cache_path=self._cache_path,
         )
         self._reproject_asr_custom_from_cache()
         if refresh_tree:
@@ -895,6 +1220,26 @@ class BenchCenterWindow:
         if not silent:
             self._v_status_var.set(i18n.t("bc_voice_saved_ok"))
         return True
+
+    def _v_clone_current(self):
+        if getattr(self.ctrl, "_bench_running", False):
+            return None
+        cid = self._selected_voice_id
+        if not cid:
+            return None
+        bench_cache.stop_wav_playback()
+        if self._recorder is not None and self._recorder.is_running():
+            self._v_stop_recording(save=False)
+        new_id = bench_cache.clone_voice_case(
+            cid, custom_dir=self._custom_dir, lang=i18n.current_lang(), cache_path=self._cache_path
+        )
+        self.refresh_voice_library(select_id=new_id)
+        self._v_status_var.set(i18n.t("bc_voice_cloned_ok"))
+        try:
+            self._v_expected_txt.focus_set()
+        except Exception:
+            pass
+        return new_id
 
     def _v_add_case(self):
         if getattr(self.ctrl, "_bench_running", False):
@@ -913,6 +1258,7 @@ class BenchCenterWindow:
             },
             custom_dir=self._custom_dir,
             lang=i18n.current_lang(),
+            cache_path=self._cache_path,
         )
         self.refresh_voice_library(select_id=cid)
 
@@ -1135,7 +1481,7 @@ class BenchCenterWindow:
         if save and samples is not None and cid:
             try:
                 _wp, saved_dur = bench_cache.save_voice_recording(
-                    cid, samples, custom_dir=self._custom_dir, lang=i18n.current_lang()
+                    cid, samples, custom_dir=self._custom_dir, lang=i18n.current_lang(), cache_path=self._cache_path
                 )
                 self.refresh_voice_library(select_id=cid)
                 self._v_status_var.set(i18n.t("bc_voice_status_recorded") % saved_dur)
@@ -1169,6 +1515,7 @@ class BenchCenterWindow:
             font=("Microsoft YaHei", 8),
         )
         self._c_force_redecode_cb.pack(side="right")
+        _HoverTooltip.attach(self._c_force_redecode_cb, i18n.t("bc_tip_force_redecode"))
         self._c_asr_checks_frame = tk.Frame(asr_lf)
         self._c_asr_checks_frame.pack(fill="x", pady=(3, 0))
 
@@ -1184,6 +1531,7 @@ class BenchCenterWindow:
             command=self._c_update_voice_summary, font=("Microsoft YaHei", 8),
         )
         self._c_include_plain_cb.pack(side="right")
+        _HoverTooltip.attach(self._c_include_plain_cb, i18n.t("bc_tip_include_plain"))
         self._c_llm_checks_frame = tk.Frame(llm_lf)
         self._c_llm_checks_frame.pack(fill="x", pady=(3, 0))
 
@@ -1271,7 +1619,9 @@ class BenchCenterWindow:
         self._c_update_voice_summary()
 
     def _c_update_voice_summary(self):
-        cases = bench_cache.load_runnable_voice_cases(custom_dir=self._custom_dir, lang=i18n.current_lang())
+        cases = bench_cache.load_runnable_voice_cases(
+            custom_dir=self._custom_dir, lang=i18n.current_lang(), cache_path=self._cache_path
+        )
         if cases:
             tot_s = round(sum(c["dur"] for c in cases), 1)
             n_asr = sum(1 for var, _m in self._combo_asr_vars.values() if var.get())
@@ -1298,6 +1648,7 @@ class BenchCenterWindow:
             w.destroy()
         self._combo_asr_vars.clear()
         self._combo_llm_vars.clear()
+        self._combo_llm_cbs.clear()
 
         models = pipeline.list_models_cached(self.ctrl._active_models_dir())
         cache = bench_cache.load_bench_cache(self._cache_path)
@@ -1331,26 +1682,42 @@ class BenchCenterWindow:
 
         base_dir = str(getattr(pipeline, "BASE_DIR", ""))
         llms = semantic_mod.list_llm_models_cached(base_dir)
+        cur_psig = semantic_bench.current_prompt_sig()
         if not llms:
             tk.Label(self._c_llm_checks_frame, text=i18n.t("menu_llm_models_empty"), fg="#6B7682", font=("Microsoft YaHei", 8)).pack(anchor="w")
         else:
+            single_col = len(llms) <= 4
             for idx, lm in enumerate(llms):
                 stem = lm[0]
                 checked = prev_llm.get(stem, True)
                 var = tk.BooleanVar(value=checked)
                 self._combo_llm_vars[stem] = (var, lm)
-                aa_st = bench_cache.get_llm_anti_answer_status(stem, cache_path=self._cache_path)
-                if aa_st is None:
-                    cb_lbl = stem
-                elif aa_st[0] >= aa_st[1]:
-                    cb_lbl = "%s ✓%d/%d" % (stem, aa_st[0], aa_st[1])
+                aa = bench_cache.get_llm_anti_answer_status(
+                    stem, expected_prompt_sig=cur_psig, cache_path=self._cache_path
+                )
+                state = aa["state"]
+                if state == "ok":
+                    cb_lbl = "%s %s" % (stem, i18n.t("bc_combo_badge_ok"))
+                    tip_txt = i18n.t("bc_tip_llm_aa_ok") % (aa["passed"], aa["total"])
+                elif state == "warn":
+                    cb_lbl = "%s %s" % (stem, i18n.t("bc_combo_badge_warn") % (aa["passed"], aa["total"]))
+                    tip_txt = i18n.t("bc_tip_llm_aa_warn") % (aa["passed"], aa["total"])
+                elif state == "stale":
+                    cb_lbl = "%s %s" % (stem, i18n.t("bc_combo_badge_stale"))
+                    tip_txt = i18n.t("bc_tip_llm_aa_stale")
                 else:
-                    cb_lbl = "%s ⚠%d/%d" % (stem, aa_st[0], aa_st[1])
+                    cb_lbl = stem
+                    tip_txt = i18n.t("bc_tip_llm_aa_untested")
                 cb = tk.Checkbutton(
                     self._c_llm_checks_frame, text=cb_lbl, variable=var,
                     command=self._c_update_voice_summary, font=("Microsoft YaHei", 8), anchor="w",
                 )
-                cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 8))
+                if single_col:
+                    cb.grid(row=idx, column=0, sticky="w", padx=(0, 4))
+                else:
+                    cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 6))
+                _HoverTooltip.attach(cb, tip_txt)
+                self._combo_llm_cbs[stem] = cb
         self._c_update_voice_summary()
 
     def _c_start_combo(self):
@@ -1364,7 +1731,9 @@ class BenchCenterWindow:
         if not llm_sel and not inc_plain:
             messagebox.showinfo(i18n.t("bc_title"), i18n.t("bc_combo_err_no_llm"), parent=self.win)
             return
-        cases = bench_cache.load_runnable_voice_cases(custom_dir=self._custom_dir, lang=i18n.current_lang())
+        cases = bench_cache.load_runnable_voice_cases(
+            custom_dir=self._custom_dir, lang=i18n.current_lang(), cache_path=self._cache_path
+        )
         if not cases:
             if messagebox.askyesno(i18n.t("bc_title"), i18n.t("bc_combo_prompt_record"), parent=self.win):
                 self.select_tab("voice")
@@ -1484,15 +1853,22 @@ class BenchCenterWindow:
         self._c_detail_hdr_var.set(
             i18n.t("bc_combo_detail_hdr") % (lbl, float(row.get("final_acc_pct", 0.0)), float(row.get("total_wait_10s", 0.0)))
         )
-        # 在组合明细顶部展示该 LLM 的 3 态防聊天单测健康标签（通过 / 温和黄标提示 / 未单测中性灰）
+        # 在组合明细顶部展示该 LLM 的四态「只整理不抢答」单测健康提示（通过 / 易抢答警告 / 缓存过期 / 未单测）
         if not row.get("is_plain_asr") and row.get("llm_name"):
-            aa_st = bench_cache.get_llm_anti_answer_status(row["llm_name"], cache_path=self._cache_path)
-            if aa_st is None:
-                txt.insert("end", i18n.t("bc_combo_aa_untested") + "\n\n", "muted")
-            elif aa_st[0] >= aa_st[1]:
-                txt.insert("end", (i18n.t("bc_combo_aa_ok") % (aa_st[0], aa_st[1])) + "\n\n", "aa_ok")
+            aa = bench_cache.get_llm_anti_answer_status(
+                row["llm_name"],
+                expected_prompt_sig=semantic_bench.current_prompt_sig(),
+                cache_path=self._cache_path,
+            )
+            st = aa["state"]
+            if st == "ok":
+                txt.insert("end", (i18n.t("bc_combo_aa_ok") % (aa["passed"], aa["total"])) + "\n\n", "aa_ok")
+            elif st == "warn":
+                txt.insert("end", (i18n.t("bc_combo_aa_warn") % (aa["passed"], aa["total"])) + "\n\n", "aa_warn")
+            elif st == "stale":
+                txt.insert("end", i18n.t("bc_combo_aa_stale") + "\n\n", "aa_warn")
             else:
-                txt.insert("end", (i18n.t("bc_combo_aa_warn") % (aa_st[0], aa_st[1])) + "\n\n", "aa_warn")
+                txt.insert("end", i18n.t("bc_combo_aa_untested") + "\n\n", "muted")
         cases = list(row.get("cases") or [])
         if not cases:
             txt.insert("end", str(row.get("error") or i18n.t("bench_verdict_fail")) + "\n", "diff")
@@ -1563,18 +1939,21 @@ class BenchCenterWindow:
             padx=10, pady=3,
         )
         self._a_custom_btn.pack(side="left")
+        _HoverTooltip.attach(self._a_custom_btn, i18n.t("bc_tip_asr_custom"))
         self._a_builtin_btn = tk.Button(
             bar, text=i18n.t("bc_asr_btn_builtin_cached"),
             command=lambda: self._a_start("builtin_only", force=False),
             padx=10, pady=3,
         )
         self._a_builtin_btn.pack(side="left", padx=(8, 0))
+        _HoverTooltip.attach(self._a_builtin_btn, i18n.t("bc_tip_asr_builtin"))
         self._a_all_btn = tk.Button(
             bar, text=i18n.t("bc_asr_btn_retest_all"),
             command=lambda: self._a_start("all", force=True),
             padx=10, pady=3,
         )
         self._a_all_btn.pack(side="left", padx=(8, 0))
+        _HoverTooltip.attach(self._a_all_btn, i18n.t("bc_tip_asr_all"))
         self._a_cache_info_var = tk.StringVar(value="")
         tk.Label(bar, textvariable=self._a_cache_info_var, font=("Microsoft YaHei", 8), fg="#5F6B76").pack(side="right")
 
@@ -1649,7 +2028,10 @@ class BenchCenterWindow:
         bench_cache.stop_wav_playback()
         if mode == "custom_only":
             cases = bench_cache.load_runnable_voice_cases(
-                custom_dir=self._custom_dir, scope_filter=("both",), lang=i18n.current_lang()
+                custom_dir=self._custom_dir,
+                scope_filter=("both",),
+                lang=i18n.current_lang(),
+                cache_path=self._cache_path,
             )
             if not cases:
                 if messagebox.askyesno(i18n.t("bc_title"), i18n.t("bc_asr_no_custom_prompt"), parent=self.win):
@@ -1668,7 +2050,9 @@ class BenchCenterWindow:
         num_threads = int(getattr(pipeline, "NUM_THREADS_CFG", 8))
         hw_sig = bench_cache.hotwords_fingerprint(pipeline.load_hotwords())
         vad_sig = bench_cache.vad_settings_fingerprint(pipeline.current_vad_settings())
-        both_cases = bench_cache.load_voice_library(custom_dir=self._custom_dir, lang=i18n.current_lang())
+        both_cases = bench_cache.load_voice_library(
+            custom_dir=self._custom_dir, lang=i18n.current_lang(), cache_path=self._cache_path
+        )
         cur_voice_sig = bench_cache.voice_cases_signature(both_cases, scope_filter=("both",))
         manifest_ver = ""
         try:
@@ -1965,6 +2349,12 @@ class BenchCenterWindow:
     # =========================================================================
 
     def _build_tab_llm(self, parent):
+        self._l_stale_var = tk.StringVar(value="")
+        self._l_stale_lbl = tk.Label(
+            parent, textvariable=self._l_stale_var, font=("Microsoft YaHei", 8),
+            bg="#FFF8E6", fg="#7C4D00", anchor="w", padx=10, pady=4,
+        )
+
         bar = tk.Frame(parent)
         bar.pack(fill="x", padx=10, pady=(8, 4))
         self._l_missing_btn = tk.Button(
@@ -1974,12 +2364,14 @@ class BenchCenterWindow:
             padx=10, pady=3,
         )
         self._l_missing_btn.pack(side="left")
+        _HoverTooltip.attach(self._l_missing_btn, i18n.t("bc_tip_llm_uncached"))
         self._l_all_btn = tk.Button(
             bar, text=i18n.t("bc_llm_btn_retest_all"),
             command=lambda: self._l_start(force=True),
             padx=10, pady=3,
         )
         self._l_all_btn.pack(side="left", padx=(8, 0))
+        _HoverTooltip.attach(self._l_all_btn, i18n.t("bc_tip_llm_all"))
         self._l_cache_info_var = tk.StringVar(value="")
         tk.Label(bar, textvariable=self._l_cache_info_var, font=("Microsoft YaHei", 8), fg="#5F6B76").pack(side="right")
 
@@ -1995,7 +2387,7 @@ class BenchCenterWindow:
             i18n.t("sem_bench_col_pass"),
             i18n.t("sem_bench_col_anti_answer"),
         )
-        widths = (255, 80, 70, 195, 115, 100)
+        widths = (247, 80, 70, 195, 115, 108)
         self._l_tree = ttk.Treeview(
             tframe, columns=cols, show="headings", height=6, selectmode="browse", yscrollcommand=lsb.set
         )
@@ -2054,15 +2446,29 @@ class BenchCenterWindow:
         llms = semantic_mod.list_llm_models_cached(base_dir)
         cache = bench_cache.load_bench_cache(self._cache_path)
         l_sec = cache.get("llm_builtin") or {}
+        cur_psig = semantic_bench.current_prompt_sig()
+        has_stale = False
         rows = []
         latest_updated = ""
         for stem, full_path, _mb in llms:
             ent = l_sec.get(stem)
             if isinstance(ent, dict) and isinstance(ent.get("row"), dict):
+                if ent.get("prompt_sig", "") != cur_psig:
+                    has_stale = True
                 row = dict(ent["row"])
                 row["path"] = full_path
                 rows.append(row)
                 latest_updated = max(latest_updated, str(ent.get("updated_at") or ""))
+        if has_stale:
+            self._l_stale_var.set(i18n.t("bc_llm_stale_notice"))
+            if not self._l_stale_lbl.winfo_ismapped():
+                self._l_stale_lbl.pack(fill="x", padx=10, pady=(6, 0), before=self._l_missing_btn.master)
+        else:
+            self._l_stale_var.set("")
+            try:
+                self._l_stale_lbl.pack_forget()
+            except Exception:
+                pass
         rows.sort(
             key=lambda r: (
                 0 if r.get("ok") else 1,

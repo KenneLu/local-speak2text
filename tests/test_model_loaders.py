@@ -316,12 +316,12 @@ check("3d removing case prunes stale wav cleanly",
       r4["pruned"] == ["02_b"] and not (suite_root / "02_b.wav").exists() and (suite_root / "01_a.wav").is_file(),
       repr(r4["pruned"]))
 
-# 校验随仓 shipped manifest.json 合法且包含 v2.0.0 8 条实战压力用例（2 清晰 + 6 实战）
+# 校验随仓 shipped manifest.json 合法且包含 v2.1.0 8 条泛化实战压力用例（2 清晰 + 6 实战）
 shipped_manifest = BS.load_manifest()
 shipped_cases = shipped_manifest.get("cases", [])
-check("3e shipped resources/bench/manifest.json valid v2.0.0 with 8 cases (6 field + 2 clean)",
+check("3e shipped resources/bench/manifest.json valid v2.1.0 with 8 cases (6 field + 2 clean)",
       len(shipped_cases) == 8
-      and shipped_manifest.get("suite_version") == "2.0.0"
+      and shipped_manifest.get("suite_version") == "2.1.0"
       and sum(1 for c in shipped_cases if c.get("is_field")) == 6,
       repr((shipped_manifest.get("suite_version"), len(shipped_cases))))
 

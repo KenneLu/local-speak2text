@@ -1759,7 +1759,7 @@ def run_benchmark(
                     if use_custom_dir is not None:
                         import bench_cache as _bc
                         loaded_custom = _bc.load_runnable_voice_cases(
-                            custom_dir=use_custom_dir, scope_filter=("both",)
+                            custom_dir=use_custom_dir, scope_filter=("both",), cache_path=cache_path
                         )
                     else:
                         loaded_custom = []
