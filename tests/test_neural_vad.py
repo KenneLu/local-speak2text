@@ -69,13 +69,14 @@ try:
     P.load_config(log=warns.append)
     check("2a legacy config defaults to Silero neural VAD without rewriting disk file",
           P.VAD_ENGINE == "silero"
-          and P.VAD_THRESHOLD == 0.5
+          and P.VAD_THRESHOLD == 0.35
           and P.MIN_SILENCE_SECONDS == 0.7
           and P.MIN_SPEECH_SECONDS == 0.18
           and P.VAD_ONSET_PADDING_SECONDS == 0.3
           and P.MAX_SEGMENT_SECONDS == 30.0
           and P.ASR_LANGUAGE == "auto"
           and P.AUTO_GAIN is False
+          and P.MIC_GAIN_DB == 0
           and P.MODEL_DIR == str(_CUSTOM_MODEL)
           and not warns
           and json.loads(_CFG_PATH.read_text(encoding="utf-8")) == legacy,
@@ -101,7 +102,7 @@ try:
     check("2b bad single fields warn & clamp/fallback WITHOUT losing valid model_dir",
           P.MODEL_DIR == str(_CUSTOM_MODEL)
           and P.VAD_ENGINE == "silero"
-          and P.VAD_THRESHOLD == 0.5
+          and P.VAD_THRESHOLD == 0.35
           and P.MIN_SILENCE_SECONDS == 5.0
           and P.MIN_SPEECH_SECONDS == 0.05
           and P.VAD_ONSET_PADDING_SECONDS == 0.3

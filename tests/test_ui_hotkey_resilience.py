@@ -254,26 +254,27 @@ try:
         M.set_autostart = orig_set_as
 
     orig_save = M.save_config_dict
-    orig_set_gain = M.set_auto_gain
+    orig_set_gain = M.set_mic_gain_db
     gain_calls = []
     try:
-        M.set_auto_gain = gain_calls.append
+        M.set_mic_gain_db = gain_calls.append
         M.save_config_dict = lambda _cfg: (_ for _ in ()).throw(OSError("disk full"))
         tray_notes.clear()
-        tray_stub._toggle_gain(None, None)
-        check("6c _toggle_gain failure keeps runtime auto_gain unchanged and notifies",
+        tray_stub._select_mic_gain(15)
+        check("6c _select_mic_gain failure keeps runtime mic_gain_db unchanged and notifies",
               gain_calls == [] and len(tray_notes) == 1 and "disk full" in tray_notes[0],
               f"gains={gain_calls} notes={tray_notes}")
 
         M.save_config_dict = orig_save
         tray_refreshes.clear()
-        tray_stub._toggle_gain(None, None)
-        check("6c _toggle_gain success applies runtime auto_gain and calls refresh()",
-              len(gain_calls) == 1 and len(tray_refreshes) >= 1,
+        tray_stub._select_mic_gain(15)
+        check("6c _select_mic_gain success applies runtime mic_gain_db and calls refresh()",
+              gain_calls == [15] and len(tray_refreshes) >= 1,
               f"gains={gain_calls} refreshes={len(tray_refreshes)}")
     finally:
         M.save_config_dict = orig_save
-        M.set_auto_gain = orig_set_gain
+        M.set_mic_gain_db = orig_set_gain
+        M.set_mic_gain_db(0)
 
     ctrl.engine = None
     ctrl._model_load_failed = True

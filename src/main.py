@@ -54,6 +54,7 @@ from pipeline import (
     Pipeline,
     load_config,
     set_auto_gain,
+    set_mic_gain_db,
     run_benchmark,
 )
 
@@ -532,10 +533,48 @@ class Tray:
         items.append(pystray.MenuItem(i18n.t("menu_semantic_benchmark"), self._start_semantic_benchmark))
         return pystray.Menu(*items)
 
+    @staticmethod
+    def _format_gain_db(db):
+        val = int(db)
+        if val > 0:
+            return "+%d dB" % val
+        return "%d dB" % val
+
+    def _make_select_gain_action(self, db):
+        def _action(icon, item):
+            self._select_mic_gain(db)
+        return _action
+
+    def _make_gain_checked_fn(self, db):
+        def _checked(_item):
+            return int(getattr(pipeline, "MIC_GAIN_DB", 0)) == int(db)
+        return _checked
+
+    def _build_mic_gain_submenu(self):
+        items = [
+            pystray.MenuItem(i18n.t("menu_mic_gain_calibrate"), self._open_mic_gain_wizard),
+            pystray.Menu.SEPARATOR,
+        ]
+        for db in pipeline.MIC_GAIN_DB_OPTIONS:
+            lbl = self._format_gain_db(db)
+            if db == 0:
+                lbl = i18n.t("menu_mic_gain_default_fmt") % lbl
+            items.append(
+                pystray.MenuItem(
+                    lbl,
+                    self._make_select_gain_action(db),
+                    checked=self._make_gain_checked_fn(db),
+                    radio=True,
+                )
+            )
+        return pystray.Menu(*items)
+
     def _build_menu(self):
         """house 标准七段式：信息 → 更新 → 默认入口 → 业务（对称双引擎+共享工具）→ 打开 → 偏好 → 退出。"""
         sem_on = bool(load_config_dict().get("semantic_polish", False))
         llm_title = i18n.t("menu_llm_submenu_on") if sem_on else i18n.t("menu_llm_submenu")
+        cur_db = int(getattr(pipeline, "MIC_GAIN_DB", 0))
+        gain_title = i18n.t("menu_mic_gain_submenu") % self._format_gain_db(cur_db)
         return pystray.Menu(
             # ① 信息区（只读）
             pystray.MenuItem(lambda _item: "%s v%s" % (APP_NAME, VERSION), None, enabled=False),
@@ -562,11 +601,7 @@ class Tray:
             pystray.MenuItem(i18n.t("menu_open_logs"), self._open_logs),
             pystray.Menu.SEPARATOR,
             # ⑥ 偏好区
-            pystray.MenuItem(
-                i18n.t("menu_gain"),
-                self._toggle_gain,
-                checked=lambda item: bool(load_config_dict().get("auto_gain", True)),
-            ),
+            pystray.MenuItem(gain_title, self._build_mic_gain_submenu()),
             pystray.MenuItem(i18n.t("menu_hotkeys"), self._open_hotkeys),
             pystray.MenuItem(
                 i18n.t("menu_autostart"),
@@ -609,7 +644,7 @@ class Tray:
         return (
             i18n.current_lang(),
             update_ready() is not None and getattr(sys, "frozen", False),
-            bool(cfg.get("auto_gain", True)),
+            int(getattr(pipeline, "MIC_GAIN_DB", 0)),
             bool(cfg.get("semantic_polish", False)),
             is_autostart_enabled(),
             models_sig,
@@ -695,20 +730,27 @@ class Tray:
         self.notify(i18n.t("notify_autostart_on") if enabled else i18n.t("notify_autostart_off"))
         self.refresh()
 
-    def _toggle_gain(self, icon, item):
-        cfg = load_config_dict()
-        new_val = not bool(cfg.get("auto_gain", True))
-        cfg["auto_gain"] = new_val
+    def _select_mic_gain(self, db):
+        new_db = max(-10, min(30, int(db)))
         try:
-            save_config_dict(cfg)
+            save_config_dict({"mic_gain_db": new_db})
         except Exception as exc:
-            log("save auto_gain failed: %s" % exc)
+            log("save mic_gain_db failed: %s" % exc)
             self.notify(i18n.t("notify_gain_save_failed") % exc)
             self.refresh()
             return
-        set_auto_gain(new_val)
-        self.notify(i18n.t("notify_gain_on") if new_val else i18n.t("notify_gain_off"))
+        set_mic_gain_db(new_db)
+        ctrl = getattr(self, "controller", None)
+        if ctrl is not None:
+            try:
+                ctrl.ui_q.put(("mic_gain_changed", new_db))
+            except Exception:
+                pass
+        self.notify(i18n.t("notify_mic_gain_set") % self._format_gain_db(new_db))
         self.refresh()
+
+    def _open_mic_gain_wizard(self, icon, item):
+        self.controller.ui_q.put(("open_mic_gain_wizard",))
 
     def _toggle_language(self, icon, item):
         new_lang = "en" if i18n.current_lang() == "zh" else "zh"
@@ -1140,6 +1182,9 @@ class Controller:
         self._choose_model_open = False
         self._choose_llm_open = False
         self._modal_msg_open = False
+        self._calibrating_gain = False
+        self._gain_cal_win = None
+        self._gain_calibrator = None
         self._poll_scheduled = False
         self._state_lock = threading.RLock()
         self._pending_mode = None
@@ -1434,6 +1479,8 @@ class Controller:
         swallow = False
         with self._state_lock:
             self._phys_down_vks.add(vk)
+            if self._calibrating_gain:
+                return False
             hold_spec = self.hold_spec
             toggle_spec = self.toggle_spec
 
@@ -1593,7 +1640,7 @@ class Controller:
                     self._cancel_hold_timer_locked()
                     self._hold_state = _HOLD_IDLE
                 switching_busy = True
-            elif self.active or self.engine is None or self._polishing_wait:
+            elif self.active or self.engine is None or self._polishing_wait or self._calibrating_gain:
                 if mode == "hold" and not self.active:
                     self._cancel_hold_timer_locked()
                     self._hold_state = _HOLD_IDLE
@@ -1730,6 +1777,8 @@ class Controller:
                 pipe = self.pipe
                 self._cancel_hold_timer_locked()
                 self.finishing = True
+                is_hold_mode = bool(self.hold)
+                grace_ms = int(self.hold_release_debounce_ms)
                 if self.hold:
                     self._hold_state = _HOLD_FINISHING
         if cancel:
@@ -1741,8 +1790,16 @@ class Controller:
                 # 无论 polisher 是否为 None 或 pipe 早已发送 finish，均补投取消收尾确保浮窗立即复位
                 self.ui_q.put(("session", cancel_sid, ("polish_finish", True)))
         else:
-            # 由 Pipeline 依据是否存在待解码语音片段决定是否发出 recognizing 状态，纯静音静默收窗
-            pipe.finish(cancel=False)
+            # 持续模式或按住宽限 <150ms 时补足非阻塞尾音排空，防止 WASAPI 硬件缓冲最后 ~100ms 尾音被掐断
+            base_drain = float(getattr(pipeline, "DEFAULT_FINISH_TAIL_DRAIN_SECONDS", 0.15))
+            if is_hold_mode:
+                drain_s = max(0.0, base_drain - max(0, grace_ms) / 1000.0)
+            else:
+                drain_s = base_drain
+            try:
+                pipe.finish(cancel=False, tail_drain_s=drain_s)
+            except TypeError:
+                pipe.finish(cancel=False)
 
     # ---------- 事件处理 ----------
 
@@ -1973,6 +2030,13 @@ class Controller:
                 or self._polishing_wait
             )
 
+    def _is_calibrating_gain(self):
+        lock = getattr(self, "_state_lock", None)
+        if lock is not None:
+            with lock:
+                return bool(getattr(self, "_calibrating_gain", False))
+        return bool(getattr(self, "_calibrating_gain", False))
+
     @staticmethod
     def _format_sem_reasons(reasons):
         """把 semantic_bench 的内部状态码翻译为面向非技术用户的双语人话短语。"""
@@ -2011,6 +2075,12 @@ class Controller:
         if self._is_dictation_busy():
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return
+        if self._is_calibrating_gain():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_calibrating"))
             if self.tray is not None and hasattr(self.tray, "refresh"):
                 self.tray.refresh()
             return
@@ -2227,16 +2297,12 @@ class Controller:
                 use_sem = self._semantic_enabled_and_ready()
                 seg_clean = (text or "").strip()
                 if seg_clean:
+                    # 录音期间只做实时呈现，不按 0.7s 碎片逐段拆送 LLM；待收尾时整段全局统一整理
                     self.committed_segs[seg_id] = {
                         "raw": seg_clean,
                         "text": seg_clean,
                         "state": "raw" if use_sem else "polished",
                     }
-                    if use_sem and self.polisher is not None:
-                        sid_for_seg = ev_sid if ev_sid is not None else self._session_id
-                        submitted = self.polisher.submit(sid_for_seg, seg_id, seg_clean)
-                        if not submitted:
-                            self.committed_segs[seg_id]["state"] = "polished"
                 if self._live_seg <= seg_id:
                     self.live = ""
                     self._live_seg = 0
@@ -2250,12 +2316,25 @@ class Controller:
                         self._listening_status_text("hold" if is_hold else "cont", speech_detected=False)
                     )
         elif kind == "polish":
+            with self._state_lock:
+                if ev_sid is not None and (ev_sid == self._delivered_sid or ev_sid == self._cancelled_sid):
+                    return
             _, seg_id, polished_text, _status = ev
-            entry = self.committed_segs.get(seg_id)
-            if entry is not None:
-                entry["text"] = (polished_text or entry["raw"]).strip() or entry["raw"]
-                entry["state"] = "polished"
+            if seg_id == 0:
+                prev_raw = pipeline.join_segments([self._joined_committed_text(), self.live])
+                cleaned = (polished_text or prev_raw).strip() or prev_raw
+                self.committed_segs = {
+                    0: {"raw": prev_raw, "text": cleaned, "state": "polished"}
+                }
+                self.live = ""
+                self._live_seg = 0
                 self._render_overlay_text()
+            else:
+                entry = self.committed_segs.get(seg_id)
+                if entry is not None:
+                    entry["text"] = (polished_text or entry["raw"]).strip() or entry["raw"]
+                    entry["state"] = "polished"
+                    self._render_overlay_text()
         elif kind == "polish_finish":
             cancel = bool(ev[1])
             with self._state_lock:
@@ -2312,31 +2391,68 @@ class Controller:
             cancel = bool(ev[1])
             sid_cur = ev_sid if ev_sid is not None else self._session_id
             with self._state_lock:
-                if ev_sid is not None and ev_sid == self._cancelled_sid:
+                if self.exit_requested or (ev_sid is not None and ev_sid == self._cancelled_sid):
                     cancel = True
             if cancel:
                 if self.polisher is not None:
                     self.polisher.cancel_session(sid_cur)
                 self._deliver_final_text(ev_sid, cancel=True)
                 return
+
+            full_raw = pipeline.join_segments([self._joined_committed_text(), self.live])
             if (
-                self._semantic_enabled_and_ready()
+                full_raw
+                and self._semantic_enabled_and_ready()
                 and self.polisher is not None
-                and self.polisher.has_pending(sid_cur)
             ):
-                with self._state_lock:
-                    self._polishing_wait = True
-                    self._polishing_wait_sid = sid_cur
+                # 整段合并统一送 LLM 全局整理（解决 0.7s 切碎导致孤立「额」、前后不联想与列表割裂问题）
+                pol = self.polisher
+                should_wait = False
+                if pol.has_pending(sid_cur):
+                    should_wait = True
+                else:
+                    with self._state_lock:
+                        still_valid = (
+                            not self.exit_requested
+                            and (ev_sid is None or ev_sid != self._cancelled_sid)
+                        )
+                    if still_valid and pol.submit(sid_cur, 0, full_raw):
+                        should_wait = True
+                if should_wait:
+                    aborted_mid = False
+                    with self._state_lock:
+                        if self.exit_requested or (ev_sid is not None and ev_sid == self._cancelled_sid):
+                            aborted_mid = True
+                        else:
+                            self._polishing_wait = True
+                            self._polishing_wait_sid = sid_cur
+                    if aborted_mid:
+                        pol.cancel_session(sid_cur)
+                        self._deliver_final_text(ev_sid, cancel=True)
+                        return
+                    try:
+                        self.overlay.set_status(i18n.t("status_polishing"))
+                    except Exception:
+                        pass
+                    pol.finish_session(
+                        sid_cur,
+                        lambda s, was_cancelled: self.ui_q.put(("session", s, ("polish_finish", was_cancelled))),
+                    )
+                    return
+            self._deliver_final_text(ev_sid, cancel=False)
+        elif kind == "mic_gain_changed":
+            win_cal = getattr(self, "_gain_cal_win", None)
+            if win_cal is not None:
                 try:
-                    self.overlay.set_status(i18n.t("status_polishing"))
+                    st_cal = getattr(win_cal, "_cal_state", None)
+                    if win_cal.winfo_exists() and st_cal and not st_cal["calibrator"].is_running():
+                        st_cal["status_var"].set(
+                            i18n.t("mic_cal_status_idle") % Tray._format_gain_db(ev[1])
+                        )
                 except Exception:
                     pass
-                self.polisher.finish_session(
-                    sid_cur,
-                    lambda s, was_cancelled: self.ui_q.put(("session", s, ("polish_finish", was_cancelled))),
-                )
-                return
-            self._deliver_final_text(ev_sid, cancel=False)
+        elif kind == "open_mic_gain_wizard":
+            self._open_mic_gain_wizard()
         elif kind == "toggle_semantic":
             self._toggle_semantic_polish()
         elif kind == "semantic_ready":
@@ -2515,6 +2631,232 @@ class Controller:
         except Exception:
             pass
 
+    def close_gain_calibration(self):
+        """安全停止并关闭麦克风增益校准窗（应用退出或取消时调用，绝不遗留录音流句柄）。"""
+        cal = getattr(self, "_gain_calibrator", None)
+        self._gain_calibrator = None
+        if cal is not None:
+            try:
+                cal.stop()
+            except Exception:
+                pass
+        with self._state_lock:
+            self._calibrating_gain = False
+        win = getattr(self, "_gain_cal_win", None)
+        self._gain_cal_win = None
+        if win is not None:
+            try:
+                st = getattr(win, "_cal_state", None)
+                if st and st.get("cancel_timers"):
+                    st["cancel_timers"]()
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+    def _open_mic_gain_wizard(self, calibrator_factory=None):
+        """隐私零录音麦克风增益自动校准向导（仅实时统计音量电平，绝不录音或落盘）。"""
+        existing = getattr(self, "_gain_cal_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except Exception:
+                pass
+            self._gain_cal_win = None
+
+        if self._is_dictation_busy():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_recording"))
+            return
+        if self._bench_running:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_benchmark"))
+            return
+        if getattr(self, "_model_switching", False):
+            if self.notify:
+                self.notify(i18n.t("notify_model_switching_busy"))
+            return
+
+        with self._state_lock:
+            self._calibrating_gain = True
+
+        try:
+            calibrator = calibrator_factory() if calibrator_factory is not None else pipeline.MicGainCalibrator()
+            self._gain_calibrator = calibrator
+
+            win = tk.Toplevel(self.overlay.root)
+            win.title(i18n.t("mic_cal_title"))
+            win.resizable(False, False)
+            self._gain_cal_win = win
+        except Exception:
+            self._gain_calibrator = None
+            self._gain_cal_win = None
+            with self._state_lock:
+                self._calibrating_gain = False
+            raise
+
+        timers = {"meter": None, "auto_stop": None}
+
+        def _cancel_timers():
+            for k in ("meter", "auto_stop"):
+                tid = timers.get(k)
+                timers[k] = None
+                if tid is not None:
+                    try:
+                        win.after_cancel(tid)
+                    except Exception:
+                        pass
+
+        body = tk.Frame(win)
+        body.pack(fill="x", padx=16, pady=(14, 10))
+
+        tk.Label(
+            body, text=i18n.t("mic_cal_intro"), font=("Microsoft YaHei", 9),
+            fg="#3C4856", justify="left", anchor="w", wraplength=428,
+        ).pack(fill="x", pady=(0, 8))
+
+        sample_frame = tk.Frame(body, bg="#F4F6F9", bd=1, relief="solid")
+        sample_frame.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            sample_frame, text=i18n.t("mic_cal_sample_text"),
+            font=("Microsoft YaHei", 11, "bold"),
+            bg="#F4F6F9", fg="#1F2937", justify="left", anchor="w",
+            wraplength=404, padx=12, pady=10,
+        ).pack(fill="x")
+
+        meter_row = tk.Frame(body)
+        meter_row.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            meter_row, text=i18n.t("mic_cal_meter_label"), font=("Microsoft YaHei", 9),
+            fg="#5F6B76", anchor="w",
+        ).pack(side="left", padx=(0, 8))
+        meter = ttk.Progressbar(meter_row, orient="horizontal", mode="determinate", maximum=100)
+        meter.pack(side="left", fill="x", expand=True)
+        meter["value"] = 0
+
+        cur_db = int(getattr(pipeline, "MIC_GAIN_DB", 0))
+        status_var = tk.StringVar(value=i18n.t("mic_cal_status_idle") % Tray._format_gain_db(cur_db))
+        status_lbl = tk.Label(
+            body, textvariable=status_var, font=("Microsoft YaHei", 9),
+            fg="#1F3A5F", justify="left", anchor="nw", wraplength=428, height=2,
+        )
+        status_lbl.pack(fill="x")
+
+        ttk.Separator(win, orient="horizontal").pack(fill="x", padx=16)
+
+        btn_bar = tk.Frame(win)
+        btn_bar.pack(fill="x", padx=16, pady=(10, 12))
+
+        def _poll_meter():
+            timers["meter"] = None
+            if not calibrator.is_running():
+                return
+            try:
+                if not win.winfo_exists():
+                    return
+                meter["value"] = int(round(calibrator.current_level() * 100))
+                timers["meter"] = win.after(40, _poll_meter)
+            except Exception:
+                pass
+
+        def _finish_capture(auto_timeout=False):
+            _cancel_timers()
+            res = calibrator.stop_and_recommend()
+            try:
+                meter["value"] = 0
+                action_btn.config(text=i18n.t("mic_cal_btn_start"))
+            except Exception:
+                pass
+            if not res.get("ok"):
+                status_lbl.config(fg="#B91C1C")
+                status_var.set(i18n.t("mic_cal_status_too_quiet"))
+                return
+            rec_db = int(res["recommended_db"])
+            try:
+                save_config_dict({"mic_gain_db": rec_db})
+            except Exception as exc:
+                log("save calibrated mic_gain_db failed: %s" % exc)
+                status_lbl.config(fg="#B91C1C")
+                status_var.set(i18n.t("notify_gain_save_failed") % exc)
+                return
+            set_mic_gain_db(rec_db)
+            db_str = Tray._format_gain_db(rec_db)
+            status_lbl.config(fg="#0F766E")
+            key = "mic_cal_status_done_timeout" if auto_timeout else "mic_cal_status_done"
+            status_var.set(i18n.t(key) % db_str)
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            if self.notify:
+                self.notify(i18n.t("notify_mic_gain_calibrated") % db_str)
+
+        def _toggle_capture():
+            if calibrator.is_running():
+                _finish_capture(auto_timeout=False)
+                return
+            ok_start, err = calibrator.start()
+            if not ok_start:
+                status_lbl.config(fg="#B91C1C")
+                err_txt = i18n.t("err_mic_open") if err == "mic_open_failed" else i18n.t("err_mic_start", e=err)
+                status_var.set(err_txt)
+                return
+            status_lbl.config(fg="#1F3A5F")
+            status_var.set(i18n.t("mic_cal_status_listening"))
+            action_btn.config(text=i18n.t("mic_cal_btn_stop"))
+            _cancel_timers()
+            timers["meter"] = win.after(40, _poll_meter)
+            # 15 秒自动停麦上限，避免用户点击开始后走开导致麦克风常开
+            timers["auto_stop"] = win.after(15000, lambda: _finish_capture(auto_timeout=True))
+
+        def _close(_ev=None):
+            _cancel_timers()
+            try:
+                calibrator.stop()
+            except Exception:
+                pass
+            if self._gain_calibrator is calibrator:
+                self._gain_calibrator = None
+            with self._state_lock:
+                self._calibrating_gain = False
+            if self._gain_cal_win is win:
+                self._gain_cal_win = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+        close_btn = tk.Button(btn_bar, text=i18n.t("help_close"), command=_close, padx=12, pady=3)
+        close_btn.pack(side="right")
+        action_btn = tk.Button(btn_bar, text=i18n.t("mic_cal_btn_start"), command=_toggle_capture, padx=14, pady=3)
+        action_btn.pack(side="right", padx=(0, 8))
+
+        win.protocol("WM_DELETE_WINDOW", _close)
+        win.bind("<Escape>", _close)
+        win.bind("<Destroy>", lambda ev: _close() if ev.widget is win else None)
+
+        win.update_idletasks()
+        win_w = 460
+        req_h = max(win.winfo_reqheight(), 200)
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        win.geometry("%dx%d+%d+%d" % (win_w, req_h, max(20, (sw - win_w) // 2), max(40, (sh - req_h) // 3)))
+
+        win._cal_state = {
+            "calibrator": calibrator,
+            "meter": meter,
+            "status_var": status_var,
+            "action_btn": action_btn,
+            "close_btn": close_btn,
+            "toggle_capture": _toggle_capture,
+            "finish_capture": _finish_capture,
+            "cancel_timers": _cancel_timers,
+            "close": _close,
+            "req_height": req_h,
+        }
+
     def _open_hotkeys_dialog(self):
         """单实例「快捷键设置…」弹窗：支持录键期防自激、合法与冲突校验、毫秒微调与热生效。"""
         with self._state_lock:
@@ -2524,9 +2866,14 @@ class Controller:
                 or self._hold_state != _HOLD_IDLE
                 or self._polishing_wait
             )
+            cal_busy = bool(getattr(self, "_calibrating_gain", False))
         if busy:
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
+            return
+        if cal_busy:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_calibrating"))
             return
 
         existing = self._hotkeys_win
@@ -3062,6 +3409,10 @@ class Controller:
         if rec_busy:
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
+            return False
+        if self._is_calibrating_gain():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_calibrating"))
             return False
         if getattr(self, "_model_switching", False):
             if self.notify:
@@ -3676,8 +4027,9 @@ class Controller:
                     if r.get("ok")
                     else tier_txt
                 )
+                default_case_cnt = len(semantic_bench.TEST_CASES)
                 pass_cell = (
-                    "%d/%d (%.0f%%)" % (int(r.get("passed", 0)), int(r.get("total", 20)), float(r.get("pass_rate_pct", 0.0)))
+                    "%d/%d (%.0f%%)" % (int(r.get("passed", 0)), int(r.get("total", default_case_cnt)), float(r.get("pass_rate_pct", 0.0)))
                     if r.get("ok")
                     else "-"
                 )
@@ -3693,11 +4045,12 @@ class Controller:
         except Exception:
             tree = None
 
+        default_case_cnt = len(semantic_bench.TEST_CASES)
         ngl_cfg = int(result.get("n_gpu_layers", 0))
         if ngl_cfg != 0:
             ngl_lbl = "all" if ngl_cfg < 0 else str(ngl_cfg)
             info = i18n.t("sem_bench_info_gpu") % (
-                int(result.get("case_count", 20)),
+                int(result.get("case_count", default_case_cnt)),
                 int(result.get("threads", 8)),
                 ngl_lbl,
             )
@@ -3705,7 +4058,7 @@ class Controller:
                 info += i18n.t("sem_bench_gpu_fallback_note")
         else:
             info = i18n.t("sem_bench_info") % (
-                int(result.get("case_count", 20)),
+                int(result.get("case_count", default_case_cnt)),
                 int(result.get("threads", 8)),
             )
         reco_fast = result.get("reco_fast") or ""
@@ -3974,6 +4327,10 @@ class Controller:
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
             return False
+        if self._is_calibrating_gain():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_calibrating"))
+            return False
         if getattr(self, "_model_switching", False):
             if self.notify:
                 self.notify(i18n.t("notify_model_switching_busy"))
@@ -4051,6 +4408,10 @@ class Controller:
         if self._is_dictation_busy():
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
+            return
+        if self._is_calibrating_gain():
+            if self.notify:
+                self.notify(i18n.t("notify_busy_calibrating"))
             return
         if getattr(self, "_model_switching", False):
             if self.notify:
@@ -4177,6 +4538,8 @@ class Controller:
                     or getattr(self, "_polishing_wait", False)
                 ):
                     busy_key = "notify_busy_recording"
+                elif getattr(self, "_calibrating_gain", False):
+                    busy_key = "notify_busy_calibrating"
                 elif getattr(self, "_bench_running", False):
                     busy_key = "notify_busy_benchmark"
                 elif getattr(self, "_model_switching", False):
@@ -4194,6 +4557,8 @@ class Controller:
                 or getattr(self, "_polishing_wait", False)
             ):
                 busy_key = "notify_busy_recording"
+            elif getattr(self, "_calibrating_gain", False):
+                busy_key = "notify_busy_calibrating"
             elif getattr(self, "_bench_running", False):
                 busy_key = "notify_busy_benchmark"
             elif getattr(self, "_model_switching", False):
@@ -4244,6 +4609,10 @@ class Controller:
         ):
             if getattr(self, "notify", None):
                 self.notify(i18n.t("notify_busy_recording"))
+            return
+        if getattr(self, "_calibrating_gain", False):
+            if getattr(self, "notify", None):
+                self.notify(i18n.t("notify_busy_calibrating"))
             return
         if getattr(self, "_bench_running", False):
             if getattr(self, "notify", None):
@@ -4538,6 +4907,7 @@ def main():
                     tray.notify(i18n.t("update_launch_failed"), APP_NAME)
                 except Exception:
                     pass
+        ctrl.close_gain_calibration()
         ctrl.cancel_benchmark()
         ctrl.shutdown_semantic()
         ctrl.hook.stop()

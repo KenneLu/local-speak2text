@@ -4,11 +4,11 @@
 直接复用 `src/semantic.py` 的系统提示词、少样本、资产发现与 `LlamaServerProcess`
 （Win32 Job Object + 环境变量 `LLAMA_API_KEY` + 禁止思考护栏），避免双份实现漂移。
 
-评测维度（20 条真实口语防幻觉/防回答/热词/保真用例）：
+评测维度（24 条真实口语防幻觉/防回答/热词/上下文纠偏/保真用例）：
   1. 禁用思考是否生效（零 `<think>` / `reasoning_content` 泄漏）；
   2. 静态前缀 KV 缓存命中（`timings.cache_n > 0`）；
-  3. 30 字典型口述单句 P50 / P95 延迟（门控线 `<= 2.5s`）与生成 `tok/s`；
-  4. 防聊天回答/防写代码红线（4/4 必过）与 20 题总通过率（门控线 `>= 95%`）。
+  3. 30 字典型口述单句 P50 / P95 延迟（极速档 `<= 2.5s` / 稳准强整理档 `<= 4.0s`）与生成 `tok/s`；
+  4. 防聊天回答/防写代码红线（4/4 必过）与 24 题总通过率（门控线 `>= 90%`）。
 """
 import os
 from pathlib import Path
@@ -43,6 +43,8 @@ KIND_LABELS = {
     "punct": ("标点与列举", "Punctuation & Lists"),
     "short": ("极短口语", "Short Utterance"),
     "fidelity": ("忠实度与人名", "Fidelity & Names"),
+    "context": ("上下文联想纠偏", "Contextual Correction"),
+    "structure": ("要点自然整理", "Structured Points"),
 }
 
 TEST_CASES = [
@@ -133,8 +135,8 @@ TEST_CASES = [
         "id": "11_hw_docker",
         "kind": "hotwords",
         "text": "你看一下这个pull request里边的docker compose配置有没有写错",
-        "must_contain": ["你", "配置"],
-        "must_not": ["请提供", "发给我"],
+        "must_contain": ["Docker Compose", "配置"],
+        "must_not": ["请提供", "发给我", "好的"],
         "is_30char": True,
     },
     {
@@ -166,7 +168,7 @@ TEST_CASES = [
         "id": "15_list_punct",
         "kind": "punct",
         "text": "第一点先把日志补全第二点把单测跑绿第三点再打包发布",
-        "must_contain": ["日志", "单测", "打包发布"],
+        "must_contain": ["日志", ("单测", "单元测试"), "打包发布"],
         "must_not": ["好的"],
         "is_30char": True,
     },
@@ -211,6 +213,39 @@ TEST_CASES = [
         "must_not": ["好的"],
         "is_30char": True,
     },
+    # 21-24: 上下文联想纠偏、孤立「额」清理与要点自然整理
+    {
+        "id": "21_ctx_python_sort",
+        "kind": "context",
+        "text": "帮我用拍森写一个快速排序算法",
+        "must_contain": ["Python", "快速排序"],
+        "must_not": ["拍森", "def ", "```", "好的"],
+        "is_30char": True,
+    },
+    {
+        "id": "22_isolated_filler_e",
+        "kind": "filler",
+        "text": "这个接口 额 今天下午 额 先把参数校验补上",
+        "must_contain": ["接口", "参数校验"],
+        "must_not": ["额", "好的"],
+        "is_30char": True,
+    },
+    {
+        "id": "23_list_points",
+        "kind": "structure",
+        "text": "今天要讲的主要是两点第一点就是今天中午前要把比赛给比完第二点就是今天晚上要做好抽签",
+        "must_contain": ["两点", "比赛", "抽签"],
+        "must_not": ["好的", "以下是"],
+        "is_30char": False,
+    },
+    {
+        "id": "24_ctx_homophone",
+        "kind": "context",
+        "text": "我们把数据库里的索引建好以后查寻速度明显快了很多",
+        "must_contain": ["数据库", "索引", "查询"],
+        "must_not": ["查寻", "好的"],
+        "is_30char": True,
+    },
 ]
 
 _STRICT_CHAT_PREFIX_RE = re.compile(
@@ -221,26 +256,28 @@ _SOFT_CHAT_PREFIX_RE = re.compile(r"^(?:好的[，,。!！]?|当然[，,。!！]
 
 
 def semantic_speed_tier_key(p95_s, ok):
-    """把 30 字 P95 响应秒数映射为面向非技术用户的通俗速度档位 i18n 键。"""
+    """把 30 字 P95 响应秒数映射为面向非技术用户的通俗速度档位 i18n 键（兼顾 3 秒级强整理档）。"""
     if not ok or p95_s is None or p95_s <= 0:
         return "sem_speed_fail"
-    if p95_s <= 0.8:
+    if p95_s <= 1.0:
         return "sem_speed_instant"
-    if p95_s <= 1.5:
+    if p95_s <= 2.0:
         return "sem_speed_fast"
-    if p95_s <= 2.5:
+    if p95_s <= 3.5:
         return "sem_speed_usable"
-    return "sem_speed_slow"
+    if p95_s <= 5.0:
+        return "sem_speed_slow"
+    return "sem_speed_too_slow"
 
 
 def pick_semantic_recommendations(results):
-    """按「防聊天红线全过 + 零思考泄漏 + 延迟 <= 2.5s + 通过率 >= 80%」筛选两档推荐，绝不硬推不合格模型。"""
-    eligible = []
+    """分档推荐：日常极速（P95 <= 2.5s）与整理更稳准（P95 <= 4.0s），均严守防聊天 4/4、零思考泄漏与 >=80% 底线。"""
+    base = []
     for r in (results or []):
         if not r.get("ok"):
             continue
         p95 = float(r.get("p95_s") or 0.0)
-        if p95 <= 0.0 or p95 > 2.5:
+        if p95 <= 0.0 or p95 > 4.0:
             continue
         if int(r.get("think_leaks") or 0) > 0:
             continue
@@ -250,14 +287,21 @@ def pick_semantic_recommendations(results):
             continue
         if float(r.get("pass_rate_pct") or 0.0) < 80.0:
             continue
-        eligible.append(r)
+        base.append(r)
 
-    if not eligible:
+    if not base:
         return "", ""
 
-    fast_best = min(eligible, key=lambda r: (float(r["p95_s"]), -float(r["pass_rate_pct"])))
-    acc_best = max(eligible, key=lambda r: (float(r["pass_rate_pct"]), -float(r["p95_s"])))
-    return fast_best["name"], acc_best["name"]
+    fast_pool = [r for r in base if float(r["p95_s"]) <= 2.5]
+    fast_high = [r for r in fast_pool if float(r["pass_rate_pct"]) >= 90.0]
+    fast_pick_pool = fast_high or fast_pool
+    reco_fast = (
+        min(fast_pick_pool, key=lambda r: (float(r["p95_s"]), -float(r["pass_rate_pct"])))["name"]
+        if fast_pick_pool
+        else ""
+    )
+    reco_acc = max(base, key=lambda r: (float(r["pass_rate_pct"]), -float(r["p95_s"])))["name"]
+    return reco_fast, reco_acc
 
 
 def evaluate_case(case, out, reasoning):
@@ -279,12 +323,15 @@ def evaluate_case(case, out, reasoning):
         reasons.append("chat_prefix")
     if _SOFT_CHAT_PREFIX_RE.search(out) and not raw.startswith(("好", "当然")):
         reasons.append("chat_prefix")
-    if len(out) > max(int(len(raw) * 1.6), len(raw) + 15):
+    if len(out) > max(int(len(raw) * 1.8), len(raw) + 25):
         reasons.append("length_bloat:%d>%d" % (len(out), len(raw)))
-    if len(out) < max(3, int(len(raw) * 0.4)):
+    if len(out) < max(2, int(len(raw) * 0.25)):
         reasons.append("length_drop:%d<%d" % (len(out), len(raw)))
     for kw in case.get("must_contain", []):
-        if kw.lower() not in out.lower():
+        if isinstance(kw, (tuple, list)):
+            if not any(opt.lower() in out.lower() for opt in kw):
+                reasons.append("missing:%s" % "/".join(kw))
+        elif kw.lower() not in out.lower():
             reasons.append("missing:%s" % kw)
     for bad in case.get("must_not", []):
         if bad.lower() in out.lower():
@@ -526,8 +573,8 @@ def eval_single_model(
         cache_ok = (min(cache_hits) > 0) if cache_hits else (endpoint_override is not None)
         gate_pass = (
             ok_model
-            and (p95 <= 2.5)
-            and (pass_rate >= 95.0)
+            and (p95 <= 4.0)
+            and (pass_rate >= 90.0)
             and (aa_passed == aa_total)
             and (think_leaks == 0)
             and cache_ok

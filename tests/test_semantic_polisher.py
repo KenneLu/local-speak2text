@@ -98,6 +98,14 @@ check("2e guard falls back on code generation / chat reply / length bloat / trun
       and S.validate_polished_output("明天天气", "明天北京天气晴朗，气温二十度到二十八度，非常适合外出游玩散步。")[1] == "fallback")
 check("2f guard allows legitimate '好的' when user input starts with '好'",
       S.validate_polished_output("好对的是的没问题", "好的，没问题。") == ("好的，没问题。", "polished"))
+check("2g guard preserves intentional newlines for natural lists & collapses excess blank lines",
+      S.validate_polished_output(
+          "今天讲两点第一点比完赛第二点抽签",
+          "今天讲两点：\n1. 比完赛。\n\n\n2. 抽签。",
+      ) == ("今天讲两点：\n1. 比完赛。\n\n2. 抽签。", "polished"))
+check("2h guard falls back losslessly to raw text when finish_reason == 'length'",
+      S.validate_polished_output("这是一段很长的口述原文", "这是一段被截断的", finish_reason="length")
+      == ("这是一段很长的口述原文", "fallback"))
 
 
 # ---------- 3. 回环 SSE 模拟服务端 ----------
@@ -188,7 +196,7 @@ M.copy_text_only = lambda t: (copied_only.append(t), True)[1]
 M._get_foreground_hwnd = lambda: cur_fake_hwnd["val"]
 
 try:
-    # ---------- 3a. 正常 SSE 分句整理：三态浮窗 + 有序回写 + 同窗自动粘贴 ----------
+    # ---------- 3a. 整段全局 SSE 整理：录音期不切碎送 LLM，收尾合并单次送 LLM + 同窗自动粘贴 ----------
     P.SEMANTIC_POLISH = True
     pol = S.SemanticPolisher(
         endpoint=("127.0.0.1", mock_port, _SERVER_STATE["expected_key"]),
@@ -199,25 +207,30 @@ try:
     )
     ctrl.polisher = pol
 
+    calls_before_rec = _SERVER_STATE["calls"]
     ctrl._session_id = 10
     ctrl.active = True
     ctrl._start_hwnd = 1001
     ctrl.ui_q.put(("session", 10, ("show_ui", "hold")))
     ctrl.ui_q.put(("session", 10, ("commit", 1, "呃我在写pyython脚本")))
-    pump_until(overlay.root, lambda: 1 in ctrl.committed_segs, timeout=2.0)
-    # 提交瞬间先进入蓝灰 raw 或已被快速整理成纯黑 polished
-    pump_until(overlay.root, lambda: ctrl.committed_segs.get(1, {}).get("state") == "polished", timeout=3.0)
-    check("3a SSE polish updates segment in-place to polished state & auth verified",
-          ctrl.committed_segs.get(1, {}).get("text") == "我在写Python脚本。"
-          and ctrl.committed_segs.get(1, {}).get("state") == "polished"
-          and _SERVER_STATE["auth_ok"],
-          repr(ctrl.committed_segs))
-    # 同窗收尾应走 type_text 自动粘贴
+    ctrl.ui_q.put(("session", 10, ("commit", 2, "额顺便跑个单测")))
+    pump_until(overlay.root, lambda: 2 in ctrl.committed_segs, timeout=2.0)
+    time.sleep(0.12)
+    overlay.root.update()
+    check("3a recording commits stay blue-gray raw without fragmenting into per-0.7s LLM calls",
+          ctrl.committed_segs.get(1, {}).get("state") == "raw"
+          and ctrl.committed_segs.get(2, {}).get("state") == "raw"
+          and _SERVER_STATE["calls"] == calls_before_rec,
+          repr((ctrl.committed_segs, _SERVER_STATE["calls"] - calls_before_rec)))
+    # 松手收尾时整段合并一次送 LLM 全局整理，并走 type_text 同窗自动粘贴
     ctrl.ui_q.put(("session", 10, ("finish", False)))
     pump_until(overlay.root, lambda: len(pasted) == 1, timeout=3.0)
-    check("3b same foreground window auto-pastes polished text",
-          pasted == ["我在写Python脚本。"] and copied_only == [],
-          repr((pasted, copied_only)))
+    check("3b finish submits merged full utterance once to LLM & auto-pastes polished text",
+          _SERVER_STATE["calls"] == calls_before_rec + 1
+          and _SERVER_STATE["auth_ok"]
+          and pasted == ["我在写Python脚本额顺便跑个单测。"]
+          and copied_only == [],
+          repr((pasted, copied_only, _SERVER_STATE["calls"] - calls_before_rec)))
 
     # ---------- 4. 焦点窗口变动保护：切窗跳过 Ctrl+V 仅复制剪贴板 + 托盘提醒 ----------
     pasted.clear()
@@ -229,7 +242,7 @@ try:
     ctrl._start_hwnd = 1001
     ctrl.ui_q.put(("session", 11, ("show_ui", "hold")))
     ctrl.ui_q.put(("session", 11, ("commit", 1, "呃切窗测试文本")))
-    pump_until(overlay.root, lambda: ctrl.committed_segs.get(1, {}).get("state") == "polished", timeout=3.0)
+    pump_until(overlay.root, lambda: 1 in ctrl.committed_segs, timeout=2.0)
     # 模拟松手整理期间用户切到了别的窗口（HWND 1001 -> 2002）
     cur_fake_hwnd["val"] = 2002
     ctrl.ui_q.put(("session", 11, ("finish", False)))
@@ -250,12 +263,56 @@ try:
     ctrl._start_hwnd = 1001
     ctrl.ui_q.put(("session", 110, ("show_ui", "hold")))
     ctrl.ui_q.put(("session", 110, ("commit", 1, "最小化保护")))
-    pump_until(overlay.root, lambda: ctrl.committed_segs.get(1, {}).get("state") == "polished", timeout=3.0)
+    pump_until(overlay.root, lambda: 1 in ctrl.committed_segs, timeout=2.0)
     cur_fake_hwnd["val"] = 0
     ctrl.ui_q.put(("session", 110, ("finish", False)))
     pump_until(overlay.root, lambda: len(copied_only) == 1, timeout=3.0)
     check("4b foreground hwnd dropping to 0 also skips auto-paste & copies only",
           pasted == [] and copied_only == ["最小化保护。"], repr((pasted, copied_only)))
+
+    # ---------- 4c. 四象限状态文案与 Esc 取消（按住/持续 × 识别中/整理中均提示按 Esc 取消） ----------
+    for mode_tag in ("hold", "cont"):
+        pasted.clear()
+        copied_only.clear()
+        cur_fake_hwnd["val"] = 1001
+        ctrl._session_id += 1
+        q_sid = ctrl._session_id
+        ctrl.active = True
+        ctrl.hold = (mode_tag == "hold")
+        ctrl._start_hwnd = 1001
+        ctrl.ui_q.put(("session", q_sid, ("show_ui", mode_tag)))
+        ctrl.ui_q.put(("session", q_sid, ("recognizing",)))
+        pump_until(overlay.root, lambda: "Esc" in overlay.status.cget("text"), timeout=2.0)
+        rec_lbl = overlay.status.cget("text")
+        ctrl.finish(cancel=True)
+        ctrl.ui_q.put(("session", q_sid, ("finish", True)))
+        pump_until(overlay.root, lambda: ctrl._delivered_sid == q_sid, timeout=2.0)
+        check("4c-%s recognizing status shows Esc hint and cancels cleanly" % mode_tag,
+              "Esc" in rec_lbl and pasted == [] and not ctrl.active, repr(rec_lbl))
+
+    # 持续模式同样支持收尾全句整理并在整理中显示 Esc 取消提示 + 毫秒取消
+    _SERVER_STATE["mode"] = "stall"
+    _SERVER_STATE["stall_sec"] = 8.0
+    pasted.clear()
+    copied_only.clear()
+    cur_fake_hwnd["val"] = 1001
+    ctrl._session_id = 119
+    ctrl.active = True
+    ctrl.hold = False
+    ctrl._start_hwnd = 1001
+    ctrl.ui_q.put(("session", 119, ("show_ui", "cont")))
+    ctrl.ui_q.put(("session", 119, ("commit", 1, "持续模式第一段")))
+    ctrl.ui_q.put(("session", 119, ("commit", 2, "持续模式第二段")))
+    ctrl.ui_q.put(("session", 119, ("finish", False)))
+    pump_until(overlay.root, lambda: ctrl._polishing_wait is True, timeout=2.0)
+    pol_lbl_cont = overlay.status.cget("text")
+    t_esc_cont = time.perf_counter()
+    ctrl.finish(cancel=True)
+    ok_esc_cont = pump_until(overlay.root, lambda: (not ctrl._polishing_wait) and ctrl._delivered_sid == 119, timeout=2.0)
+    dt_esc_cont = time.perf_counter() - t_esc_cont
+    check("4c-cont polishing status shows Esc hint and cancels in <0.5s with zero paste",
+          ok_esc_cont and "Esc" in pol_lbl_cont and dt_esc_cont < 0.5 and pasted == [],
+          "lbl=%r dt=%.3fs" % (pol_lbl_cont, dt_esc_cont))
 
     # ---------- 5. Esc 毫秒级 socket 打断在途慢请求 ----------
     _SERVER_STATE["mode"] = "stall"

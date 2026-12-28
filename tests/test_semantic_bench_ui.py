@@ -101,18 +101,20 @@ check("2c format_ngl_arg maps negative to all and zero to 0",
 bad_rows = [
     {"name": "chatty", "ok": True, "p95_s": 0.4, "pass_rate_pct": 95.0, "anti_answer_passed": 3, "anti_answer_total": 4, "think_leaks": 0},
     {"name": "thinker", "ok": True, "p95_s": 0.4, "pass_rate_pct": 95.0, "anti_answer_passed": 4, "anti_answer_total": 4, "think_leaks": 1},
-    {"name": "slow", "ok": True, "p95_s": 3.2, "pass_rate_pct": 100.0, "anti_answer_passed": 4, "anti_answer_total": 4, "think_leaks": 0},
+    {"name": "too_slow", "ok": True, "p95_s": 4.5, "pass_rate_pct": 100.0, "anti_answer_passed": 4, "anti_answer_total": 4, "think_leaks": 0},
 ]
-check("3a pick_semantic_recommendations refuses ineligible models",
+check("3a pick_semantic_recommendations refuses ineligible models (>4.0s / chatty / thinker)",
       SB.pick_semantic_recommendations(bad_rows) == ("", ""),
       repr(SB.pick_semantic_recommendations(bad_rows)))
 
 good_rows = bad_rows + [
-    {"name": "fast-ok", "ok": True, "p95_s": 0.55, "pass_rate_pct": 90.0, "anti_answer_passed": 4, "anti_answer_total": 4, "think_leaks": 0},
-    {"name": "acc-ok", "ok": True, "p95_s": 1.10, "pass_rate_pct": 95.0, "anti_answer_passed": 4, "anti_answer_total": 4, "think_leaks": 0},
+    {"name": "fast-83", "ok": True, "p95_s": 1.10, "pass_rate_pct": 83.3, "anti_answer_passed": 4, "anti_answer_total": 4, "think_leaks": 0},
+    {"name": "fast-ok", "ok": True, "p95_s": 1.34, "pass_rate_pct": 91.7, "anti_answer_passed": 4, "anti_answer_total": 4, "think_leaks": 0},
+    {"name": "acc-4b", "ok": True, "p95_s": 3.20, "pass_rate_pct": 95.8, "anti_answer_passed": 4, "anti_answer_total": 4, "think_leaks": 0},
 ]
-check("3b pick_semantic_recommendations picks fast and accurate accurately",
-      SB.pick_semantic_recommendations(good_rows) == ("fast-ok", "acc-ok"),
+check("3b pick_semantic_recommendations prefers >=90% for fast (<=2.5s) and splits high-quality (<=4.0s)",
+      SB.pick_semantic_recommendations(good_rows) == ("fast-ok", "acc-4b")
+      and SB.pick_semantic_recommendations([good_rows[-1]]) == ("", "acc-4b"),
       repr(SB.pick_semantic_recommendations(good_rows)))
 
 
@@ -156,6 +158,10 @@ class _FakeSSEHandler(http.server.BaseHTTPRequestHandler):
                 .replace("gitthub", "GitHub")
                 .replace("py installer", "PyInstaller")
                 .replace("sense voice", "SenseVoice")
+                .replace("docker compose", "Docker Compose")
+                .replace("拍森", "Python")
+                .replace("查寻", "查询")
+                .replace("额", "")
             )
         else:
             out = "好的，以下是快速排序代码：```python\ndef qsort(): pass\n```"
@@ -186,7 +192,7 @@ srv_port = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 try:
-    # 3c: 20 题 chunked SSE 全流程 + progress 回调
+    # 3c: 24 题 chunked SSE 全流程 + progress 回调
     _FakeSSEHandler.mode = "good"
     prog_events = []
     res_good = SB.run_semantic_benchmark(
@@ -196,10 +202,12 @@ try:
         on_detail_progress=prog_events.append,
         endpoint_factory=lambda _n, _p: ("127.0.0.1", srv_port, "test-key"),
     )
-    check("3c run_semantic_benchmark completes all 3 ggufs via chunked SSE with 20/20 pass",
+    n_cases = len(SB.TEST_CASES)
+    check("3c run_semantic_benchmark completes all 3 ggufs via chunked SSE with %d/%d pass" % (n_cases, n_cases),
           not res_good.get("error") and len(res_good["results"]) == 3
-          and all(r["passed"] == 20 and r["anti_answer_passed"] == 4 for r in res_good["results"])
-          and len(prog_events) >= 60,
+          and n_cases == 24
+          and all(r["passed"] == n_cases and r["anti_answer_passed"] == 4 for r in res_good["results"])
+          and len(prog_events) >= 3 * n_cases,
           "models=%d events=%d" % (len(res_good["results"]), len(prog_events)))
 
     # 3d: 预响应卡顿取消 < 0.8s
@@ -258,18 +266,19 @@ try:
           len(getattr(overlay, "_app_icon_refs", [])) == 3,
           "refs=%d" % len(getattr(overlay, "_app_icon_refs", [])))
 
-    # 4b: 托盘业务区精简为 4 项且「自动增益」移入偏好区
+    # 4b: 托盘业务区精简为 4 项，偏好区包含「麦克风增益 (0 dB) ▸」子菜单
     tray = object.__new__(M.Tray)
     tray.controller = ctrl
     tray.status_text = "LocalSpeak2Text - 就绪 [sense_voice]"
     menu_off = M.Tray._build_menu(tray)
     top_texts = [str(it.text) for it in menu_off.items if not getattr(it, "separator", False)]
-    check("4b tray top-level uses symmetric ASR/LLM submenus and moves Auto gain to preferences",
+    expected_gain_title = i18n.t("menu_mic_gain_submenu") % "0 dB"
+    check("4b tray top-level uses symmetric ASR/LLM submenus and has Mic gain dB submenu in preferences",
           i18n.t("menu_asr_submenu") in top_texts
           and i18n.t("menu_llm_submenu") in top_texts
           and i18n.t("menu_benchmark") not in top_texts
           and i18n.t("menu_semantic_benchmark") not in top_texts
-          and i18n.t("menu_gain") in top_texts,
+          and expected_gain_title in top_texts,
           repr(top_texts))
 
     # 4b-2: 稳态 5 次托盘签名检查 + 子菜单构建必须零次触发无缓存全树扫描

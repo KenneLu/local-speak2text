@@ -66,10 +66,10 @@ SEMANTIC_SERVER_PATH = ""
 SEMANTIC_MODEL_PATH = ""
 SEMANTIC_THREADS = 8
 SEMANTIC_N_GPU_LAYERS = 0
-SEMANTIC_SEG_TIMEOUT = 4.0
-SEMANTIC_FINISH_TIMEOUT = 3.5
+SEMANTIC_SEG_TIMEOUT = 10.0
+SEMANTIC_FINISH_TIMEOUT = 8.0
 
-# 两级 mtime_ns 模型目录枚举缓存（供托盘「选择模型 ▸」高频签名检查零扫盘）
+# 两级 mtime_ns 模型目录枚举缓存（供托盘「语音模型 ▸」高频签名检查零扫盘）
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE = {}
 
@@ -77,9 +77,14 @@ _MODELS_CACHE = {}
 NATIVE_HOTWORD_MODEL_TYPES = frozenset({"qwen3_asr", "funasr_nano", "zipformer"})
 NON_PUNCT_MODEL_TYPES = frozenset({"fire_red_asr_ctc", "paraformer"})
 
-# 自动音量增益（AGC）：识别前把低音量音频放大到正常水平
-AUTO_GAIN_TARGET_RMS = 0.08   # 目标音量（RMS）
-AUTO_GAIN_MAX = 20.0          # 最大放大倍数（防止把噪声一起抬上天）
+# 麦克风前置 dB 增益（在进入 VAD 与 ASR 前统一放大/衰减 + 0.85 连续软膝限幅防削波）
+MIC_GAIN_DB_OPTIONS = (-10, -5, 0, 5, 10, 15, 20, 25, 30)
+MIC_GAIN_DB = 0
+DEFAULT_FINISH_TAIL_DRAIN_SECONDS = 0.15
+
+# 历史 AGC 常量保留仅作向后兼容，运行时不再在 ASR 前二次 20x 放大
+AUTO_GAIN_TARGET_RMS = 0.08
+AUTO_GAIN_MAX = 20.0
 
 BASE_DIR = str(APP_DIR)
 CONFIG_PATH = str(_USER_CONFIG_PATH)
@@ -324,7 +329,7 @@ def _cfg_str(cfg, key, default, warn):
 
 def load_config(log=None):
     """逐字段解析、边界钳位并记录告警，确保单个非法字段绝不丢弃 model_dir 等有效配置。"""
-    global AUTO_GAIN, SEGMENT_PADDING, VAD_FLOOR, MODEL_DIR, MODEL_NAME, NUM_THREADS_CFG
+    global AUTO_GAIN, MIC_GAIN_DB, SEGMENT_PADDING, VAD_FLOOR, MODEL_DIR, MODEL_NAME, NUM_THREADS_CFG
     global MODEL_DIR_CONFIGURED, MODEL_DIR_SOURCE
     global VAD_ENGINE, VAD_MODEL_PATH, VAD_THRESHOLD, MIN_SILENCE_SECONDS
     global MIN_SPEECH_SECONDS, VAD_ONSET_PADDING_SECONDS, MAX_SEGMENT_SECONDS
@@ -345,7 +350,8 @@ def load_config(log=None):
         except Exception as exc:
             warn(f"failed to read config.json ({exc}); using defaults")
 
-    AUTO_GAIN = _cfg_bool(cfg, "auto_gain", True, warn)
+    AUTO_GAIN = _cfg_bool(cfg, "auto_gain", False, warn)
+    MIC_GAIN_DB = _cfg_int(cfg, "mic_gain_db", 0, -10, 30, warn)
     SEGMENT_PADDING = _cfg_float(cfg, "segment_padding", vad_mod.DEFAULT_SEGMENT_PADDING, 0.0, 1.0, warn)
     VAD_FLOOR = _cfg_float(cfg, "vad_floor", vad_mod.DEFAULT_VAD_FLOOR, 0.0005, 0.2, warn)
     NUM_THREADS_CFG = _cfg_int(cfg, "num_threads", NUM_THREADS, 1, 64, warn)
@@ -374,8 +380,8 @@ def load_config(log=None):
     SEMANTIC_MODEL_PATH = _cfg_str(cfg, "semantic_model_path", "", warn)
     SEMANTIC_THREADS = _cfg_int(cfg, "semantic_threads", min(NUM_THREADS_CFG, 8), 1, 32, warn)
     SEMANTIC_N_GPU_LAYERS = _cfg_int(cfg, "semantic_n_gpu_layers", 0, -1, 999, warn)
-    SEMANTIC_SEG_TIMEOUT = _cfg_float(cfg, "semantic_seg_timeout_seconds", 4.0, 1.0, 15.0, warn)
-    SEMANTIC_FINISH_TIMEOUT = _cfg_float(cfg, "semantic_finish_timeout_seconds", 3.5, 0.5, 15.0, warn)
+    SEMANTIC_SEG_TIMEOUT = _cfg_float(cfg, "semantic_seg_timeout_seconds", 10.0, 1.0, 30.0, warn)
+    SEMANTIC_FINISH_TIMEOUT = _cfg_float(cfg, "semantic_finish_timeout_seconds", 8.0, 1.0, 30.0, warn)
 
     raw_model = cfg.get("model_dir")
     if raw_model is not None and not isinstance(raw_model, str):
@@ -394,6 +400,173 @@ def load_config(log=None):
 def set_auto_gain(enabled):
     global AUTO_GAIN
     AUTO_GAIN = bool(enabled)
+
+
+def set_mic_gain_db(db):
+    global MIC_GAIN_DB
+    try:
+        val = int(round(float(db)))
+    except (TypeError, ValueError):
+        val = 0
+    MIC_GAIN_DB = max(-10, min(30, val))
+    return MIC_GAIN_DB
+
+
+def apply_mic_gain(samples, gain_db=None):
+    """在 VAD 与 ASR 之前应用线性 dB 增益 + 0.85 连续软膝压限（0 dB 零拷贝直通，非有限采样先归零消毒）。"""
+    if samples is None or len(samples) == 0:
+        return samples
+    raw_db = MIC_GAIN_DB if gain_db is None else gain_db
+    try:
+        db = max(-10.0, min(30.0, float(raw_db)))
+    except (TypeError, ValueError):
+        db = 0.0
+    if not db:
+        if isinstance(samples, np.ndarray) and not np.all(np.isfinite(samples)):
+            return np.nan_to_num(samples, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+        return samples
+    arr = np.asarray(samples, dtype=np.float32)
+    if not np.all(np.isfinite(arr)):
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    scale = float(10.0 ** (db / 20.0))
+    boosted = arr * scale
+    abs_b = np.abs(boosted)
+    mask = abs_b > 0.85
+    if np.any(mask):
+        # 0.85 膝点处值与导数双连续（斜率 1.0），渐近上限 0.99，避免硬削波失真
+        over = abs_b[mask] - 0.85
+        shaped = 0.85 + 0.14 * np.tanh(over / 0.14)
+        boosted = boosted.copy()
+        boosted[mask] = np.sign(boosted[mask]) * shaped
+    return boosted.astype(np.float32, copy=False)
+
+
+def recommend_mic_gain_db(frame_stats, options=MIC_GAIN_DB_OPTIONS):
+    """基于零录音标量电平列表 `[(rms, peak), ...]` 计算最匹配的麦克风 dB 增益档位。
+
+    不接触任何原始音频波形：仅用 p20 估底噪、筛出活跃语音帧（至少 6 帧），
+    按活跃语音 p70 RMS 瞄准 0.10（-20 dBFS）并受 p95 峰值 <= 0.85 约束，吸附至最近档位。
+    """
+    opts = tuple(sorted(int(x) for x in options))
+    clean_stats = []
+    for f in (frame_stats or ()):
+        try:
+            r_v, p_v = float(f[0]), float(f[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if math.isfinite(r_v) and math.isfinite(p_v) and r_v >= 0.0 and p_v >= 0.0:
+            clean_stats.append((r_v, p_v))
+    if len(clean_stats) < 6:
+        return {"ok": False, "reason": "too_quiet_or_short", "recommended_db": 0, "active_frames": 0}
+    rmss = np.array([f[0] for f in clean_stats], dtype=np.float64)
+    peaks = np.array([f[1] for f in clean_stats], dtype=np.float64)
+    noise_rms = float(np.percentile(rmss, 20))
+    active_thr = max(noise_rms * 2.2, 0.0008)
+    active_mask = rmss >= active_thr
+    active_cnt = int(np.sum(active_mask))
+    if active_cnt < 6:
+        return {
+            "ok": False,
+            "reason": "too_quiet_or_short",
+            "recommended_db": 0,
+            "active_frames": active_cnt,
+            "noise_rms": round(noise_rms, 5),
+        }
+    speech_rms = float(np.percentile(rmss[active_mask], 70))
+    speech_peak = float(np.percentile(peaks[active_mask], 95))
+    target_gain = 0.10 / max(speech_rms, 1e-5)
+    peak_safe_gain = 0.85 / max(speech_peak, 1e-5)
+    gain = max(1e-4, min(target_gain, peak_safe_gain))
+    raw_db = 20.0 * math.log10(gain)
+    snapped = min(opts, key=lambda d: (abs(d - raw_db), abs(d)))
+    return {
+        "ok": True,
+        "reason": "ok",
+        "recommended_db": int(snapped),
+        "raw_db": round(raw_db, 1),
+        "active_frames": active_cnt,
+        "speech_rms": round(speech_rms, 5),
+        "speech_peak": round(speech_peak, 5),
+    }
+
+
+class MicGainCalibrator:
+    """隐私零录音麦克风电平校准器：回调内仅提取标量 (rms, peak) 立即丢弃 PCM，不缓存波形、不落盘。"""
+
+    def __init__(self, stream_opener=None):
+        self._stream_opener = stream_opener or open_mic_stream
+        self._lock = threading.Lock()
+        self._audio = None
+        self._running = False
+        self._frames = []
+        self._level = 0.0
+
+    def is_running(self):
+        with self._lock:
+            return self._running
+
+    def current_level(self):
+        with self._lock:
+            return float(self._level)
+
+    def _on_audio(self, indata, frames, time_info, status):
+        if indata is None or len(indata) == 0:
+            return
+        ch = np.asarray(indata[:, 0], dtype=np.float32)
+        rms = float(np.sqrt(np.mean(ch * ch))) if ch.size else 0.0
+        peak = float(np.max(np.abs(ch))) if ch.size else 0.0
+        if not (math.isfinite(rms) and math.isfinite(peak)):
+            return
+        # 仅保留 2 个标量浮点数，原始音频块立即离开作用域被回收
+        with self._lock:
+            if not self._running:
+                return
+            self._frames.append((rms, peak))
+            if len(self._frames) > 2000:
+                self._frames = self._frames[-1500:]
+            # 对数映射至 0..1 供实时音量条平滑展示
+            norm = min(1.0, max(0.0, (math.log10(max(rms, 1e-4)) + 4.0) / 3.2))
+            self._level = 0.65 * self._level + 0.35 * norm
+
+    def start(self):
+        self.stop()
+        audio = self._stream_opener(self._on_audio)
+        if audio is None:
+            return False, "mic_open_failed"
+        with self._lock:
+            self._frames = []
+            self._level = 0.0
+            self._audio = audio
+            self._running = True
+        try:
+            audio.start()
+        except Exception as exc:
+            self.stop()
+            return False, str(exc)
+        return True, ""
+
+    def stop(self):
+        with self._lock:
+            audio = self._audio
+            self._audio = None
+            self._running = False
+            self._level = 0.0
+        if audio is not None:
+            try:
+                audio.stop()
+            except Exception:
+                pass
+            try:
+                audio.close()
+            except Exception:
+                pass
+
+    def stop_and_recommend(self):
+        self.stop()
+        with self._lock:
+            stats = list(self._frames)
+            self._frames = []
+        return recommend_mic_gain_db(stats)
 
 
 def perf_log(msg):
@@ -1494,7 +1667,6 @@ class AsrEngine:
         if samples is None or len(samples) == 0:
             return ""
         t0 = time.perf_counter()
-        samples = apply_auto_gain(samples)
         stream = self.recognizer.create_stream()
         stream.accept_waveform(SAMPLE_RATE, np.asarray(samples, dtype=np.float32))
         self.recognizer.decode_stream(stream)
@@ -1551,6 +1723,7 @@ class DictationSession:
         self.last_final_seg = 0       # 最近已定稿的片段号（丢弃过期预览）
 
         self.finishing = False
+        self.finish_drain_until = 0.0
         self.finish_posted = False
         self.finish_sent = False
         self.cancel = False
@@ -1698,24 +1871,43 @@ class Pipeline:
         if self.session is not None:
             self.session.add(samples)
 
-    def finish(self, cancel=False):
-        """结束会话并确保关闭音频流。cancel=True 表示丢弃结果（Esc）。"""
+    def finish(self, cancel=False, tail_drain_s=None):
+        """结束会话并关闭音频流。
+
+        cancel=True 表示丢弃结果（Esc），0ms 立即停麦并唤醒退出；
+        cancel=False 时若存在活跃麦克风流且 `tail_drain_s > 0`，由 `_vad_loop` 做非阻塞尾音排空
+        （保护 WASAPI 硬件缓冲最后 ~100ms 尾音且绝不阻塞动作线程导致 Esc 卡死）。
+        """
         s = self.session
         if s is None:
             self._close_audio()
             return
+        if tail_drain_s is None:
+            tail_drain_s = DEFAULT_FINISH_TAIL_DRAIN_SECONDS
+        with self._audio_lock:
+            has_audio = self.audio is not None
+        need_close_now = False
         need_close_only = False
         with s.lock:
             if cancel:
                 s.cancel = True
                 s.finishing = True
+                s.finish_drain_until = 0.0
                 s.done = True
+                need_close_now = True
             else:
                 if s.finishing:
                     need_close_only = True
+                    need_close_now = (s.finish_drain_until <= 0.0)
                 else:
                     s.finishing = True
-        self._close_audio()
+                    if has_audio and float(tail_drain_s) > 0.0:
+                        s.finish_drain_until = time.monotonic() + float(tail_drain_s)
+                    else:
+                        s.finish_drain_until = 0.0
+                        need_close_now = True
+        if need_close_now:
+            self._close_audio()
         if need_close_only:
             return
         if cancel:
@@ -1729,7 +1921,8 @@ class Pipeline:
 
     def _on_audio(self, indata, frames, time_info, status):
         if self.session is not None:
-            self.session.add(indata[:, 0])
+            gained = apply_mic_gain(indata[:, 0])
+            self.session.add(gained)
 
     def _submit_final_segment(self, s, seg_samples):
         if seg_samples is None or len(seg_samples) == 0:
@@ -1825,29 +2018,39 @@ class Pipeline:
                 self._maybe_schedule_partial(s, vad_sess, now)
 
                 if chunk is None:
-                    # 严格先排空全部已到达采样（杜绝收尾丢 80~150ms 尾音），再 flush VAD
-                    if s.finishing and not s.finish_posted and not s.has_pending():
-                        tail_segs = vad_sess.flush()
-                        for seg_samples in tail_segs:
-                            if s.cancel:
-                                break
-                            self._submit_final_segment(s, seg_samples)
-                        s.active_seg_id = 0
-                        if not s.cancel:
-                            self._drop_stale_partials(s)
-                            with s.lock:
-                                total_finals = s.final_submitted
-                                pending_finals = s.final_submitted > s.final_completed
-                            if total_finals == 0:
-                                # 纯静音或仅含被过滤短噪声：不闪「识别中…」，清预览直接静默收窗
-                                self._emit("clear_live")
-                            elif pending_finals:
-                                self._emit("recognizing")
-                            self._put_recog(9, 0, ("finish",))
-                        s.finish_posted = True
-                        s.done = True
-                        normal_exit = True
-                        break
+                    # 非取消收尾期：先非阻塞等完尾音排空窗（期间 s.cancel 可 0ms 中断），再关麦排空后 flush VAD
+                    if s.finishing and not s.finish_posted:
+                        drain_until = s.finish_drain_until
+                        if drain_until > 0.0:
+                            if time.monotonic() < drain_until:
+                                time.sleep(0.004)
+                                continue
+                            s.finish_drain_until = 0.0
+                            self._close_audio()
+                            # 关麦瞬间可能还有最后一帧刚写入队列，回到主循环先排空
+                            continue
+                        if not s.has_pending():
+                            tail_segs = vad_sess.flush()
+                            for seg_samples in tail_segs:
+                                if s.cancel:
+                                    break
+                                self._submit_final_segment(s, seg_samples)
+                            s.active_seg_id = 0
+                            if not s.cancel:
+                                self._drop_stale_partials(s)
+                                with s.lock:
+                                    total_finals = s.final_submitted
+                                    pending_finals = s.final_submitted > s.final_completed
+                                if total_finals == 0:
+                                    # 纯静音或仅含被过滤短噪声：不闪「识别中…」，清预览直接静默收窗
+                                    self._emit("clear_live")
+                                elif pending_finals:
+                                    self._emit("recognizing")
+                                self._put_recog(9, 0, ("finish",))
+                            s.finish_posted = True
+                            s.done = True
+                            normal_exit = True
+                            break
                     time.sleep(0.004)
             if s.cancel:
                 normal_exit = True

@@ -46,7 +46,7 @@ MAX_VAD_MODEL_BYTES = 64 * 1024 * 1024
 
 DEFAULT_VAD_ENGINE = "silero"
 VALID_VAD_ENGINES = frozenset({"silero", "ten", "rms"})
-DEFAULT_VAD_THRESHOLD = 0.5
+DEFAULT_VAD_THRESHOLD = 0.35
 DEFAULT_MIN_SILENCE_SECONDS = 0.7
 DEFAULT_MIN_SPEECH_SECONDS = 0.18
 DEFAULT_VAD_ONSET_PADDING_SECONDS = 0.3
@@ -599,8 +599,8 @@ class NeuralVadSession(BaseVadSession):
             self._rem = np.empty(0, dtype=np.float32)
             completed.extend(self._step_window(win))
         if self._fed_windows > 0:
-            # 冲刷 Silero/TEN 约 64ms 内部前瞻窗，避免快说单字（好/对/是）立松手时未过确认窗被吞
-            trail_wins = max(1, int(round(0.064 * self._sample_rate / self._window_size)))
+            # 冲刷 Silero/TEN 尾部前瞻窗（160ms = 5 窗），避免句尾轻声字或快说单字立松手时被截断
+            trail_wins = max(1, int(round(0.160 * self._sample_rate / self._window_size)))
             zeros = np.zeros(self._window_size, dtype=np.float32)
             for _ in range(trail_wins):
                 completed.extend(self._step_window(zeros))

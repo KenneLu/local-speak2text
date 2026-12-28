@@ -22,7 +22,7 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 | 左 Ctrl+空格（`lctrl+space`） | 切换持续模式：一直说话一直出字；再按一次结束并键入（不劫持 `Ctrl+Shift+Space` 等其他组合键） |
 | Esc | 取消本次内容（不键入，保留为全局取消键） |
 
-托盘菜单（右键图标）：**使用指引**、**语音模型 ▸**（自动检测级联单选列表、后台无卡顿切换、刷新/选目录/打开目录、**检测语音模型性能**）、**语义整理 ▸**（顶部状态可见的开关、多 `.gguf` 体积列表单选、刷新/选文件/打开目录、**检测语义模型性能**）、**编辑热词表…**、**复制 AI 一键导入模型提示词**（一体化 ASR + 可选 LLM 硬件向导）、**打开日志目录**、**自动增益**、**快捷键设置…**、**开机自启**、**English / 中文**、检查更新/立即更新、退出。
+托盘菜单（右键图标）：**使用指引**、**语音模型 ▸**（自动检测级联单选列表、后台无卡顿切换、刷新/选目录/打开目录、**检测语音模型性能**）、**语义整理 ▸**（顶部状态可见的开关、多 `.gguf` 体积列表单选、刷新/选文件/打开目录、**检测语义模型性能**）、**编辑热词表…**、**复制 AI 一键导入模型提示词**（一体化 ASR + 多档 LLM 硬件向导）、**打开日志目录**、**麦克风增益 (0 dB) ▸**（隐私零录音自动校准向导 + `-10 dB` 到 `+30 dB` 共 9 档前置增益）、**快捷键设置…**、**开机自启**、**English / 中文**、检查更新/立即更新、退出。
 
 ## 模型
 
@@ -38,7 +38,7 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 | `encoder*.onnx` + `decoder*.onnx` + `tokens.txt` | FireRedASR2-AED | 无 | 否 |
 | `encoder_adaptor*.onnx` + `llm*.onnx` + `embedding*.onnx` + tokenizer 目录 | Fun-ASR-Nano | 标点 + ITN | 是 |
 
-现成的 int8 包：[sherpa-onnx ASR 发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) 与 [标点模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models)。更推荐直接点托盘里的**复制 AI 一键导入模型提示词**交给 AI 助手——提示词强制要求先摸底本机 CPU/内存/显卡与目录、先分析架构路线（纯 ASR / 纯 CPU 0.8B 整理 / 独显或高配 1.7B～4B 纠偏）并列出 1～3 个主流方案与估算性能、**暂停等你确认**后再下载，导入完成后自动做一遍隔离自测汇报。
+现成的 int8 包：[sherpa-onnx ASR 发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) 与 [标点模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/punctuation-models)。更推荐直接点托盘里的**复制 AI 一键导入模型提示词**交给 AI 助手——提示词强制要求先摸底本机 CPU/内存/显卡与目录、先分析架构路线（纯 ASR / 纯 CPU 快·均衡·高质多档 LLM / 独显加速）并列出 1～3 个主流方案与估算性能、**暂停等你确认**后再下载，导入完成后自动做一遍隔离自测汇报。
 
 托盘 **语音模型 ▸ 检测语音模型性能** 采用内置 6 类版本化离线标准测试集（调用 Windows `System.Speech` 程序化生成并做版本差分缓存，总计约 50.6 秒，零外网、零新增依赖），支持进度条与动态预计剩余时间（关闭进度窗即协作中止后台线程；点「后台运行」切至后台并在完成后自动弹窗），输出通俗速度档位（含 RTF）、中英混读参考匹配度、独立标点完整度、主从逐条红字差异对比、两档推荐与一键切换按钮。
 
@@ -58,20 +58,23 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 
 ## 离线语义整理（可选）
 
-在托盘右键展开 **语义整理 ▸**，即可启用并管理仅监听本地回环（`127.0.0.1`）的托管 `llama-server` 子进程，在不上传任何数据的前提下自动删口癖（呃/嗯/那个）、补全顺滑标点并统一消费 `hotwords.txt` 对**所有** ASR 模型（包括 `SenseVoice`、`FireRedASR2-CTC`）做纠偏：
+在托盘右键展开 **语义整理 ▸**，即可启用并管理仅监听本地回环（`127.0.0.1`）的托管 `llama-server` 子进程，在不上传任何数据的前提下自动删口癖（呃/额/嗯/那个）、结合整段上下文做谐音纠偏与自然列点，并统一消费 `hotwords.txt` 对**所有** ASR 模型（包括 `SenseVoice`、`FireRedASR2-CTC`）生效：
 
-1. 推荐直接点击托盘 **复制 AI 一键导入模型提示词**（AI 会先摸底 CPU/内存/显卡，分析推荐纯 ASR、纯 CPU 0.8B 整理还是独显/高配 1.7B～4B 纠偏并等你确认后再下载）——或手动将 Windows x64 CPU/CUDA/Vulkan 版 `llama-server.exe` 及压缩包内**全部配套 DLL**（取自 [ggml-org/llama.cpp 发布页](https://github.com/ggml-org/llama.cpp/releases)）与 1～2 个轻量 `Q4_K_M` `.gguf` 模型（纯 CPU 推荐从 [Hugging Face](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF) 或 ModelScope 下载 `Qwen3.5-0.8B-Q4_K_M.gguf`）放进程序同级的 `llm-modules\` 目录；
-2. 在 **语义整理 ▸** 子菜单中可开关启用、单选切换多个 `.gguf` 模型（标注体积，开启态下自动后台热重启），或点击 **检测语义模型性能** 对本地所有 `.gguf` 运行内置 20 题口语防幻觉/防回答评测（支持进度/ETA/取消/后台运行、未通过用例置顶红字对比与一键选用）。开启后浮窗呈三态：实时预览浅灰（`#8A9199`）→ 定稿待整理蓝灰（`#4A6572`）→ 整理定型纯黑（`#1F1F1F`）；修改保存 `hotwords.txt` 后下次听写自动热加载生效，无需重启；
-3. 安全护栏与 GPU 加速：子进程绑定 Win32 Job Object（主进程异常退出由内核原子回收零孤儿），仅经环境变量 `LLAMA_API_KEY` 传递随机鉴权令牌，支持通过 `config.json` 的 `semantic_n_gpu_layers` 启用 GPU 卸载（默认 `0` 纯 CPU，`-1` 全层卸载且异常自动回落纯 CPU），具备四重防思考与输出守卫（超时/异常/降级 100% 无损回退 ASR 原文），按 `Esc` 毫秒级打断在途 SSE 连接，并在粘贴前核对 `GetForegroundWindow()`——若整理期间切换了前台窗口，自动改走仅复制剪贴板并弹气泡提醒，杜绝误贴到聊天框或终端。
+1. 推荐直接点击托盘 **复制 AI 一键导入模型提示词**（AI 会先摸底 CPU/内存/显卡，分析推荐纯 ASR 还是快/均衡/高质多档 LLM 路线并等你确认后再下载）——或手动将 Windows x64 CPU/CUDA/Vulkan 版 `llama-server.exe` 及压缩包内**全部配套 DLL**（取自 [ggml-org/llama.cpp 发布页](https://github.com/ggml-org/llama.cpp/releases)）与 1～3 个 `Q4_K_M` `.gguf` 模型（纯 CPU 均衡推荐 `Qwen3.5-2B-Q4_K_M.gguf`，极速可选 `0.8B`，追求更高书面质量或独显可选 `4B`，可从 ModelScope 或 Hugging Face 获取）放进程序同级的 `llm-modules\` 目录；
+2. 在 **语义整理 ▸** 子菜单中可开关启用、单选切换多个 `.gguf` 模型（标注体积，开启态下自动后台热重启），或点击 **检测语义模型性能** 对本地所有 `.gguf` 运行内置 24 题口语综合评测（支持进度/ETA/取消/后台运行、未通过用例置顶红字对比与一键选用）。录音期间实时预览呈浅灰（`#8A9199`）、已识别原文呈蓝灰（`#4A6572`）；松手或结束时整段合并一次送 LLM 做自然全局整理（转纯黑 `#1F1F1F`），彻底避免按 0.7 秒切碎导致的孤立口癖残留与前后文不联想；修改保存 `hotwords.txt` 后下次听写自动热加载生效，无需重启；
+3. 安全护栏与 GPU 加速：子进程绑定 Win32 Job Object（主进程异常退出由内核原子回收零孤儿），仅经环境变量 `LLAMA_API_KEY` 传递随机鉴权令牌，支持通过 `config.json` 的 `semantic_n_gpu_layers` 启用 GPU 卸载（默认 `0` 纯 CPU，`-1` 全层卸载且异常自动回落纯 CPU），具备四重防思考与输出守卫（超时、`length` 截断或异常降级 100% 无损回退 ASR 原文），按 `Esc` 毫秒级打断在途 SSE 连接（识别中与整理中左上角均显示「按 Esc 取消」），并在粘贴前核对 `GetForegroundWindow()`——若整理期间切换了前台窗口，自动改走仅复制剪贴板并弹气泡提醒，杜绝误贴到聊天框或终端。
 
-开发机纯 CPU 实测（Intel Core i7-10700，8 线程，20 条口语防幻觉/防回答测试集，静态前缀 KV 缓存全命中）：
+开发机纯 CPU 实测（Intel Core i7-10700，8 线程，`-c 4096`，24 条口语综合防幻觉与上下文纠偏测试集，静态前缀 KV 缓存全命中）：
 
-| 本地小模型（`Q4_K_M`） | 体积 | 冷启动 | 30 字 P50 / P95 | 吞吐 | `cache_n` | 20 题自动检验\* | 实测评价 |
-|---|---|---|---|---|---|---|---|
-| **Qwen3.5-0.8B-Q4_K_M** | 507.8 MB | 1.14s | **0.46s / 0.57s** | **46.4 tok/s** | 311 | **19/20（95.0%）** | 日常首选：体量减半、速度近翻倍，4/4 防回答/防写代码全过 |
-| Qwen3-1.7B-Q4_K_M | 1223.0 MB | 1.34s | 0.85s / 1.10s | 25.0 tok/s | 324 | 18/20（90.0%） | 标点与 `PyInstaller` 干净，但 1 处口语自纠（周三→周四）出现改偏 |
+| 本地模型（`Q4_K_M`） | 体积 | 冷启动 | 30 字 P50 / P95 | 吞吐 | `cache_n` | 防聊天 | 24 题通过\* | 定位与实测评价 |
+|---|---|---|---|---|---|---|---|---|
+| **Qwen3.5-0.8B-Q4_K_M** | 507.8 MB | 1.13s | **0.46s / 0.68s** | **43.5 tok/s** | 355 | 2/4 | 18/24（75.0%） | **极速轻量档（<1s）**：去口癖与谐音纠偏极快，超小参数偶有省词 |
+| Qwen3-1.7B-Q4_K_M | 1223.0 MB | 1.32s | 0.87s / 1.10s | 24.5 tok/s | 375 | 4/4 | 20/24（83.3%） | 对照基线：自纠与谐音纠偏偏弱 |
+| **Qwen3.5-2B-Q4_K_M** | 1221.5 MB | 1.48s | **0.94s / 1.34s** | 21.6 tok/s | 355 | **4/4** | **22/24（91.7%）** | **均衡主力档（默认首选）**：门控 PASS，~1s 体验、自然列点与谐音纠偏兼优 |
+| Qwen2.5-3B-Instruct-Q4_K_M | 2007.4 MB | 1.93s | 1.45s / 1.97s | 14.6 tok/s | 375 | 3/4 | 21/24（87.5%） | 对照基线：体量与耗时高于 2B 而通过率反低 |
+| **Qwen3.5-4B-Q4_K_M** | 2614.0 MB | 2.49s | 2.12s / 3.31s | 9.9 tok/s | 355 | **4/4** | **23/24（95.8%）** | **高质强整理档（~2～3.5s）**：门控 PASS，忠实度与书面化最高（独显 <0.5s） |
 
-\* 10 亿参数以下量化模型速度极快且能稳守防回答/防写代码红线，受限于超小参数偶发轻微措辞微改（如个别主语或叠字）或复合热词纠偏不全；凡触发思考泄漏、大幅扩写/截断或超时均自动无损回退 ASR 原文。
+\* 五款模型均全程离线零 `<think>` 泄漏；凡触发思考泄漏、大幅扩写/截断、`length` 截断或收尾超时（默认 `8.0s`，随时按 `Esc` 毫秒取消）均自动无损回退 ASR 原文。
 
 ## 配置与数据
 
@@ -85,7 +88,7 @@ logs\          滚动运行日志与识别耗时指标（默认不记录口述�
 logs\crash\    崩溃日志（每次独立文件，保留最近 10 份；不可写时兜底至 %TEMP%\local-speak2text\crash\）
 ```
 
-常用配置：`language`（界面语言 `zh` / `en` / `auto`）、`asr_language`（识别语言提示 `auto` / `zh` / `en` / `yue` / `ja` / `ko`）、`vad_engine`（断句后端，默认内置神经 VAD `silero`，预留 `ten` 与 `rms` 兜底）、`min_silence_seconds`（停顿断句秒数，默认 `0.7`）、`vad_onset_padding_seconds`（首段起音回填秒数，默认 `0.3`）、`semantic_polish`（离线语义整理开关，默认 `false`）、`semantic_model_path` / `semantic_n_gpu_layers`（GPU 层数卸载，默认 `0` 纯 CPU，`-1` 全层卸载并失败自动回落纯 CPU）/ `semantic_threads` / `semantic_seg_timeout_seconds` / `semantic_finish_timeout_seconds`、`update_repo`（`用户名/仓库名`，填了才启用更新检查）、`num_threads`（ONNX 线程数——实测 16 线程 CPU 上 8 最快）、`model_dir`、`hotkey_hold`（默认 `rctrl`）、`hotkey_toggle`（默认 `lctrl+space`）、`hold_tap_ms`（按住轻碰防误触延迟，默认 `150` 毫秒，`0～500`，`0` 为关闭）、`hold_release_debounce_ms`（松手瞬断续录宽限，默认 `200` 毫秒，`0～500`，`0` 为关闭）。测试/便携模式可用环境变量 `LOCAL_SPEAK2TEXT_CONFIG` 指定配置文件；`LOCAL_SPEAK2TEXT_DATA_DIR` 重定向整个数据根（测试/CI 必须用它，绝不能与常驻托盘实例共享任何落盘文件）。
+常用配置：`language`（界面语言 `zh` / `en` / `auto`）、`asr_language`（识别语言提示 `auto` / `zh` / `en` / `yue` / `ja` / `ko`）、`mic_gain_db`（前置麦克风 dB 增益 `-10～+30` dB，步进 5 dB，带 `0.85` 连续软膝限幅，默认 `0`；亦可通过托盘「麦克风增益 ▸ 自动校准麦克风增益…」零录音自动匹配）、`vad_engine`（断句后端，默认内置神经 VAD `silero`，预留 `ten` 与 `rms` 兜底）、`vad_threshold`（Silero 语音激活阈值，默认 `0.35`）、`min_silence_seconds`（停顿断句秒数，默认 `0.7`）、`vad_onset_padding_seconds`（首段起音回填秒数，默认 `0.3`）、`semantic_polish`（离线语义整理开关，默认 `false`）、`semantic_model_path` / `semantic_n_gpu_layers`（GPU 层数卸载，默认 `0` 纯 CPU，`-1` 全层卸载并失败自动回落纯 CPU）/ `semantic_threads` / `semantic_seg_timeout_seconds`（默认 `10.0`）/ `semantic_finish_timeout_seconds`（默认 `8.0`）、`update_repo`（`用户名/仓库名`，填了才启用更新检查）、`num_threads`（ONNX 线程数——实测 16 线程 CPU 上 8 最快）、`model_dir`、`hotkey_hold`（默认 `rctrl`）、`hotkey_toggle`（默认 `lctrl+space`）、`hold_tap_ms`（按住轻碰防误触延迟，默认 `150` 毫秒，`0～500`，`0` 为关闭）、`hold_release_debounce_ms`（松手瞬断续录宽限，默认 `200` 毫秒，`0～500`，`0` 为关闭）。测试/便携模式可用环境变量 `LOCAL_SPEAK2TEXT_CONFIG` 指定配置文件；`LOCAL_SPEAK2TEXT_DATA_DIR` 重定向整个数据根（测试/CI 必须用它，绝不能与常驻托盘实例共享任何落盘文件）。
 
 ## 更新
 
