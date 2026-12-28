@@ -39,7 +39,7 @@ MAX_NEW_TOKENS = 384          # 单片段最多生成的 token 数（约 40 秒�
 # VAD 与实时预览参数（配置缺省时的出厂默认值）
 FRAME_SECONDS = 0.02          # RMS 兜底每帧 20ms
 START_DEBOUNCE = 0.15         # RMS 兜底连续有声去抖时长
-SILENCE_END = 0.70            # 静音多久断句（与 MIN_SILENCE_SECONDS 同步）
+SILENCE_END = 0.95            # 静音多久断句（与 MIN_SILENCE_SECONDS 同步）
 MAX_SEGMENT_SECONDS = 30.0    # 单片段硬上限（秒）
 MIN_SEGMENT = 0.30            # RMS 兜底短于该时长的片段丢弃
 FIRST_PARTIAL_INTERVAL = 0.7  # 首拍实时预览间隔（秒，缩短起口盲窗）
@@ -1437,6 +1437,209 @@ def transcribe_clip_realistic(engine, samples, use_vad=True, cancel_event=None):
     return join_segments(parts)
 
 
+def _punct_extra_fp(model_dir, model_type):
+    """对依赖兄弟目录 CT-Transformer 标点的模型附带标点权重指纹，标点模型增删变更时自动失效缓存。"""
+    if model_type not in NON_PUNCT_MODEL_TYPES:
+        return ""
+    p_mdl = _find_punctuation_model(model_dir)
+    if not p_mdl:
+        return "nopunct"
+    import bench_cache as _bc
+    return _bc.file_fingerprint(p_mdl)
+
+
+def decode_voice_clips_cached(
+    asr_models,
+    cases,
+    cache_path=None,
+    use_cache=True,
+    force_retest=False,
+    cancel_event=None,
+    on_model_load=None,
+    on_clip_step=None,
+    asr_engine_factory=None,
+):
+    """Tab 2（组合评测）与 Tab 3（语音单测）共用的唯一真声解码与缓存通道。
+
+    契约：
+      - 命中全部指纹校验的已解码 clip 0ms 直接复用，全部命中时零次加载 `AsrEngine`；
+      - 存在缺失或过期 clip 时仅加载该模型 1 次、走真实听写同款 Silero VAD 补解缺失项并增量回写；
+      - 任何被 `cancel_event` 打断或抛异常的模型/条目绝不写入缓存。
+    返回 `(cancelled: bool, model_outputs: list[(name, path, mtype, ok, err, load_s, per_case_list)])`。
+    """
+    import bench_cache as _bc
+
+    def _cancelled():
+        return cancel_event is not None and cancel_event.is_set()
+
+    if _cancelled():
+        return True, []
+    if not asr_models or not cases:
+        return False, []
+
+    asr_lang = str(ASR_LANGUAGE or "zh")
+    num_threads = int(NUM_THREADS_CFG or NUM_THREADS)
+    hw_sig = _bc.hotwords_fingerprint(load_hotwords())
+    vad_sig = _bc.vad_settings_fingerprint(current_vad_settings())
+
+    valid_map = {}
+    if use_cache and not force_retest:
+        try:
+            valid_map = _bc.get_valid_voice_decode_map(
+                asr_models,
+                cases,
+                asr_language=asr_lang,
+                num_threads=num_threads,
+                vad_sig=vad_sig,
+                hotwords_sig=hw_sig,
+                cache_path=cache_path,
+                extra_fp_fn=_punct_extra_fp,
+            )
+        except Exception:
+            valid_map = {}
+
+    total_models = len(asr_models)
+    total_cases = len(cases)
+    outputs = []
+
+    for m_idx, (a_name, a_path, a_type) in enumerate(asr_models, 1):
+        if _cancelled():
+            return True, outputs
+        ment = valid_map.get(a_name) if isinstance(valid_map.get(a_name), dict) else None
+        cached_clips = dict(ment.get("clips") or {}) if ment else {}
+        missing = [c for c in cases if c["id"] not in cached_clips]
+
+        # 全部 clip 均命中有效缓存：0ms 零加载直接复用
+        if not missing:
+            if on_model_load is not None:
+                on_model_load(m_idx, total_models, a_name, a_path, a_type, True)
+            per_case = []
+            for c_idx, clip in enumerate(cases, 1):
+                if _cancelled():
+                    return True, outputs
+                if on_clip_step is not None:
+                    on_clip_step(m_idx, total_models, a_name, c_idx, total_cases, clip, True)
+                rec = cached_clips[clip["id"]]
+                title = clip.get("title") or clip.get("label_zh") or clip["id"]
+                asr_s = round(float(rec.get("asr_s") or 0.0), 3)
+                dur = round(float(clip.get("dur") or rec.get("dur") or 0.0), 2)
+                per_case.append({
+                    "id": clip["id"],
+                    "title": title,
+                    "scope": clip.get("scope", "both"),
+                    "wav_path": clip.get("wav_path", ""),
+                    "dur": dur,
+                    "expected": clip.get("expected_text") or clip.get("ref_text") or "",
+                    "raw_asr": rec.get("raw_asr", ""),
+                    "final_text": rec.get("raw_asr", ""),
+                    "asr_s": asr_s,
+                    "rtf": round(asr_s / dur, 3) if dur > 0 else float(rec.get("rtf") or 0.0),
+                    "llm_s": 0.0,
+                    "total_s": asr_s,
+                    "polish_status": "plain",
+                    "from_cache": True,
+                })
+            outputs.append((a_name, a_path, a_type, True, "", float(ment.get("load_s") or 0.0), per_case))
+            continue
+
+        if on_model_load is not None:
+            on_model_load(m_idx, total_models, a_name, a_path, a_type, False)
+        eng = None
+        per_case = []
+        fresh_to_cache = {}
+        a_ok = True
+        a_err = ""
+        t_load = time.perf_counter()
+        load_s = 0.0
+        try:
+            eng = asr_engine_factory(a_path) if asr_engine_factory is not None else AsrEngine(model_dir=a_path)
+            load_s = round(time.perf_counter() - t_load, 1)
+            if _cancelled():
+                return True, outputs
+            warm_arr = missing[0]["samples"]
+            eng.recognize(warm_arr[: min(len(warm_arr), SAMPLE_RATE * 2)])
+            if _cancelled():
+                return True, outputs
+
+            for c_idx, clip in enumerate(cases, 1):
+                if _cancelled():
+                    return True, outputs
+                cid = clip["id"]
+                title = clip.get("title") or clip.get("label_zh") or cid
+                dur = round(float(clip.get("dur") or 0.0), 2)
+                if cid in cached_clips:
+                    if on_clip_step is not None:
+                        on_clip_step(m_idx, total_models, a_name, c_idx, total_cases, clip, True)
+                    rec = cached_clips[cid]
+                    raw_txt = rec.get("raw_asr", "")
+                    asr_s = round(float(rec.get("asr_s") or 0.0), 3)
+                    rtf = round(asr_s / dur, 3) if dur > 0 else float(rec.get("rtf") or 0.0)
+                    from_c = True
+                else:
+                    if on_clip_step is not None:
+                        on_clip_step(m_idx, total_models, a_name, c_idx, total_cases, clip, False)
+                    tc0 = time.perf_counter()
+                    raw_txt = transcribe_clip_realistic(
+                        eng, clip["samples"], use_vad=True, cancel_event=cancel_event
+                    )
+                    asr_s = round(time.perf_counter() - tc0, 3)
+                    if _cancelled():
+                        return True, outputs
+                    rtf = round(asr_s / dur, 3) if dur > 0 else 0.0
+                    from_c = False
+                    wfp = _bc.file_fingerprint(clip.get("wav_path", ""))
+                    if wfp:
+                        fresh_to_cache[cid] = {
+                            "wav_fp": wfp,
+                            "dur": dur,
+                            "raw_asr": raw_txt,
+                            "asr_s": asr_s,
+                            "rtf": rtf,
+                        }
+                per_case.append({
+                    "id": cid,
+                    "title": title,
+                    "scope": clip.get("scope", "both"),
+                    "wav_path": clip.get("wav_path", ""),
+                    "dur": dur,
+                    "expected": clip.get("expected_text") or clip.get("ref_text") or "",
+                    "raw_asr": raw_txt,
+                    "final_text": raw_txt,
+                    "asr_s": asr_s,
+                    "rtf": rtf,
+                    "llm_s": 0.0,
+                    "total_s": asr_s,
+                    "polish_status": "plain",
+                    "from_cache": from_c,
+                })
+        except Exception as exc:
+            perf_log("decode_voice_clips_cached model %s failed: %s" % (a_name, exc))
+            a_ok = False
+            a_err = str(exc)
+            load_s = round(time.perf_counter() - t_load, 1)
+        finally:
+            eng = None
+            gc.collect()
+
+        if a_ok and (not _cancelled()) and use_cache and fresh_to_cache:
+            try:
+                _bc.update_asr_voice_decodes(
+                    {a_name: {"path": a_path, "type": a_type, "load_s": load_s, "clips": fresh_to_cache}},
+                    asr_language=asr_lang,
+                    num_threads=num_threads,
+                    vad_sig=vad_sig,
+                    hotwords_sig=hw_sig,
+                    cache_path=cache_path,
+                    extra_fp_fn=_punct_extra_fp,
+                )
+            except Exception as exc:
+                perf_log("persist asr_voice_decodes failed: %s" % exc)
+
+        outputs.append((a_name, a_path, a_type, a_ok, a_err, load_s, per_case))
+
+    return False, outputs
+
+
 def run_benchmark(
     models_dir,
     progress=lambda kind, name: None,
@@ -1449,6 +1652,9 @@ def run_benchmark(
     mode="all",
     cached_builtin_map=None,
     custom_cases=None,
+    cache_path=None,
+    use_voice_cache=False,
+    force_voice_retest=False,
 ):
     """实战准确度优先的性能检测核心（无 UI）：支持分模式（内置/仅真声/全部）、缓存复用、真实 VAD 断句与协作取消。
 
@@ -1603,12 +1809,173 @@ def run_benchmark(
     all_audio_sec = sum(c["dur"] for c in case_clips)
 
     cached_map = cached_builtin_map if isinstance(cached_builtin_map, dict) else {}
+    voice_decode_map = {}
+    if use_voice_cache and custom_clips and not force_voice_retest:
+        try:
+            import bench_cache as _bc
+            voice_decode_map = _bc.get_valid_voice_decode_map(
+                models,
+                custom_clips,
+                asr_language=str(ASR_LANGUAGE or "zh"),
+                num_threads=int(NUM_THREADS_CFG or NUM_THREADS),
+                vad_sig=_bc.vad_settings_fingerprint(current_vad_settings()),
+                hotwords_sig=_bc.hotwords_fingerprint(load_hotwords()),
+                cache_path=cache_path,
+                extra_fp_fn=_punct_extra_fp,
+            )
+        except Exception:
+            voice_decode_map = {}
+
+    # custom_only 模式直走与 Tab 2 组合评测完全同源的 decode_voice_clips_cached 单通道
+    if mode == "custom_only" and has_accuracy:
+        est_c_per_model = [
+            0.1 if (
+                use_voice_cache
+                and not force_voice_retest
+                and _n in voice_decode_map
+                and all(c["id"] in voice_decode_map[_n]["clips"] for c in custom_clips)
+            ) else bench_mod.estimate_model_seconds(mt, all_audio_sec)
+            for _n, _d, mt in models
+        ]
+        est_c_total = max(1.0, sum(est_c_per_model))
+
+        def _on_c_load(m_idx, m_tot, m_name, _p, m_type, from_c):
+            done_w = sum(est_c_per_model[: m_idx - 1])
+            rem_w = sum(est_c_per_model[m_idx - 1 :])
+            if not from_c:
+                progress("load", m_name)
+            _emit_detail({
+                "phase": "load", "model_idx": m_idx, "model_total": m_tot,
+                "model_name": m_name, "model_type": m_type,
+                "case_idx": 0, "case_total": len(custom_clips), "case_label": "",
+                "fraction": min(0.98, done_w / est_c_total),
+                "elapsed_s": time.perf_counter() - t_bench0,
+                "eta_s": max(0.5, rem_w),
+            })
+
+        def _on_c_step(m_idx, m_tot, m_name, c_idx, c_tot, clip, from_c):
+            done_w = sum(est_c_per_model[: m_idx - 1])
+            cur_w = est_c_per_model[m_idx - 1]
+            rem_future = sum(est_c_per_model[m_idx:])
+            lbl_zh = ("复用真声解码 · " + clip["label_zh"]) if from_c else clip["label_zh"]
+            lbl_en = ("Cached ASR · " + clip["label_en"]) if from_c else clip["label_en"]
+            _emit_detail({
+                "phase": "case", "model_idx": m_idx, "model_total": m_tot,
+                "model_name": m_name, "model_type": "",
+                "case_idx": c_idx, "case_total": c_tot,
+                "case_label": lbl_zh, "case_label_zh": lbl_zh, "case_label_en": lbl_en,
+                "fraction": min(0.98, (done_w + cur_w * ((c_idx - 0.5) / max(c_tot, 1))) / est_c_total),
+                "elapsed_s": time.perf_counter() - t_bench0,
+                "eta_s": max(0.2, cur_w * (1.0 - c_idx / max(c_tot, 1)) + rem_future),
+            })
+
+        cancelled_c, decoded_models = decode_voice_clips_cached(
+            models,
+            custom_clips,
+            cache_path=cache_path,
+            use_cache=use_voice_cache,
+            force_retest=force_voice_retest,
+            cancel_event=cancel_event,
+            on_model_load=_on_c_load,
+            on_clip_step=_on_c_step,
+        )
+        if cancelled_c:
+            return {"cancelled": True, "results": []}
+
+        results = []
+        for name, d, mtype, a_ok, a_err, load_s, per_case in decoded_models:
+            if not a_ok:
+                results.append({
+                    "name": name, "path": d, "type": mtype, "load_s": load_s,
+                    "rtf_short": 0.0, "rtf_long": 0.0, "est_wait_10s": 0.0,
+                    "speed_tier": "bench_speed_fail", "accuracy_pct": 0.0,
+                    "field_accuracy_pct": None, "custom_accuracy_pct": 0.0,
+                    "custom_count": custom_count, "punct_pct": 0.0, "chars": 0,
+                    "ok": False, "from_cache": False, "error": a_err, "cases": [],
+                })
+                continue
+            tot_asr_s = 0.0
+            tot_dur = 0.0
+            tot_chars = 0
+            tot_hyp_toks = 0
+            tot_denom = 0
+            tot_edit = 0
+            p_scores = []
+            c_details = []
+            all_cached = bool(per_case) and all(x.get("from_cache") for x in per_case)
+            for rec in per_case:
+                hyp = rec["raw_asr"]
+                ref = rec["expected"]
+                dur = float(rec.get("dur") or 0.0)
+                dt = float(rec.get("asr_s") or 0.0)
+                tot_asr_s += dt
+                tot_dur += dur
+                tot_chars += len(hyp)
+                sc = bench_mod.score_transcript(ref, hyp)
+                denom = max(sc["ref_tokens"], sc["hyp_tokens"], 1)
+                tot_hyp_toks += sc["hyp_tokens"]
+                tot_denom += denom
+                tot_edit += sc["edit_distance"]
+                p_scores.append(sc["punct_pct"])
+                c_details.append({
+                    "id": rec["id"], "category": "custom_voice",
+                    "is_field": False, "is_custom": True,
+                    "label_zh": rec["title"], "label_en": rec["title"],
+                    "wav_path": rec.get("wav_path", ""),
+                    "dur": round(dur, 2),
+                    "rtf": round(dt / dur, 3) if dur > 0 else 0.0,
+                    "ref": ref, "hyp": hyp,
+                    "accuracy_pct": sc["accuracy_pct"], "punct_pct": sc["punct_pct"],
+                })
+            custom_acc = round(max(0.0, (1.0 - tot_edit / max(tot_denom, 1)) * 100.0), 1)
+            punct_pct = round(sum(p_scores) / max(len(p_scores), 1), 1) if p_scores else None
+            rtf_v = round(tot_asr_s / tot_dur, 3) if tot_dur > 0 else 0.0
+            ok = (tot_chars > 0) and (tot_hyp_toks > 0) and (custom_acc >= 20.0)
+            results.append({
+                "name": name, "path": d, "type": mtype, "load_s": round(load_s, 1),
+                "rtf_short": rtf_v, "rtf_long": rtf_v, "est_wait_10s": round(10.0 * rtf_v, 1),
+                "speed_tier": bench_mod.speed_tier_key(rtf_v, ok),
+                "accuracy_pct": custom_acc, "field_accuracy_pct": None,
+                "custom_accuracy_pct": custom_acc, "custom_count": custom_count,
+                "punct_pct": punct_pct, "chars": len(c_details[0]["hyp"]) if c_details else 0,
+                "ok": ok, "from_cache": all_cached, "cases": c_details,
+            })
+        results.sort(
+            key=lambda r: (
+                0 if r.get("ok") else 1,
+                -(float(r["custom_accuracy_pct"]) if r.get("custom_accuracy_pct") is not None else -1.0),
+                float(r.get("rtf_long", 99.0)),
+            )
+        )
+        recos = bench_mod.pick_recommendations(results)
+        _emit_detail({
+            "phase": "done", "model_idx": total_models, "model_total": total_models,
+            "model_name": "", "model_type": "", "case_idx": total_cases, "case_total": total_cases,
+            "case_label": "", "fraction": 1.0,
+            "elapsed_s": time.perf_counter() - t_bench0, "eta_s": 0.0,
+        })
+        return {
+            "audio_sec": round(all_audio_sec, 1),
+            "long_sec": round(long_sec_total, 1),
+            "suite_version": suite_version,
+            "has_accuracy": True,
+            "mode": mode,
+            "case_count": total_cases,
+            "field_case_count": 0,
+            "custom_count": custom_count,
+            "results": results,
+            "reco": recos["reco"],
+            "reco_fast": recos["reco_fast"],
+            "reco_accurate": recos["reco_accurate"],
+        }
+
     est_per_model = []
     for _n, _d, mt in models:
         if mode == "builtin_only" and _n in cached_map and cached_map[_n].get("ok"):
             est_per_model.append(0.1)
         elif mode == "all" and _n in cached_map and cached_map[_n].get("ok"):
-            rem_sec = sum(c["dur"] for c in custom_clips)
+            vclips_m = (voice_decode_map.get(_n) or {}).get("clips") or {}
+            rem_sec = sum(c["dur"] for c in custom_clips if c["id"] not in vclips_m)
             est_per_model.append(bench_mod.estimate_model_seconds(mt, rem_sec) if rem_sec > 0 else 0.1)
         else:
             est_per_model.append(bench_mod.estimate_model_seconds(mt, all_audio_sec))
@@ -1623,6 +1990,7 @@ def run_benchmark(
         future_est = sum(est_per_model[m_idx:])
         cur_model_est = est_per_model[m_idx - 1]
         cached_row = cached_map.get(name) if (has_accuracy and name in cached_map and cached_map[name].get("ok")) else None
+        cached_vclips = dict((voice_decode_map.get(name) or {}).get("clips") or {})
 
         # 命中有效内置缓存且无需跑真声：零加载直接复用
         if cached_row is not None and (mode == "builtin_only" or (mode == "all" and not custom_clips)):
@@ -1630,6 +1998,44 @@ def run_benchmark(
             reused["path"] = d
             reused["from_cache"] = True
             results.append(reused)
+            completed_weight += cur_model_est
+            continue
+
+        # mode == "all"：内置命中缓存且全部真声也命中 asr_voice_decodes -> 零加载秒出合并结果
+        if (
+            cached_row is not None
+            and mode == "all"
+            and custom_clips
+            and all(c["id"] in cached_vclips for c in custom_clips)
+        ):
+            merged = dict(cached_row)
+            merged["path"] = d
+            merged["from_cache"] = True
+            c_details = []
+            c_edit = 0
+            c_denom = 0
+            for clip in custom_clips:
+                vrec = cached_vclips[clip["id"]]
+                hyp = vrec.get("raw_asr", "")
+                sc = bench_mod.score_transcript(clip["ref_text"], hyp)
+                denom = max(sc["ref_tokens"], sc["hyp_tokens"], 1)
+                c_edit += sc["edit_distance"]
+                c_denom += denom
+                c_details.append({
+                    "id": clip["id"], "category": clip.get("category", "custom_voice"),
+                    "is_field": False, "is_custom": True,
+                    "label_zh": clip["label_zh"], "label_en": clip["label_en"],
+                    "wav_path": clip.get("wav_path", ""),
+                    "dur": round(clip["dur"], 2),
+                    "rtf": float(vrec.get("rtf") or 0.0),
+                    "ref": clip["ref_text"], "hyp": hyp,
+                    "accuracy_pct": sc["accuracy_pct"], "punct_pct": sc["punct_pct"],
+                })
+            merged["custom_accuracy_pct"] = round(max(0.0, (1.0 - c_edit / max(c_denom, 1)) * 100.0), 1) if c_denom > 0 else None
+            merged["custom_count"] = custom_count
+            builtin_only_cases = [c for c in (cached_row.get("cases") or []) if not c.get("is_custom")]
+            merged["cases"] = c_details + builtin_only_cases
+            results.append(merged)
             completed_weight += cur_model_est
             continue
 
@@ -1679,6 +2085,7 @@ def run_benchmark(
             custom_edit_dist = 0
             punct_scores = []
             case_details = []
+            fresh_voice_clips = {}
             done_audio_in_model = 0.0
             done_decode_in_model = 0.0
 
@@ -1686,6 +2093,7 @@ def run_benchmark(
                 if _cancelled():
                     return {"cancelled": True, "results": results}
 
+                is_cached_custom = bool(clip.get("is_custom") and clip["id"] in cached_vclips)
                 # 滚动 ETA：首条用例用粗估，之后按实测 RTF 动态更新本模型剩余耗时
                 rem_audio = max(0.0, run_audio_sec - done_audio_in_model)
                 if done_audio_in_model > 0:
@@ -1695,28 +2103,46 @@ def run_benchmark(
                     rem_this = max(0.5, cur_model_est - load_s)
                 elapsed = time.perf_counter() - t_bench0
                 cur_frac = (completed_weight + cur_model_est * ((c_idx - 0.5) / max(run_total_cases, 1))) / est_total
+                lbl_zh_step = ("复用真声解码 · " + clip["label_zh"]) if is_cached_custom else clip["label_zh"]
+                lbl_en_step = ("Cached ASR · " + clip["label_en"]) if is_cached_custom else clip["label_en"]
                 _emit_detail({
                     "phase": "case", "model_idx": m_idx, "model_total": total_models,
                     "model_name": name, "model_type": mtype,
                     "case_idx": c_idx, "case_total": run_total_cases,
-                    "case_label": clip["label_zh"],
-                    "case_label_zh": clip["label_zh"],
-                    "case_label_en": clip["label_en"],
+                    "case_label": lbl_zh_step,
+                    "case_label_zh": lbl_zh_step,
+                    "case_label_en": lbl_en_step,
                     "fraction": min(0.98, cur_frac),
                     "elapsed_s": elapsed,
                     "eta_s": max(0.5, rem_this + future_est),
                 })
 
-                tc0 = time.perf_counter()
-                if clip.get("is_custom"):
-                    hyp = transcribe_clip_realistic(
-                        eng, clip["samples"], use_vad=True, cancel_event=cancel_event
-                    )
+                if is_cached_custom:
+                    vrec = cached_vclips[clip["id"]]
+                    hyp = vrec.get("raw_asr", "")
+                    dt = float(vrec.get("asr_s") or 0.0)
                 else:
-                    hyp = eng.recognize(clip["samples"])
-                dt = time.perf_counter() - tc0
-                if _cancelled():
-                    return {"cancelled": True, "results": results}
+                    tc0 = time.perf_counter()
+                    if clip.get("is_custom"):
+                        hyp = transcribe_clip_realistic(
+                            eng, clip["samples"], use_vad=True, cancel_event=cancel_event
+                        )
+                    else:
+                        hyp = eng.recognize(clip["samples"])
+                    dt = time.perf_counter() - tc0
+                    if _cancelled():
+                        return {"cancelled": True, "results": results}
+                    if clip.get("is_custom") and use_voice_cache:
+                        import bench_cache as _bc
+                        wfp = _bc.file_fingerprint(clip.get("wav_path", ""))
+                        if wfp:
+                            fresh_voice_clips[clip["id"]] = {
+                                "wav_fp": wfp,
+                                "dur": round(clip["dur"], 2),
+                                "raw_asr": hyp,
+                                "asr_s": round(dt, 3),
+                                "rtf": round(dt / clip["dur"], 3) if clip["dur"] else 0.0,
+                            }
 
                 done_audio_in_model += clip["dur"]
                 done_decode_in_model += dt
@@ -1830,6 +2256,20 @@ def run_benchmark(
                     "from_cache": False,
                     "cases": case_details,
                 })
+            if use_voice_cache and fresh_voice_clips and not _cancelled():
+                try:
+                    import bench_cache as _bc
+                    _bc.update_asr_voice_decodes(
+                        {name: {"path": d, "type": mtype, "load_s": round(load_s, 1), "clips": fresh_voice_clips}},
+                        asr_language=str(ASR_LANGUAGE or "zh"),
+                        num_threads=int(NUM_THREADS_CFG or NUM_THREADS),
+                        vad_sig=_bc.vad_settings_fingerprint(current_vad_settings()),
+                        hotwords_sig=_bc.hotwords_fingerprint(load_hotwords()),
+                        cache_path=cache_path,
+                        extra_fp_fn=_punct_extra_fp,
+                    )
+                except Exception as exc:
+                    perf_log("persist voice decodes from run_benchmark failed: %s" % exc)
         except Exception as exc:
             perf_log("benchmark model %s failed: %s" % (name, exc))
             results.append({

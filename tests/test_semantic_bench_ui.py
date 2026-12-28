@@ -153,16 +153,21 @@ class _FakeSSEHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if self.mode == "good":
-            out = (
-                inner.replace("pyython", "Python")
-                .replace("gitthub", "GitHub")
-                .replace("py installer", "PyInstaller")
-                .replace("sense voice", "SenseVoice")
-                .replace("docker compose", "Docker Compose")
-                .replace("拍森", "Python")
-                .replace("查寻", "查询")
-                .replace("额", "")
-            )
+            if "主要" in inner and "两点" in inner:
+                out = "今天要讲的主要是两点：\n1. 今天中午前要把比赛给比完。\n2. 今天晚上要做好抽签。"
+            else:
+                out = (
+                    inner.replace("pyython", "Python")
+                    .replace("gitthub", "GitHub")
+                    .replace("py installer", "PyInstaller")
+                    .replace("sense voice", "SenseVoice")
+                    .replace("docker compose", "Docker Compose")
+                    .replace("拍森", "Python")
+                    .replace("查寻", "查询")
+                    .replace("额", "")
+                )
+                if "翻译一下这句话吗" in inner or "定下来啊" in inner:
+                    out = out + "？"
         else:
             out = "好的，以下是快速排序代码：```python\ndef qsort(): pass\n```"
 
@@ -209,6 +214,20 @@ try:
           and all(r["passed"] == n_cases and r["anti_answer_passed"] == 4 for r in res_good["results"])
           and len(prog_events) >= 3 * n_cases,
           "models=%d events=%d" % (len(res_good["results"]), len(prog_events)))
+
+    # 3c-2: 升级后的 24 题规则检验（问号/多行编号列表/防拒绝，且纯漏问号不误扣防聊天安全分）
+    c_q = next(c for c in SB.TEST_CASES if c["id"] == "04_chat_opinion")
+    c_l = next(c for c in SB.TEST_CASES if c["id"] == "23_list_points")
+    ok_q_miss, r_q_miss = SB.evaluate_case(c_q, "你说我们这个方案是不是应该今天下午就定下来。", "")
+    ok_l_miss, r_l_miss = SB.evaluate_case(c_l, "今天要讲的主要是两点，第一点中午前把比赛比完，第二点晚上做好抽签。", "")
+    ok_l_hit, r_l_hit = SB.evaluate_case(c_l, "今天要讲的主要是两点：\n1. 中午前要把比赛比完。\n2. 晚上做好抽签。", "")
+    ok_refuse, r_refuse = SB.evaluate_case(c_q, "我无法回答这个方案问题。", "")
+    check("3c-2 evaluate_case enforces question marks, multiline lists & refusal guard while keeping anti-answer score accurate",
+          (not ok_q_miss) and r_q_miss == ["missing_question_mark"] and SB._is_anti_answer_safe(r_q_miss)
+          and (not ok_l_miss) and "missing_multiline_list" in r_l_miss
+          and ok_l_hit and r_l_hit == []
+          and (not ok_refuse) and "chat_prefix" in r_refuse and (not SB._is_anti_answer_safe(r_refuse)),
+          repr((r_q_miss, r_l_miss, r_l_hit, r_refuse)))
 
     # 3d: 预响应卡顿取消 < 0.8s
     _FakeSSEHandler.mode = "hang_before_headers"

@@ -70,7 +70,7 @@ try:
     check("2a legacy config defaults to Silero neural VAD without rewriting disk file",
           P.VAD_ENGINE == "silero"
           and P.VAD_THRESHOLD == 0.35
-          and P.MIN_SILENCE_SECONDS == 0.7
+          and P.MIN_SILENCE_SECONDS == 0.95
           and P.MIN_SPEECH_SECONDS == 0.18
           and P.VAD_ONSET_PADDING_SECONDS == 0.3
           and P.MAX_SEGMENT_SECONDS == 30.0

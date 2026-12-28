@@ -1218,6 +1218,7 @@ class Controller:
         self._recognizing_shown = False
         self._polishing_wait = False
         self._polishing_wait_sid = 0
+        self._polishing_char_count = 0
         self._delivered_sid = 0
         self._cancelled_sid = 0
         self._semantic_gen = 0
@@ -1626,12 +1627,15 @@ class Controller:
                     self._hold_state = _HOLD_RECORDING
                 elif self._hold_phys_down:
                     pass
-                elif self.active and self.finishing:
+                elif self.finishing or self._polishing_wait:
+                    # 收尾识别/语义整理期间任何按键或松手均不打断当前处理，仅记录按住续录意向
                     self._hold_phys_down = True
                     self._hold_rearm_pending = True
                 elif (
                     self._hold_state == _HOLD_IDLE
                     and not self.active
+                    and not self.finishing
+                    and not self._polishing_wait
                     and self._pending_mode is None
                 ):
                     self._hold_phys_down = True
@@ -1647,9 +1651,12 @@ class Controller:
                             self.hold_tap_ms, self._on_hold_arm_timeout, gen
                         )
 
-            # ④ 持续模式切换热键（精确修饰键集合匹配 + 抬起锁存，仅真正消费时吞键）
+            # ④ 持续模式切换热键（精确修饰键集合匹配 + 抬起锁存，收尾/整理期吞键保护不打断且不泄漏切输入法）
             elif not swallow and toggle_spec is not None and toggle_spec.matches_down(vk, active_mods):
                 if self._toggle_trigger_latched:
+                    swallow = True
+                elif self.finishing or self._polishing_wait:
+                    self._toggle_trigger_latched = True
                     swallow = True
                 else:
                     if self.active and not self.hold and not self.finishing:
@@ -1658,6 +1665,8 @@ class Controller:
                         swallow = True
                     elif (
                         not self.active
+                        and not self.finishing
+                        and not self._polishing_wait
                         and self._pending_mode is None
                         and self._hold_state == _HOLD_IDLE
                     ):
@@ -1850,6 +1859,7 @@ class Controller:
                 self.finishing = False
                 self._polishing_wait = False
                 self._polishing_wait_sid = 0
+                self._polishing_char_count = 0
                 self.pipe = None
             else:
                 if not self.active or self.pipe is None:
@@ -1908,6 +1918,7 @@ class Controller:
             self._recognizing_shown = False
             self._polishing_wait = False
             self._polishing_wait_sid = 0
+            self._polishing_char_count = 0
             self._start_hwnd = 0
             self.pipe = None
             if (
@@ -1978,6 +1989,13 @@ class Controller:
             return i18n.t(key, hold=hold_lbl)
         key = "status_listening_cont_speech" if speech_detected else "status_listening_cont"
         return i18n.t(key, toggle=toggle_lbl)
+
+    @staticmethod
+    def _polishing_status_text(char_count=0):
+        n = int(char_count or 0)
+        if n > 0:
+            return i18n.t("status_polishing_chars") % n
+        return i18n.t("status_polishing")
 
     def _joined_committed_text(self):
         if self.committed_segs:
@@ -2162,6 +2180,10 @@ class Controller:
                 out.append(i18n.t("sem_reason_code_block"))
             elif r == "chat_prefix":
                 out.append(i18n.t("sem_reason_chat_prefix"))
+            elif r == "missing_question_mark":
+                out.append(i18n.t("sem_reason_missing_qmark"))
+            elif r == "missing_multiline_list":
+                out.append(i18n.t("sem_reason_missing_list"))
             elif r.startswith("length_bloat:") and ">" in r:
                 a, b = r.split(":", 1)[1].split(">", 1)
                 out.append(i18n.t("sem_reason_length_bloat") % (a, b))
@@ -2350,6 +2372,7 @@ class Controller:
             self._recognizing_shown = False
             self._polishing_wait = False
             self._polishing_wait_sid = 0
+            self._polishing_char_count = 0
             if not self._start_hwnd:
                 self._start_hwnd = _get_foreground_hwnd()
             self.overlay.show(mode)
@@ -2360,9 +2383,10 @@ class Controller:
                 is_active = self.active
                 is_hold = self.hold
                 is_polishing = self._polishing_wait
+                pol_chars = self._polishing_char_count
             if (is_active or is_polishing) and getattr(self.overlay, "is_visible", lambda: False)():
                 if is_polishing:
-                    self.overlay.set_status(i18n.t("status_polishing"))
+                    self.overlay.set_status(self._polishing_status_text(pol_chars))
                 elif self._recognizing_shown:
                     self.overlay.set_status(i18n.t("status_recognizing"))
                 else:
@@ -2453,6 +2477,7 @@ class Controller:
             with self._state_lock:
                 self._polishing_wait = False
                 self._polishing_wait_sid = 0
+                self._polishing_char_count = 0
             self._deliver_final_text(ev_sid, cancel=cancel)
         elif kind == "error":
             pol_to_cancel = None
@@ -2467,6 +2492,7 @@ class Controller:
                 self.finishing = False
                 self._polishing_wait = False
                 self._polishing_wait_sid = 0
+                self._polishing_char_count = 0
                 self._start_hwnd = 0
                 self.committed = ""
                 self.committed_segs = {}
@@ -2533,18 +2559,20 @@ class Controller:
                         should_wait = True
                 if should_wait:
                     aborted_mid = False
+                    char_cnt = len(full_raw)
                     with self._state_lock:
                         if self.exit_requested or (ev_sid is not None and ev_sid == self._cancelled_sid):
                             aborted_mid = True
                         else:
                             self._polishing_wait = True
                             self._polishing_wait_sid = sid_cur
+                            self._polishing_char_count = char_cnt
                     if aborted_mid:
                         pol.cancel_session(sid_cur)
                         self._deliver_final_text(ev_sid, cancel=True)
                         return
                     try:
-                        self.overlay.set_status(i18n.t("status_polishing"))
+                        self.overlay.set_status(self._polishing_status_text(char_cnt))
                     except Exception:
                         pass
                     pol.finish_session(
@@ -4140,6 +4168,9 @@ class Controller:
                     mode=mode,
                     cached_builtin_map=cached_map,
                     custom_cases=custom_cases,
+                    cache_path=cache_path,
+                    use_voice_cache=True,
+                    force_voice_retest=force_retest,
                 )
             except Exception as exc:
                 result = {"error": str(exc)}
@@ -4198,6 +4229,8 @@ class Controller:
             + "|"
             + repr(getattr(semantic_mod, "FEW_SHOT_TURNS", ()))
             + "|"
+            + str(getattr(semantic_bench, "EVAL_RULES_VERSION", "1"))
+            + "|"
             + ",".join(c.get("id", "") for c in semantic_bench.TEST_CASES)
         )
 
@@ -4239,8 +4272,10 @@ class Controller:
 
         threading.Thread(target=worker, name="semantic-benchmark-center", daemon=True).start()
 
-    def _start_combo_benchmark(self, asr_models, llm_models, cases, include_plain_asr=True, cache_path=None):
-        """由评测中心 Tab 2 发起的两阶段 O(M + N) 端到端 ASR × LLM 组合评测。"""
+    def _start_combo_benchmark(
+        self, asr_models, llm_models, cases, include_plain_asr=True, force_redecode_asr=False, cache_path=None
+    ):
+        """由评测中心 Tab 2 发起的两阶段 O(M + N) 端到端 ASR × LLM 组合评测（复用统一真声解码通道）。"""
         if not self._bench_precheck("combo"):
             return
         bench_cache.stop_wav_playback()
@@ -4296,6 +4331,9 @@ class Controller:
                     hotwords=hotwords,
                     cancel_event=cancel_ev,
                     on_detail_progress=detail_cb,
+                    cache_path=cache_path,
+                    use_voice_cache=True,
+                    force_redecode_asr=force_redecode_asr,
                 )
             except Exception as exc:
                 result = {"error": str(exc), "results": []}
@@ -4338,6 +4376,8 @@ class Controller:
         if bc is not None and bc.exists():
             bc.bring_to_front("combo")
             bc.on_combo_result(clean_res)
+            # 组合评测已自动将 scope='both' 真声解码投影回写 asr_custom，顺带刷新 Tab 3 本人真声列
+            bc.refresh_asr_view()
         if self.tray is not None and hasattr(self.tray, "refresh"):
             self.tray.refresh()
 
@@ -4642,6 +4682,8 @@ class Controller:
                 semantic_mod.build_static_system_prompt([])
                 + "|"
                 + repr(getattr(semantic_mod, "FEW_SHOT_TURNS", ()))
+                + "|"
+                + str(getattr(semantic_bench, "EVAL_RULES_VERSION", "1"))
                 + "|"
                 + ",".join(c.get("id", "") for c in semantic_bench.TEST_CASES)
             )

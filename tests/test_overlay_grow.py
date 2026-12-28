@@ -19,6 +19,7 @@ ov = M.Overlay()
 ov.show("hold")
 ov.root.update()
 sh = ov.root.winfo_screenheight()
+w_top, w_bottom = (ov._work_rect[1], ov._work_rect[3]) if ov._work_rect else (0, sh)
 checks = []
 text = ""
 for i in range(1, 9):
@@ -31,7 +32,7 @@ for i in range(1, 9):
     checks.append((int(lines), h, y, y + h))
     max_h = 12 * ov._line_h + M.WINDOW_HEIGHT - 3 * ov._line_h
     assert h <= max_h + 4, f"超过最大高度: {h} > {max_h}"
-    assert y >= 0 and (y + h) <= sh - 4, f"超出屏幕: y={y} h={h} sh={sh}"
+    assert y >= w_top and (y + h) <= w_bottom + 2, f"超出工作区: y={y} h={h} work=[{w_top},{w_bottom}]"
     assert ov.text.yview()[1] > 0.99, "没有滚动到最新内容"
 
 for c in checks:

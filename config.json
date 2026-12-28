@@ -2,7 +2,7 @@
   "mic_gain_db": 0,
   "vad_engine": "silero",
   "vad_threshold": 0.35,
-  "min_silence_seconds": 0.7,
+  "min_silence_seconds": 0.95,
   "min_speech_seconds": 0.18,
   "vad_onset_padding_seconds": 0.3,
   "max_segment_seconds": 30.0,

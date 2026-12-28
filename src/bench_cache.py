@@ -123,11 +123,15 @@ def _atomic_write_json(path, data):
                 pass
 
 
+_CACHE_SECTIONS = ("asr_builtin", "asr_custom", "asr_voice_decodes", "llm_builtin", "combo")
+
+
 def _empty_cache():
     return {
         "version": CACHE_SCHEMA_VERSION,
         "asr_builtin": {},
         "asr_custom": {},
+        "asr_voice_decodes": {},
         "llm_builtin": {},
         "combo": {},
     }
@@ -252,7 +256,7 @@ def load_bench_cache(cache_path=None):
         except Exception:
             raw = _empty_cache()
         out = _empty_cache()
-        for sec in ("asr_builtin", "asr_custom", "llm_builtin", "combo"):
+        for sec in _CACHE_SECTIONS:
             if isinstance(raw.get(sec), dict):
                 out[sec] = raw[sec]
         _MEM_CACHE[k] = (stamp, out)
@@ -284,7 +288,7 @@ def _get_cache_readonly_ref(cache_path=None):
         except Exception:
             raw = _empty_cache()
         out = _empty_cache()
-        for sec in ("asr_builtin", "asr_custom", "llm_builtin", "combo"):
+        for sec in _CACHE_SECTIONS:
             if isinstance(raw.get(sec), dict):
                 out[sec] = raw[sec]
         _MEM_CACHE[k] = (stamp, out)
@@ -296,7 +300,7 @@ def save_bench_cache(data, cache_path=None):
     k = _norm_key(p)
     out = _empty_cache()
     if isinstance(data, dict):
-        for sec in ("asr_builtin", "asr_custom", "llm_builtin", "combo"):
+        for sec in _CACHE_SECTIONS:
             if isinstance(data.get(sec), dict):
                 out[sec] = data[sec]
     with _CACHE_LOCK:
@@ -524,6 +528,281 @@ def get_tray_llm_badge(model_stem, cache_path=None):
     if not row.get("ok"):
         return ""
     return "%d/%d" % (int(row.get("passed", 0)), int(row.get("total", 24)))
+
+
+def get_llm_anti_answer_status(model_stem, cache_path=None):
+    """返回语义模型单测的防聊天红线状态 `(passed, total)`；未单测或启动失败返回 None。"""
+    data = _get_cache_readonly_ref(cache_path)
+    ent = (data.get("llm_builtin") or {}).get(model_stem)
+    if not isinstance(ent, dict):
+        return None
+    row = ent.get("row") or {}
+    if not row.get("ok"):
+        return None
+    return (int(row.get("anti_answer_passed", 0)), int(row.get("anti_answer_total", 4)))
+
+
+# ---------- 统一个人真声解码底层缓存（Tab 2 组合评测与 Tab 3 语音单测单一事实源） ----------
+
+def _voice_model_header(model_dir, model_type, asr_language, num_threads, vad_sig, hotwords_sig, extra_fp=""):
+    fp = model_dir_fingerprint(model_dir)
+    if extra_fp:
+        fp = _sha12(f"{fp}|{extra_fp}")
+    lang_key = asr_language if model_type in ("sense_voice", "whisper") else "*"
+    hw_key = hotwords_sig if model_type in ("qwen3_asr", "funasr_nano", "zipformer") else "*"
+    return {
+        "fingerprint": fp,
+        "type": str(model_type or ""),
+        "asr_language": lang_key,
+        "num_threads": int(num_threads or 8),
+        "vad_sig": str(vad_sig or ""),
+        "hotwords_sig": hw_key,
+    }
+
+
+def get_valid_voice_decode_map(
+    asr_models,
+    cases,
+    asr_language,
+    num_threads,
+    vad_sig="",
+    hotwords_sig="",
+    cache_path=None,
+    extra_fp_fn=None,
+):
+    """返回命中全部指纹校验的已解码真声字典 `{model_name: {'load_s': float, 'clips': {case_id: rec}}}`。"""
+    data = load_bench_cache(cache_path)
+    sec = data.get("asr_voice_decodes") or {}
+    case_fp_by_id = {}
+    for c in (cases or ()):
+        cid = c.get("id")
+        wp = c.get("wav_path") or ""
+        if cid and wp and os.path.isfile(wp):
+            case_fp_by_id[cid] = file_fingerprint(wp)
+
+    out = {}
+    for name, mdir, mtype in (asr_models or ()):
+        ent = sec.get(name)
+        if not isinstance(ent, dict) or not isinstance(ent.get("clips"), dict):
+            continue
+        efp = extra_fp_fn(mdir, mtype) if extra_fp_fn is not None else ""
+        want = _voice_model_header(mdir, mtype, asr_language, num_threads, vad_sig, hotwords_sig, extra_fp=efp)
+        if (
+            ent.get("fingerprint") != want["fingerprint"]
+            or ent.get("asr_language") != want["asr_language"]
+            or int(ent.get("num_threads", 0)) != want["num_threads"]
+            or ent.get("vad_sig", "") != want["vad_sig"]
+            or ent.get("hotwords_sig", "*") != want["hotwords_sig"]
+        ):
+            continue
+        valid_clips = {}
+        for cid, wfp in case_fp_by_id.items():
+            rec = ent["clips"].get(cid)
+            if isinstance(rec, dict) and rec.get("wav_fp") == wfp and isinstance(rec.get("raw_asr"), str):
+                valid_clips[cid] = dict(rec)
+        if valid_clips:
+            out[name] = {
+                "load_s": float(ent.get("load_s") or 0.0),
+                "clips": valid_clips,
+            }
+    return out
+
+
+def update_asr_voice_decodes(
+    decode_updates,
+    asr_language,
+    num_threads,
+    vad_sig="",
+    hotwords_sig="",
+    cache_path=None,
+    extra_fp_fn=None,
+):
+    """增量合并已成功解码的个人真声条目至 `asr_voice_decodes`；模型指纹变更时自动清空该模型旧 clips。"""
+    if not isinstance(decode_updates, dict) or not decode_updates:
+        return
+    now_str = time.strftime("%Y-%m-%d %H:%M")
+    with _CACHE_LOCK:
+        data = load_bench_cache(cache_path)
+        sec = data["asr_voice_decodes"]
+        changed = False
+        for name, upd in decode_updates.items():
+            if not name or not isinstance(upd, dict):
+                continue
+            clips_in = upd.get("clips") or {}
+            if not clips_in:
+                continue
+            mdir = upd.get("path", "")
+            mtype = upd.get("type", "")
+            efp = extra_fp_fn(mdir, mtype) if extra_fp_fn is not None else ""
+            hdr = _voice_model_header(mdir, mtype, asr_language, num_threads, vad_sig, hotwords_sig, extra_fp=efp)
+            prev = sec.get(name) if isinstance(sec.get(name), dict) else None
+            same_hdr = bool(
+                prev
+                and prev.get("fingerprint") == hdr["fingerprint"]
+                and prev.get("asr_language") == hdr["asr_language"]
+                and int(prev.get("num_threads", 0)) == hdr["num_threads"]
+                and prev.get("vad_sig", "") == hdr["vad_sig"]
+                and prev.get("hotwords_sig", "*") == hdr["hotwords_sig"]
+            )
+            merged_clips = dict(prev.get("clips") or {}) if same_hdr else {}
+            for cid, rec in clips_in.items():
+                if isinstance(rec, dict) and rec.get("wav_fp") and isinstance(rec.get("raw_asr"), str):
+                    merged_clips[cid] = {
+                        "wav_fp": str(rec["wav_fp"]),
+                        "dur": round(float(rec.get("dur") or 0.0), 2),
+                        "raw_asr": rec["raw_asr"],
+                        "asr_s": round(float(rec.get("asr_s") or 0.0), 3),
+                        "rtf": round(float(rec.get("rtf") or 0.0), 3),
+                    }
+            load_s = float(upd.get("load_s") or (prev.get("load_s") if same_hdr and prev else 0.0) or 0.0)
+            sec[name] = {
+                **hdr,
+                "load_s": round(load_s, 1),
+                "updated_at": now_str,
+                "clips": merged_clips,
+            }
+            changed = True
+        if changed:
+            save_bench_cache(data, cache_path)
+
+
+def evict_voice_decode_case(case_id, cache_path=None):
+    """删录音或删用例时同步清除 `asr_voice_decodes` 中所有模型对该 case_id 的缓存条目。"""
+    if not case_id:
+        return
+    with _CACHE_LOCK:
+        data = load_bench_cache(cache_path)
+        sec = data.get("asr_voice_decodes") or {}
+        changed = False
+        for ent in sec.values():
+            if isinstance(ent, dict) and isinstance(ent.get("clips"), dict):
+                if case_id in ent["clips"]:
+                    ent["clips"].pop(case_id, None)
+                    changed = True
+        if changed:
+            save_bench_cache(data, cache_path)
+
+
+def project_asr_custom_from_voice_decodes(
+    asr_models,
+    both_cases,
+    asr_language,
+    num_threads,
+    vad_sig="",
+    hotwords_sig="",
+    cache_path=None,
+    extra_fp_fn=None,
+):
+    """把 `asr_voice_decodes` 中满足全部活跃 `scope='both'` 真声用例的模型投影回写 `asr_custom` 与托盘徽标。
+
+    严守不混分红线：仅汇总 `scope == 'both'`（照稿实读）条目；若当前无 `both` 条目则不动既有缓存。
+    质量门禁与 `run_benchmark` 完全同源（`total_chars > 0 and hyp_tokens > 0 and custom_acc >= 20.0`）。
+    """
+    clean_both = [
+        c for c in (both_cases or ())
+        if c.get("scope", "both") == "both"
+        and c.get("wav_path") and os.path.isfile(c["wav_path"])
+        and (c.get("expected_text") or c.get("ref_text") or "").strip()
+    ]
+    if not clean_both or not asr_models:
+        return []
+
+    vmap = get_valid_voice_decode_map(
+        asr_models,
+        clean_both,
+        asr_language=asr_language,
+        num_threads=num_threads,
+        vad_sig=vad_sig,
+        hotwords_sig=hotwords_sig,
+        cache_path=cache_path,
+        extra_fp_fn=extra_fp_fn,
+    )
+    projected_rows = []
+    for name, mdir, mtype in asr_models:
+        ment = vmap.get(name)
+        if not ment:
+            continue
+        clips = ment.get("clips") or {}
+        if not all(c["id"] in clips for c in clean_both):
+            continue
+
+        tot_dur = 0.0
+        tot_asr_s = 0.0
+        tot_chars = 0
+        tot_hyp_tokens = 0
+        tot_edit = 0
+        tot_denom = 0
+        punct_scores = []
+        case_details = []
+        for c in clean_both:
+            rec = clips[c["id"]]
+            hyp = rec.get("raw_asr", "")
+            ref = (c.get("expected_text") or c.get("ref_text") or "").strip()
+            dur = float(rec.get("dur") or c.get("dur") or 0.0)
+            asr_s = float(rec.get("asr_s") or 0.0)
+            rtf = round(asr_s / dur, 3) if dur > 0 else float(rec.get("rtf") or 0.0)
+            sc = bench_mod.score_transcript(ref, hyp)
+            denom = max(sc["ref_tokens"], sc["hyp_tokens"], 1)
+            tot_dur += dur
+            tot_asr_s += asr_s
+            tot_chars += len(hyp)
+            tot_hyp_tokens += sc["hyp_tokens"]
+            tot_edit += sc["edit_distance"]
+            tot_denom += denom
+            punct_scores.append(sc["punct_pct"])
+            title = c.get("title") or c.get("label_zh") or c["id"]
+            case_details.append({
+                "id": c["id"],
+                "category": "custom_voice",
+                "is_field": False,
+                "is_custom": True,
+                "label_zh": c.get("label_zh") or title,
+                "label_en": c.get("label_en") or title,
+                "wav_path": c.get("wav_path", ""),
+                "dur": round(dur, 2),
+                "rtf": rtf,
+                "ref": ref,
+                "hyp": hyp,
+                "accuracy_pct": sc["accuracy_pct"],
+                "punct_pct": sc["punct_pct"],
+            })
+
+        custom_acc = round(max(0.0, (1.0 - tot_edit / max(tot_denom, 1)) * 100.0), 1)
+        punct_pct = round(sum(punct_scores) / max(len(punct_scores), 1), 1) if punct_scores else None
+        rtf_val = round(tot_asr_s / tot_dur, 3) if tot_dur > 0 else 0.0
+        ok = (tot_chars > 0) and (tot_hyp_tokens > 0) and (custom_acc >= 20.0)
+        projected_rows.append({
+            "name": name,
+            "path": mdir,
+            "type": mtype,
+            "load_s": round(float(ment.get("load_s") or 0.0), 1),
+            "rtf_short": rtf_val,
+            "rtf_long": rtf_val,
+            "est_wait_10s": round(10.0 * rtf_val, 1),
+            "speed_tier": bench_mod.speed_tier_key(rtf_val, ok),
+            "accuracy_pct": custom_acc,
+            "field_accuracy_pct": None,
+            "custom_accuracy_pct": custom_acc,
+            "custom_count": len(clean_both),
+            "punct_pct": punct_pct,
+            "chars": len(case_details[0]["hyp"]) if case_details else 0,
+            "ok": ok,
+            "from_cache": True,
+            "cases": case_details,
+        })
+
+    if projected_rows:
+        v_sig = voice_cases_signature(clean_both, scope_filter=("both",))
+        update_asr_custom_cache(
+            projected_rows,
+            custom_asr_sig=v_sig,
+            asr_language=asr_language,
+            num_threads=num_threads,
+            vad_sig=vad_sig,
+            hotwords_sig=hotwords_sig,
+            cache_path=cache_path,
+        )
+    return projected_rows
 
 
 # ---------- 安全 WAV 异步回放（Windows winsound + 强制句柄释放） ----------
@@ -875,8 +1154,8 @@ def save_voice_recording(case_id, samples, custom_dir=None, lang="zh"):
         return str(new_wav), dur
 
 
-def delete_voice_recording(case_id, custom_dir=None, lang="zh"):
-    """仅删除该用例的录音 WAV（保留用例条目与期望文本，便于重录）。"""
+def delete_voice_recording(case_id, custom_dir=None, lang="zh", cache_path=None):
+    """仅删除该用例的录音 WAV（保留用例条目与期望文本，便于重录），并同步淘汰底层解码缓存。"""
     cdir = Path(custom_dir) if custom_dir is not None else bench_mod.default_custom_bench_dir()
     stop_wav_playback()
     with _CACHE_LOCK:
@@ -904,11 +1183,12 @@ def delete_voice_recording(case_id, custom_dir=None, lang="zh"):
                 c["recorded"] = False
                 break
         _persist_cases_locked(cdir, cases, deleted_wavs)
+        evict_voice_decode_case(case_id, cache_path=cache_path)
         return removed
 
 
-def delete_voice_case(case_id, custom_dir=None, lang="zh"):
-    """删除用例：内置模板仅清空录音并重置，自定义条目连同录音与元数据一起删除。"""
+def delete_voice_case(case_id, custom_dir=None, lang="zh", cache_path=None):
+    """删除用例：内置模板仅清空录音并重置，自定义条目连同录音与元数据一起删除，并同步淘汰底层解码缓存。"""
     cdir = Path(custom_dir) if custom_dir is not None else bench_mod.default_custom_bench_dir()
     stop_wav_playback()
     with _CACHE_LOCK:
@@ -937,15 +1217,28 @@ def delete_voice_case(case_id, custom_dir=None, lang="zh"):
                 new_cases.append(c)
         if changed:
             _persist_cases_locked(cdir, new_cases, deleted_wavs)
+            evict_voice_decode_case(case_id, cache_path=cache_path)
         return changed
 
 
-def clear_custom_and_combo_cache(cache_path=None):
-    """清空全部真声样本后同步清掉残留的 asr_custom 与 combo 缓存，避免托盘残留旧真声徽标。"""
+def clear_asr_custom_cache(cache_path=None):
+    """仅清空 asr_custom（保留 asr_voice_decodes），用于禁用/删掉最后一条照稿实读真声时清除残留托盘真声徽标。"""
     with _CACHE_LOCK:
         data = load_bench_cache(cache_path)
-        if data.get("asr_custom") or data.get("combo"):
+        if data.get("asr_custom"):
             data["asr_custom"] = {}
+            save_bench_cache(data, cache_path)
+            return True
+        return False
+
+
+def clear_custom_and_combo_cache(cache_path=None):
+    """清空全部真声样本后同步清掉残留的 asr_custom、asr_voice_decodes 与 combo 缓存，避免托盘残留旧真声徽标。"""
+    with _CACHE_LOCK:
+        data = load_bench_cache(cache_path)
+        if data.get("asr_custom") or data.get("asr_voice_decodes") or data.get("combo"):
+            data["asr_custom"] = {}
+            data["asr_voice_decodes"] = {}
             data["combo"] = {}
             save_bench_cache(data, cache_path)
 

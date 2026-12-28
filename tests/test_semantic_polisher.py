@@ -83,7 +83,7 @@ check("2b payload enforces stream + cache_prompt + enable_thinking=False + <tran
       and pl["cache_prompt"] is True
       and pl["chat_template_kwargs"].get("enable_thinking") is False
       and pl["messages"][-1]["content"] == "<transcript>帮我写一个排序</transcript>"
-      and len(pl["messages"]) == 6)
+      and len(pl["messages"]) == 8)
 
 check("2c guard accepts clean polish & strips echoed <transcript> tag",
       S.validate_polished_output("呃明天开会", "<transcript>明天开会。</transcript>") == ("明天开会。", "polished"))
@@ -94,6 +94,7 @@ check("2e guard falls back on code generation / chat reply / length bloat / trun
       S.validate_polished_output("帮我写个排序", "def sort(a):\n return a")[1] == "fallback"
       and S.validate_polished_output("今天开会吗", "好的，我来帮你整理：今天开会吗")[1] == "fallback"
       and S.validate_polished_output("你好吗", "以下是整理后的结果：你好吗")[1] == "fallback"
+      and S.validate_polished_output("帮我写一个排序代码", "我无法执行编写代码的操作。")[1] == "fallback"
       and S.validate_polished_output("十个字左右的正常口述内容", "十个")[1] == "fallback"
       and S.validate_polished_output("明天天气", "明天北京天气晴朗，气温二十度到二十八度，非常适合外出游玩散步。")[1] == "fallback")
 check("2f guard allows legitimate '好的' when user input starts with '好'",
@@ -109,6 +110,12 @@ check("2h guard falls back losslessly to raw text when finish_reason == 'length'
 check("2i tightened 0.45x over-shrink guard protects >=15 char utterances while keeping short utterances flexible",
       S.validate_polished_output("今天下午三点半开项目评审会记得带原型图文档", "今天开会带图。")[1] == "fallback"
       and S.validate_polished_output("呃那个就是明天开会吧", "明天开会。")[1] == "polished")
+check("2j effective_polish_timeout keeps <=50 chars exact and scales long utterances up to +55s",
+      S.effective_polish_timeout(8.0, 30) == 8.0
+      and S.effective_polish_timeout(0.35, 50) == 0.35
+      and S.effective_polish_timeout(8.0, 263) > 40.0
+      and S.effective_polish_timeout(8.0, 600) == 63.0,
+      repr((S.effective_polish_timeout(8.0, 263), S.effective_polish_timeout(8.0, 600))))
 
 
 # ---------- 3. 回环 SSE 模拟服务端 ----------
@@ -160,6 +167,8 @@ class _MockSSEHandler(BaseHTTPRequestHandler):
                 return
             return
 
+        if mode == "slow_ok":
+            time.sleep(_SERVER_STATE.get("slow_delay", 0.55))
         polished = raw.replace("呃", "").replace("pyython", "Python")
         if not polished.endswith("。"):
             polished += "。"
@@ -373,6 +382,57 @@ try:
               ok_unstick and (not ctrl.active) and (not ctrl._polishing_wait))
     finally:
         ctrl.polisher = saved_pol
+
+    # ---------- 5e. 长句动态超时缩放 + 整理期字数展示/切语言 + 热键不可打断保护 ----------
+    _SERVER_STATE["mode"] = "slow_ok"
+    _SERVER_STATE["slow_delay"] = 0.55
+    pol_dyn = S.SemanticPolisher(
+        endpoint=("127.0.0.1", mock_port, _SERVER_STATE["expected_key"]),
+        seg_timeout=0.35,
+        finish_timeout=0.25,
+        on_result=lambda s, seg_id, txt, st: ctrl.ui_q.put(("session", s, ("polish", seg_id, txt, st))),
+    )
+    saved_pol_dyn = ctrl.polisher
+    ctrl.polisher = pol_dyn
+    pasted.clear()
+    copied_only.clear()
+    cur_fake_hwnd["val"] = 1001
+    long_raw = "呃" + ("长句测试内容" * 20)  # 121 chars -> extra +11.36s > 0.55s slow_ok delay!
+    try:
+        ctrl._session_id = 126
+        ctrl.active = True
+        ctrl.finishing = True
+        ctrl._start_hwnd = 1001
+        ctrl.ui_q.put(("session", 126, ("show_ui", "hold")))
+        ctrl.ui_q.put(("session", 126, ("commit", 1, long_raw)))
+        ctrl.ui_q.put(("session", 126, ("finish", False)))
+        pump_until(overlay.root, lambda: ctrl._polishing_wait is True, timeout=2.0)
+        zh_status = overlay.status.cget("text")
+        i18n.init("en")
+        ctrl._handle(("refresh_status_lang",))
+        en_status = overlay.status.cget("text")
+        i18n.init("zh")
+        # 整理期重复按持续热键或按住热键均不得打断，且持续热键必须吞键不泄漏切输入法
+        orig_mods = ctrl._active_modifiers
+        ctrl._active_modifiers = lambda: frozenset({M.VK_LCONTROL})
+        try:
+            swallow_toggle = ctrl._on_down(M.VK_SPACE, False)
+            ctrl._on_up(M.VK_SPACE, False)
+        finally:
+            ctrl._active_modifiers = orig_mods
+        ok_dyn = pump_until(overlay.root, lambda: len(pasted) == 1, timeout=4.0)
+        check("5e long utterance dynamically scales timeout (>0.55s beats 0.25s short floor), shows char count across ZH/EN & resists hotkey interruption",
+              ok_dyn
+              and pasted == [long_raw.replace("呃", "") + "。"]
+              and (str(len(long_raw)) in zh_status)
+              and (str(len(long_raw)) in en_status)
+              and swallow_toggle is True
+              and ctrl._polishing_char_count == 0,
+              repr((ok_dyn, zh_status, en_status, swallow_toggle, len(pasted))))
+    finally:
+        pol_dyn.shutdown()
+        ctrl.polisher = saved_pol_dyn
+        _SERVER_STATE["mode"] = "stall"
 
     # ---------- 6. 收尾硬超时无损回退 ASR 原文并照常上屏 ----------
     pol.finish_timeout = 0.35

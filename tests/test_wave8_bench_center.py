@@ -670,6 +670,217 @@ try:
     check("4m reopening Benchmark Center with initial_tab=None remembers last visited tab",
           remembered_tab == "llm", repr(remembered_tab))
 
+    # 4n: Wave 9 统一真声解码单通道（Combo <-> ASR 单测双向 0ms 复用、仅 scope='both' 回写 asr_custom+托盘、取消不落脏缓存、删录音即淘汰）
+    uni_cache = Path(_TMP) / "unified-channel-cache.json"
+    uni_cdir = Path(_TMP) / "unified-voice-lib"
+    BC.save_voice_recording("tpl_quiet_fry", samples_2s, custom_dir=uni_cdir, lang="zh")
+    BC.save_voice_recording("tpl_list_format", samples_2s, custom_dir=uni_cdir, lang="zh")
+    uni_all_cases = BC.load_runnable_voice_cases(custom_dir=uni_cdir, scope_filter=None, lang="zh")
+    uni_both_cases = BC.load_runnable_voice_cases(custom_dir=uni_cdir, scope_filter=("both",), lang="zh")
+    uni_loads = []
+
+    class _UniAsr:
+        def __init__(self, path):
+            self.path = path
+            uni_loads.append(os.path.basename(path))
+
+        def recognize(self, arr):
+            return "然后我现在说得慢一点，总体来看，CPU占用不多，GPU占用在20%左右，偶尔有几个错别字需要分点核对。"
+
+    orig_vad_4n = P.create_vad_session
+    orig_asr_4n = P.AsrEngine
+    P.create_vad_session = lambda *a, **kw: _FakeVadSession()
+    vad_stats["segments_mode"] = "empty"
+    try:
+        # 1) 取消中途严禁落脏缓存
+        ev_c_4n = threading.Event()
+        ev_c_4n.set()
+        canc_flag, _ = P.decode_voice_clips_cached(
+            [("sensevoice-small-int8", m_sv, "sense_voice")],
+            uni_all_cases,
+            cache_path=uni_cache,
+            use_cache=True,
+            cancel_event=ev_c_4n,
+            asr_engine_factory=_UniAsr,
+        )
+        cache_after_cancel = BC.load_bench_cache(uni_cache)
+        # 2) 首次跑组合评测 -> 解码 1 次，写入 asr_voice_decodes 并自动把 scope='both' 投影进 asr_custom + 托盘真声徽标
+        r_c1 = CB.run_combo_benchmark(
+            asr_models=[("sensevoice-small-int8", m_sv, "sense_voice")],
+            llm_models=[],
+            cases=uni_all_cases,
+            include_plain_asr=True,
+            asr_engine_factory=_UniAsr,
+            cache_path=uni_cache,
+            use_voice_cache=True,
+            force_redecode_asr=False,
+        )
+        loads_after_c1 = len(uni_loads)
+        badge_synced = BC.get_tray_asr_badge("sensevoice-small-int8", "sense_voice", "zh", "zh", cache_path=uni_cache)
+        c_custom_sec = BC.load_bench_cache(uni_cache).get("asr_custom", {}).get("sensevoice-small-int8", {})
+        c_custom_ids = [x["id"] for x in ((c_custom_sec.get("row") or {}).get("cases") or [])]
+        # 3) 二次跑组合（force_redecode_asr=False）-> 0 次 ASR 加载，全量 0ms 复用！
+        r_c2 = CB.run_combo_benchmark(
+            asr_models=[("sensevoice-small-int8", m_sv, "sense_voice")],
+            llm_models=[],
+            cases=uni_all_cases,
+            include_plain_asr=True,
+            asr_engine_factory=_UniAsr,
+            cache_path=uni_cache,
+            use_voice_cache=True,
+            force_redecode_asr=False,
+        )
+        loads_after_c2 = len(uni_loads)
+        # 4) 切去 Tab 3 跑 custom_only（use_voice_cache=True）-> 同样 0 次加载直接复用同一通道！
+        P.AsrEngine = lambda model_dir=None, **kw: _UniAsr(model_dir)
+        r_asr_reuse = P.run_benchmark(
+            str(models_root),
+            mode="custom_only",
+            custom_cases=uni_both_cases,
+            cache_path=uni_cache,
+            use_voice_cache=True,
+            force_voice_retest=False,
+        )
+        # 只应为未解码的 x-asr-zipformer-int8 加载 1 次，sensevoice-small-int8 0 次加载
+        loads_after_tab3 = list(uni_loads)
+        # 5) 强制重解语音 -> 再次调用 ASR
+        r_c3 = CB.run_combo_benchmark(
+            asr_models=[("sensevoice-small-int8", m_sv, "sense_voice")],
+            llm_models=[],
+            cases=uni_all_cases,
+            include_plain_asr=True,
+            asr_engine_factory=_UniAsr,
+            cache_path=uni_cache,
+            use_voice_cache=True,
+            force_redecode_asr=True,
+        )
+        # 6) 删除录音立即淘汰 asr_voice_decodes 对应 clip
+        BC.delete_voice_recording("tpl_quiet_fry", custom_dir=uni_cdir, lang="zh", cache_path=uni_cache)
+        clips_after_del = (
+            BC.load_bench_cache(uni_cache)
+            .get("asr_voice_decodes", {})
+            .get("sensevoice-small-int8", {})
+            .get("clips", {})
+        )
+        check("4n unified voice decode channel syncs Combo <-> ASR <-> Tray (both-only projection, 0ms reuse, force re-decode, cancel-safe, delete eviction)",
+              canc_flag is True
+              and cache_after_cancel.get("asr_voice_decodes") == {}
+              and loads_after_c1 == 1
+              and r_c1.get("synced_asr_custom") == 1
+              and badge_synced == "真声100%"
+              and c_custom_ids == ["tpl_quiet_fry"]   # combo_only tpl_list_format MUST NOT pollute asr_custom!
+              and loads_after_c2 == 1 and r_c2.get("reused_asr_clips") == 2 and r_c2.get("decoded_asr_clips") == 0
+              and loads_after_tab3 == ["sensevoice-small-int8", "x-asr-zipformer-int8"]
+              and len(uni_loads) == 3 and r_c3.get("decoded_asr_clips") == 2
+              and "tpl_quiet_fry" not in clips_after_del
+              and "tpl_list_format" in clips_after_del,
+              repr((loads_after_c1, loads_after_c2, loads_after_tab3, badge_synced, c_custom_ids, r_c2.get("reused_asr_clips"), set(clips_after_del))))
+    finally:
+        P.create_vad_session = orig_vad_4n
+        P.AsrEngine = orig_asr_4n
+
+    # 4o: Tab 2 展示 3 态防聊天健康标签与「强制重解语音」复选框（中英文 920px 零裁切）
+    BC.update_llm_builtin_cache(
+        [
+            {"name": "Qwen3.5-2B-Q4_K_M", "path": g_2b, "ok": True, "passed": 23, "total": 24,
+             "pass_rate_pct": 95.8, "anti_answer_passed": 4, "anti_answer_total": 4, "p95_s": 1.6, "boot_s": 1.6, "model_mb": 1221.5},
+            {"name": "Qwen3.5-4B-Q4_K_M", "path": g_4b, "ok": True, "passed": 20, "total": 24,
+             "pass_rate_pct": 83.3, "anti_answer_passed": 2, "anti_answer_total": 4, "p95_s": 3.5, "boot_s": 2.6, "model_mb": 2614.0},
+        ],
+        server_path=str(srv_exe), threads=8, n_gpu_layers=0, prompt_sig="p2", case_count=24, cache_path=cache_p,
+    )
+    for lang_chk in ("zh", "en"):
+        i18n.init(lang_chk)
+        bc_c2 = ctrl.open_bench_center(initial_tab="combo", custom_dir=cdir, cache_path=cache_p)
+        bc_c2.win.geometry("920x600")
+        overlay.root.update()
+        st_c2 = bc_c2.win._center_state
+        st_c2["combo"]["render_result"]({
+            "best_combo_id": "sv||Qwen3.5-2B-Q4_K_M",
+            "results": [
+                {"combo_id": "sv||Qwen3.5-2B-Q4_K_M", "asr_name": "sv", "asr_path": m_sv, "asr_type": "sense_voice",
+                 "llm_name": "Qwen3.5-2B-Q4_K_M", "llm_path": g_2b, "is_plain_asr": False, "ok": True,
+                 "final_acc_pct": 95.0, "format_pct": 100.0, "asr_wait_10s": 0.3, "avg_llm_s": 1.2, "total_wait_10s": 1.5, "cases": []},
+                {"combo_id": "sv||Qwen3.5-4B-Q4_K_M", "asr_name": "sv", "asr_path": m_sv, "asr_type": "sense_voice",
+                 "llm_name": "Qwen3.5-4B-Q4_K_M", "llm_path": g_4b, "is_plain_asr": False, "ok": True,
+                 "final_acc_pct": 92.0, "format_pct": 100.0, "asr_wait_10s": 0.3, "avg_llm_s": 2.5, "total_wait_10s": 2.8, "cases": []},
+            ],
+        })
+        overlay.root.update()
+        det_ok = st_c2["combo"]["detail_text"].get("1.0", "end")
+        cb_force = st_c2["combo"]["force_redecode_cb"]
+        cb_plain = st_c2["combo"]["include_plain_cb"]
+        no_clip_c2 = (
+            cb_force.winfo_width() >= cb_force.winfo_reqwidth()
+            and cb_plain.winfo_width() >= cb_plain.winfo_reqwidth()
+        )
+        check("4o [%s] Tab 2 renders Anti-Answer health badge and 920px symmetric header checkboxes with zero clipping" % lang_chk,
+              (i18n.t("bc_combo_aa_ok") % (4, 4)) in det_ok and no_clip_c2,
+              repr((det_ok.splitlines()[0] if det_ok.splitlines() else "", cb_force.winfo_width(), cb_force.winfo_reqwidth())))
+        bc_c2.close()
+        overlay.root.update()
+    i18n.init("zh")
+
+    # 4p: Tab 1 禁用最后一条 scope='both' 真声立即清空 asr_custom + 托盘幽灵真声徽标并刷新托盘，重新勾选 0ms 瞬时恢复
+    ghost_cache = Path(_TMP) / "ghost-badge-cache.json"
+    ghost_cdir = Path(_TMP) / "ghost-voice-lib"
+    BC.save_voice_recording("tpl_quiet_fry", samples_2s, custom_dir=ghost_cdir, lang="zh")
+    ghost_both = BC.load_runnable_voice_cases(custom_dir=ghost_cdir, scope_filter=("both",), lang="zh")
+    BC.update_asr_voice_decodes(
+        {
+            "sensevoice-small-int8": {
+                "path": m_sv, "type": "sense_voice", "load_s": 1.0,
+                "clips": {
+                    "tpl_quiet_fry": {
+                        "wav_fp": BC.file_fingerprint(ghost_both[0]["wav_path"]),
+                        "dur": ghost_both[0]["dur"],
+                        "raw_asr": ghost_both[0]["expected_text"],
+                        "asr_s": 0.1, "rtf": 0.08,
+                    }
+                },
+            }
+        },
+        asr_language="zh", num_threads=8,
+        vad_sig=BC.vad_settings_fingerprint(P.current_vad_settings()),
+        hotwords_sig=BC.hotwords_fingerprint(P.load_hotwords()),
+        cache_path=ghost_cache,
+        extra_fp_fn=P._punct_extra_fp,
+    )
+    BC.project_asr_custom_from_voice_decodes(
+        [("sensevoice-small-int8", m_sv, "sense_voice")],
+        ghost_both,
+        asr_language="zh", num_threads=8,
+        vad_sig=BC.vad_settings_fingerprint(P.current_vad_settings()),
+        hotwords_sig=BC.hotwords_fingerprint(P.load_hotwords()),
+        cache_path=ghost_cache,
+        extra_fp_fn=P._punct_extra_fp,
+    )
+    tray_refreshes = []
+    orig_tray_4p = ctrl.tray
+    ctrl.tray = type("_T", (), {"refresh": lambda self: tray_refreshes.append(1)})()
+    try:
+        bc_g = ctrl.open_bench_center(initial_tab="voice", custom_dir=ghost_cdir, cache_path=ghost_cache)
+        overlay.root.update()
+        st_g = bc_g.win._center_state
+        badge_before = BC.get_tray_asr_badge("sensevoice-small-int8", "sense_voice", "zh", "zh", cache_path=ghost_cache)
+        st_g["voice"]["select_case"]("tpl_quiet_fry")
+        st_g["voice"]["enabled_var"].set(False)
+        st_g["voice"]["save_current"]()
+        overlay.root.update()
+        badge_disabled = BC.get_tray_asr_badge("sensevoice-small-int8", "sense_voice", "zh", "zh", cache_path=ghost_cache)
+        # 重新勾选 -> 利用保留的 asr_voice_decodes 0ms 瞬时恢复真声徽标
+        st_g["voice"]["enabled_var"].set(True)
+        st_g["voice"]["save_current"]()
+        overlay.root.update()
+        badge_restored = BC.get_tray_asr_badge("sensevoice-small-int8", "sense_voice", "zh", "zh", cache_path=ghost_cache)
+        bc_g.close()
+        overlay.root.update()
+        check("4p disabling last scope='both' clip clears ghost tray badge & re-enabling restores it in 0ms from asr_voice_decodes",
+              badge_before == "真声100%" and badge_disabled == "" and badge_restored == "真声100%" and len(tray_refreshes) >= 2,
+              repr((badge_before, badge_disabled, badge_restored, len(tray_refreshes))))
+    finally:
+        ctrl.tray = orig_tray_4p
+
     # 英文界面开窗无异常且 Tab 1 按钮无裁切
     i18n.init("en")
     bc_en = ctrl.open_bench_center(initial_tab="voice", custom_dir=cdir, cache_path=cache_p)

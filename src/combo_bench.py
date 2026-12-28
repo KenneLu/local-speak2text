@@ -130,13 +130,19 @@ def run_combo_benchmark(
     on_detail_progress=None,
     asr_engine_factory=None,
     llm_endpoint_factory=None,
+    cache_path=None,
+    use_voice_cache=False,
+    force_redecode_asr=False,
 ):
-    """执行两阶段 O(M + N) 端到端 ASR × LLM 组合实战评测。
+    """执行两阶段 O(M + N) 端到端 ASR × LLM 组合实战评测（阶段一复用统一真声解码通道）。
 
     参数：
-      asr_models:  [(name, model_dir, model_type), ...]
-      llm_models:  [(stem, gguf_path, size_mb), ...]
-      cases:       来自 bench_cache.load_runnable_voice_cases 的已录用例列表
+      asr_models:        [(name, model_dir, model_type), ...]
+      llm_models:        [(stem, gguf_path, size_mb), ...]
+      cases:             来自 bench_cache.load_runnable_voice_cases 的已录用例列表
+      cache_path:        可选缓存文件路径（与 use_voice_cache=True 配合实现 Tab 2/Tab 3 双向复用）
+      use_voice_cache:   是否读写 bench-cache.json 的 asr_voice_decodes 统一真声解码缓存
+      force_redecode_asr:是否强制跳过真声解码缓存重新走 ASR
     """
     def _cancelled():
         return cancel_event is not None and cancel_event.is_set()
@@ -187,60 +193,47 @@ def run_combo_benchmark(
         except Exception:
             pass
 
-    # ---------- 阶段一：M 次 ASR（每款 ASR 只解码 1 遍，缓存原稿） ----------
-    asr_stage_outputs = []  # [(name, path, mtype, ok, err, per_case_list)]
+    # ---------- 阶段一：调用统一真声解码通道（自动复用 asr_voice_decodes 缓存，只补解缺失/过期条） ----------
     results = []
 
-    for a_idx, (a_name, a_path, a_type) in enumerate(asr_models, 1):
-        if _cancelled():
-            return {"cancelled": True, "results": results}
-        _emit("load", a_idx, n_asr, f"ASR: {a_name}", 0, n_cases, "", "")
-        eng = None
-        per_case = []
-        a_ok = True
-        a_err = ""
-        try:
-            eng = asr_engine_factory(a_path) if asr_engine_factory is not None else pipeline.AsrEngine(model_dir=a_path)
-            done_steps += 1
-            if _cancelled():
-                return {"cancelled": True, "results": results}
-            # 用首个用例预热 ONNX 会话
-            eng.recognize(cases[0]["samples"][: min(len(cases[0]["samples"]), pipeline.SAMPLE_RATE * 2)])
-            for c_idx, clip in enumerate(cases, 1):
-                if _cancelled():
-                    return {"cancelled": True, "results": results}
-                title = clip.get("title") or clip.get("label_zh") or clip["id"]
-                _emit("case", a_idx, n_asr, f"ASR: {a_name}", c_idx, n_cases, title, title)
-                tc0 = time.perf_counter()
-                raw_txt = pipeline.transcribe_clip_realistic(
-                    eng, clip["samples"], use_vad=True, cancel_event=cancel_event
-                )
-                asr_s = round(time.perf_counter() - tc0, 3)
-                if _cancelled():
-                    return {"cancelled": True, "results": results}
-                per_case.append({
-                    "id": clip["id"],
-                    "title": title,
-                    "scope": clip.get("scope", "both"),
-                    "wav_path": clip.get("wav_path", ""),
-                    "dur": round(float(clip.get("dur") or 0.0), 2),
-                    "expected": clip.get("expected_text") or clip.get("ref_text") or "",
-                    "raw_asr": raw_txt,
-                    "final_text": raw_txt,
-                    "asr_s": asr_s,
-                    "llm_s": 0.0,
-                    "total_s": asr_s,
-                    "polish_status": "plain",
-                })
-                done_steps += 1
-        except Exception as exc:
-            a_ok = False
-            a_err = str(exc)
-            done_steps += max(0, n_cases - len(per_case))
-        finally:
-            eng = None
-            gc.collect()
+    def _on_asr_load(a_idx, m_tot, a_name, _a_path, _a_type, from_c):
+        nonlocal done_steps
+        lbl_zh = "复用真声解码" if from_c else ""
+        lbl_en = "Cached ASR" if from_c else ""
+        _emit("load", a_idx, m_tot, f"ASR: {a_name}", 0, n_cases, lbl_zh, lbl_en)
+        done_steps += 1
 
+    def _on_asr_step(a_idx, m_tot, a_name, c_idx, c_tot, clip, from_c):
+        nonlocal done_steps
+        title = clip.get("title") or clip.get("label_zh") or clip["id"]
+        lbl_zh = ("复用真声解码 · " + title) if from_c else title
+        lbl_en = ("Cached ASR · " + title) if from_c else title
+        _emit("case", a_idx, m_tot, f"ASR: {a_name}", c_idx, c_tot, lbl_zh, lbl_en)
+        done_steps += 1
+
+    cancelled_asr, decoded_asr = pipeline.decode_voice_clips_cached(
+        asr_models,
+        cases,
+        cache_path=cache_path,
+        use_cache=use_voice_cache,
+        force_retest=force_redecode_asr,
+        cancel_event=cancel_event,
+        on_model_load=_on_asr_load,
+        on_clip_step=_on_asr_step,
+        asr_engine_factory=asr_engine_factory,
+    )
+    if cancelled_asr or _cancelled():
+        return {"cancelled": True, "results": results}
+
+    asr_stage_outputs = []
+    reused_asr_clips = 0
+    decoded_asr_clips = 0
+    for a_name, a_path, a_type, a_ok, a_err, _load_s, per_case in decoded_asr:
+        for pc in per_case:
+            if pc.get("from_cache"):
+                reused_asr_clips += 1
+            else:
+                decoded_asr_clips += 1
         asr_stage_outputs.append((a_name, a_path, a_type, a_ok, a_err, per_case))
         if include_plain_asr:
             plain_cases = [dict(x) for x in per_case]
@@ -396,6 +389,27 @@ def run_combo_benchmark(
     if _cancelled():
         return {"cancelled": True, "results": results}
 
+    # 阶段一已把全部真声写入 asr_voice_decodes；若含照稿实读 (scope='both') 条目，自动投影回写 asr_custom 与托盘真声徽标
+    synced_asr_custom = 0
+    if use_voice_cache:
+        both_cases = [c for c in cases if c.get("scope", "both") == "both"]
+        if both_cases:
+            try:
+                import bench_cache as _bc
+                projected = _bc.project_asr_custom_from_voice_decodes(
+                    asr_models,
+                    both_cases,
+                    asr_language=str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh"),
+                    num_threads=int(getattr(pipeline, "NUM_THREADS_CFG", 8)),
+                    vad_sig=_bc.vad_settings_fingerprint(pipeline.current_vad_settings()),
+                    hotwords_sig=_bc.hotwords_fingerprint(pipeline.load_hotwords()),
+                    cache_path=cache_path,
+                    extra_fp_fn=pipeline._punct_extra_fp,
+                )
+                synced_asr_custom = len(projected)
+            except Exception as exc:
+                pipeline.perf_log("project asr_custom after combo failed: %s" % exc)
+
     # 按最终字准降序 -> 分点格式达成度降序 -> 总等待耗时升序排列（失败沉底）
     results.sort(
         key=lambda r: (
@@ -413,6 +427,9 @@ def run_combo_benchmark(
         "total_audio_sec": total_audio_sec,
         "asr_count": n_asr,
         "llm_count": n_llm,
+        "reused_asr_clips": reused_asr_clips,
+        "decoded_asr_clips": decoded_asr_clips,
+        "synced_asr_custom": synced_asr_custom,
         "results": results,
         "best_combo_id": best_id,
     }

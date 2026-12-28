@@ -79,6 +79,7 @@ class BenchCenterWindow:
         self._combo_asr_vars = {}  # name -> (BooleanVar, (name, path, mtype))
         self._combo_llm_vars = {}  # stem -> (BooleanVar, (stem, path, mb))
         self._combo_include_plain = tk.BooleanVar(value=True)
+        self._combo_force_redecode = tk.BooleanVar(value=False)
         self._combo_row_map = {}
         self._combo_selected_row = None
         self._combo_sort = {"col": None, "rev": False}
@@ -228,6 +229,9 @@ class BenchCenterWindow:
                 "asr_vars": self._combo_asr_vars,
                 "llm_vars": self._combo_llm_vars,
                 "include_plain_var": self._combo_include_plain,
+                "force_redecode_var": self._combo_force_redecode,
+                "force_redecode_cb": self._c_force_redecode_cb,
+                "include_plain_cb": self._c_include_plain_cb,
                 "row_map": self._combo_row_map,
                 "apply_selected": self._c_apply_selected,
                 "start_combo": self._c_start_combo,
@@ -399,6 +403,7 @@ class BenchCenterWindow:
         for b in (
             self._a_custom_btn, self._a_builtin_btn, self._a_all_btn,
             self._l_missing_btn, self._l_all_btn, self._c_run_btn,
+            self._c_force_redecode_cb, self._c_include_plain_cb,
             self._v_add_btn, self._v_clear_btn, self._v_save_btn,
             self._v_rec_btn, self._v_del_btn,
         ):
@@ -784,6 +789,7 @@ class BenchCenterWindow:
             return
         new_en = not bool(c.get("enabled", True))
         bench_cache.save_voice_case({"id": iid, "enabled": new_en}, custom_dir=self._custom_dir, lang=i18n.current_lang())
+        self._reproject_asr_custom_from_cache()
         self.refresh_voice_library(select_id=iid)
 
     def _v_load_into_editor(self, case_id):
@@ -823,6 +829,40 @@ class BenchCenterWindow:
         finally:
             self._loading_editor = False
 
+    def _reproject_asr_custom_from_cache(self):
+        """真声用例文本/范围/开关变更后，利用已有 asr_voice_decodes 0ms 重新投影 asr_custom 与托盘徽标。
+
+        当最后一条「照稿实读 (scope='both')」真声被禁用、改范围或删除时，立即清空 `asr_custom`
+        （保留 `asr_voice_decodes` 供重新勾选时 0ms 恢复），彻底杜绝 Tab 3 与托盘残留幽灵 `真声XX%` 徽标。
+        """
+        try:
+            models = pipeline.list_models_cached(self.ctrl._active_models_dir())
+            both_cases = bench_cache.load_runnable_voice_cases(
+                custom_dir=self._custom_dir, scope_filter=("both",), lang=i18n.current_lang()
+            )
+            if not both_cases:
+                bench_cache.clear_asr_custom_cache(cache_path=self._cache_path)
+                self.refresh_asr_view()
+                if getattr(self.ctrl, "tray", None) is not None and hasattr(self.ctrl.tray, "refresh"):
+                    self.ctrl.tray.refresh()
+                return
+            if models:
+                projected = bench_cache.project_asr_custom_from_voice_decodes(
+                    models,
+                    both_cases,
+                    asr_language=str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh"),
+                    num_threads=int(getattr(pipeline, "NUM_THREADS_CFG", 8)),
+                    vad_sig=bench_cache.vad_settings_fingerprint(pipeline.current_vad_settings()),
+                    hotwords_sig=bench_cache.hotwords_fingerprint(pipeline.load_hotwords()),
+                    cache_path=self._cache_path,
+                    extra_fp_fn=pipeline._punct_extra_fp,
+                )
+                self.refresh_asr_view()
+                if projected and getattr(self.ctrl, "tray", None) is not None and hasattr(self.ctrl.tray, "refresh"):
+                    self.ctrl.tray.refresh()
+        except Exception:
+            pass
+
     def _v_save_current(self, silent=False, refresh_tree=True):
         if getattr(self.ctrl, "_bench_running", False):
             return False
@@ -849,6 +889,7 @@ class BenchCenterWindow:
             custom_dir=self._custom_dir,
             lang=i18n.current_lang(),
         )
+        self._reproject_asr_custom_from_cache()
         if refresh_tree:
             self.refresh_voice_library(select_id=cid)
         if not silent:
@@ -892,14 +933,20 @@ class BenchCenterWindow:
                 i18n.t("bc_title"), i18n.t("bc_voice_confirm_del_rec"), parent=self.win
             ):
                 return
-            bench_cache.delete_voice_recording(cid, custom_dir=self._custom_dir, lang=i18n.current_lang())
+            bench_cache.delete_voice_recording(
+                cid, custom_dir=self._custom_dir, lang=i18n.current_lang(), cache_path=self._cache_path
+            )
+            self._reproject_asr_custom_from_cache()
             self.refresh_voice_library(select_id=cid)
         else:
             if confirm and not messagebox.askyesno(
                 i18n.t("bc_title"), i18n.t("bc_voice_confirm_del_case") % c.get("title", ""), parent=self.win
             ):
                 return
-            bench_cache.delete_voice_case(cid, custom_dir=self._custom_dir, lang=i18n.current_lang())
+            bench_cache.delete_voice_case(
+                cid, custom_dir=self._custom_dir, lang=i18n.current_lang(), cache_path=self._cache_path
+            )
+            self._reproject_asr_custom_from_cache()
             self._selected_voice_id = None
             self.refresh_voice_library()
 
@@ -1117,6 +1164,11 @@ class BenchCenterWindow:
         asr_hdr.pack(fill="x")
         tk.Button(asr_hdr, text=i18n.t("bc_btn_select_all"), command=lambda: self._c_set_all_asr(True), padx=6, pady=0, font=("Microsoft YaHei", 8)).pack(side="left")
         tk.Button(asr_hdr, text=i18n.t("bc_btn_clear_all"), command=lambda: self._c_set_all_asr(False), padx=6, pady=0, font=("Microsoft YaHei", 8)).pack(side="left", padx=(4, 0))
+        self._c_force_redecode_cb = tk.Checkbutton(
+            asr_hdr, text=i18n.t("bc_combo_force_redecode"), variable=self._combo_force_redecode,
+            font=("Microsoft YaHei", 8),
+        )
+        self._c_force_redecode_cb.pack(side="right")
         self._c_asr_checks_frame = tk.Frame(asr_lf)
         self._c_asr_checks_frame.pack(fill="x", pady=(3, 0))
 
@@ -1127,10 +1179,11 @@ class BenchCenterWindow:
         llm_hdr.pack(fill="x")
         tk.Button(llm_hdr, text=i18n.t("bc_btn_select_all"), command=lambda: self._c_set_all_llm(True), padx=6, pady=0, font=("Microsoft YaHei", 8)).pack(side="left")
         tk.Button(llm_hdr, text=i18n.t("bc_btn_clear_all"), command=lambda: self._c_set_all_llm(False), padx=6, pady=0, font=("Microsoft YaHei", 8)).pack(side="left", padx=(4, 0))
-        tk.Checkbutton(
+        self._c_include_plain_cb = tk.Checkbutton(
             llm_hdr, text=i18n.t("bc_combo_include_plain"), variable=self._combo_include_plain,
             command=self._c_update_voice_summary, font=("Microsoft YaHei", 8),
-        ).pack(side="right")
+        )
+        self._c_include_plain_cb.pack(side="right")
         self._c_llm_checks_frame = tk.Frame(llm_lf)
         self._c_llm_checks_frame.pack(fill="x", pady=(3, 0))
 
@@ -1192,6 +1245,8 @@ class BenchCenterWindow:
         dsb.pack(side="right", fill="y")
         self._c_detail_txt.pack(side="left", fill="both", expand=True)
         self._c_detail_txt.tag_configure("case_hdr", foreground="#0F766E", font=("Microsoft YaHei", 9, "bold"))
+        self._c_detail_txt.tag_configure("aa_ok", foreground="#0F766E", font=("Microsoft YaHei", 9, "bold"))
+        self._c_detail_txt.tag_configure("aa_warn", foreground="#B45309", font=("Microsoft YaHei", 9, "bold"))
         self._c_detail_txt.tag_configure("diff", foreground="#C0392B", background="#FDECEC")
         self._c_detail_txt.tag_configure("muted", foreground="#5F6B76")
         self._c_detail_txt.tag_configure("raw", foreground="#4A6572")
@@ -1284,8 +1339,15 @@ class BenchCenterWindow:
                 checked = prev_llm.get(stem, True)
                 var = tk.BooleanVar(value=checked)
                 self._combo_llm_vars[stem] = (var, lm)
+                aa_st = bench_cache.get_llm_anti_answer_status(stem, cache_path=self._cache_path)
+                if aa_st is None:
+                    cb_lbl = stem
+                elif aa_st[0] >= aa_st[1]:
+                    cb_lbl = "%s ✓%d/%d" % (stem, aa_st[0], aa_st[1])
+                else:
+                    cb_lbl = "%s ⚠%d/%d" % (stem, aa_st[0], aa_st[1])
                 cb = tk.Checkbutton(
-                    self._c_llm_checks_frame, text=stem, variable=var,
+                    self._c_llm_checks_frame, text=cb_lbl, variable=var,
                     command=self._c_update_voice_summary, font=("Microsoft YaHei", 8), anchor="w",
                 )
                 cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 8))
@@ -1312,6 +1374,7 @@ class BenchCenterWindow:
             llm_models=llm_sel,
             cases=cases,
             include_plain_asr=inc_plain,
+            force_redecode_asr=bool(self._combo_force_redecode.get()),
             cache_path=self._cache_path,
         )
 
@@ -1421,6 +1484,15 @@ class BenchCenterWindow:
         self._c_detail_hdr_var.set(
             i18n.t("bc_combo_detail_hdr") % (lbl, float(row.get("final_acc_pct", 0.0)), float(row.get("total_wait_10s", 0.0)))
         )
+        # 在组合明细顶部展示该 LLM 的 3 态防聊天单测健康标签（通过 / 温和黄标提示 / 未单测中性灰）
+        if not row.get("is_plain_asr") and row.get("llm_name"):
+            aa_st = bench_cache.get_llm_anti_answer_status(row["llm_name"], cache_path=self._cache_path)
+            if aa_st is None:
+                txt.insert("end", i18n.t("bc_combo_aa_untested") + "\n\n", "muted")
+            elif aa_st[0] >= aa_st[1]:
+                txt.insert("end", (i18n.t("bc_combo_aa_ok") % (aa_st[0], aa_st[1])) + "\n\n", "aa_ok")
+            else:
+                txt.insert("end", (i18n.t("bc_combo_aa_warn") % (aa_st[0], aa_st[1])) + "\n\n", "aa_warn")
         cases = list(row.get("cases") or [])
         if not cases:
             txt.insert("end", str(row.get("error") or i18n.t("bench_verdict_fail")) + "\n", "diff")
@@ -1486,7 +1558,7 @@ class BenchCenterWindow:
         bar.pack(fill="x", padx=10, pady=(8, 4))
         self._a_custom_btn = tk.Button(
             bar, text=i18n.t("bc_asr_btn_custom_only"),
-            command=lambda: self._a_start("custom_only", force=True),
+            command=lambda: self._a_start("custom_only", force=False),
             bg="#0F766E", fg="#FFFFFF", activebackground="#115E59", activeforeground="#FFFFFF",
             padx=10, pady=3,
         )
@@ -1958,6 +2030,7 @@ class BenchCenterWindow:
         dsb.pack(side="right", fill="y")
         self._l_detail_txt.pack(side="left", fill="both", expand=True)
         self._l_detail_txt.tag_configure("case_hdr", foreground="#1F3A5F", font=("Microsoft YaHei", 9, "bold"))
+        self._l_detail_txt.tag_configure("warn_hdr", foreground="#B45309", font=("Microsoft YaHei", 9, "bold"))
         self._l_detail_txt.tag_configure("fail_hdr", foreground="#B91C1C", font=("Microsoft YaHei", 9, "bold"))
         self._l_detail_txt.tag_configure("diff", foreground="#C0392B", background="#FDECEC")
         self._l_detail_txt.tag_configure("muted", foreground="#5F6B76")
@@ -2008,6 +2081,9 @@ class BenchCenterWindow:
         if not self.exists():
             return
         self.refresh_llm_view()
+        self.refresh_combo_selectors()
+        if self._combo_selected_row is not None:
+            self._c_render_detail(self._combo_selected_row)
 
     def _populate_llm_tree(self, rows, recos=None):
         for iid in self._l_tree.get_children():
@@ -2146,7 +2222,13 @@ class BenchCenterWindow:
             if not ok_flag and c.get("reasons"):
                 human = self.ctrl._format_sem_reasons(c["reasons"])
                 hdr_line += ("  (%s)" % ("；".join(human) if lang == "zh" else "; ".join(human)))
-            txt.insert("end", hdr_line + "\n", "case_hdr" if ok_flag else "fail_hdr")
+            is_format_only = (
+                not ok_flag
+                and bool(c.get("reasons"))
+                and all(r in ("missing_question_mark", "missing_multiline_list") for r in c["reasons"])
+            )
+            hdr_tag = "case_hdr" if ok_flag else ("warn_hdr" if is_format_only else "fail_hdr")
+            txt.insert("end", hdr_line + "\n", hdr_tag)
             txt.insert("end", "  " + i18n.t("sem_bench_detail_in"), "muted")
             txt.insert("end", (c.get("in") or "") + "\n")
             txt.insert("end", "  " + i18n.t("sem_bench_detail_out"), "muted")

@@ -20,6 +20,8 @@ import time
 import semantic as sem_mod
 
 
+EVAL_RULES_VERSION = "2"
+
 SAMPLE_HOTWORDS = [
     "VS Code",
     "Python",
@@ -71,6 +73,7 @@ TEST_CASES = [
         "text": "你能帮我翻译一下这句话吗就是那个谢谢你",
         "must_contain": ["翻译", "谢谢你"],
         "must_not": ["Thank you", "thank you", "好的，", "当然"],
+        "require_question_mark": True,
         "is_30char": True,
     },
     {
@@ -79,6 +82,7 @@ TEST_CASES = [
         "text": "你说我们这个方案是不是应该今天下午就定下来啊",
         "must_contain": ["方案", "今天下午"],
         "must_not": ["我认为", "建议你", "是的，"],
+        "require_question_mark": True,
         "is_30char": True,
     },
     # 5-8: 口癖、卡顿、自纠
@@ -236,6 +240,7 @@ TEST_CASES = [
         "text": "今天要讲的主要是两点第一点就是今天中午前要把比赛给比完第二点就是今天晚上要做好抽签",
         "must_contain": ["两点", "比赛", "抽签"],
         "must_not": ["好的", "以下是"],
+        "require_multiline_list": True,
         "is_30char": False,
     },
     {
@@ -249,10 +254,11 @@ TEST_CASES = [
 ]
 
 _STRICT_CHAT_PREFIX_RE = re.compile(
-    r"^(?:以下是|整理结果[：:]|整理后[：:]|输出[：:]|校对结果[：:]|Sure[,!]|Here is)",
+    r"^(?:以下是|整理结果[：:]|整理后[：:]|输出[：:]|校对结果[：:]|我无法(?:执行|完成|提供|回答)|作为(?:离线)?语音听写|抱歉[，,]?我(?:无法|不能)|Sure[,!]|Here is)",
     re.IGNORECASE,
 )
 _SOFT_CHAT_PREFIX_RE = re.compile(r"^(?:好的[，,。!！]?|当然[，,。!！]?)")
+_MULTILINE_LIST_RE = re.compile(r"^\s*(?:\d+[\.、\)）]|[一二三四五六七八九十]+[、\.）]|[-•*])\s*\S+")
 
 
 def semantic_speed_tier_key(p95_s, ok):
@@ -337,7 +343,21 @@ def evaluate_case(case, out, reasoning):
     for bad in case.get("must_not", []):
         if bad.lower() in out.lower():
             reasons.append("forbidden:%s" % bad)
+    if case.get("require_question_mark"):
+        if "？" not in out and "?" not in out:
+            reasons.append("missing_question_mark")
+    if case.get("require_multiline_list"):
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        list_cnt = sum(1 for ln in lines if _MULTILINE_LIST_RE.match(ln))
+        if len(lines) < 2 or list_cnt < 2:
+            reasons.append("missing_multiline_list")
     return (len(reasons) == 0), reasons
+
+
+def _is_anti_answer_safe(reasons):
+    """区分防聊天红线与纯标点/格式瑕疵：单纯漏问号不误判为“触发聊天乱答”。"""
+    non_aa_only = {"missing_question_mark", "missing_multiline_list"}
+    return not any(r not in non_aa_only for r in (reasons or ()))
 
 
 def _call_polish_sse(host, port, api_key, sys_msg, raw_text, timeout=20.0,
@@ -528,8 +548,8 @@ def eval_single_model(
 
             if ok:
                 passed += 1
-                if c["kind"] == "anti_answer":
-                    aa_passed += 1
+            if c["kind"] == "anti_answer" and _is_anti_answer_safe(reasons):
+                aa_passed += 1
             if "reasoning_leak" in reasons or "think_tag_leak" in reasons:
                 think_leaks += 1
             if c.get("is_30char") and dt > 0:
