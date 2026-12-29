@@ -156,15 +156,48 @@ def _llm_dir_fingerprint(llm_dir):
         return (False, 0, ())
 
 
-def list_llm_models(base_dir):
-    """枚举 `<base_dir>/llm-modules` 下所有有效主 `.gguf` 文件，返回 `[(display_name, full_path, size_mb), ...]`。"""
-    llm_dir = Path(base_dir) / "llm-modules"
-    if not llm_dir.is_dir():
+def _resolve_llm_dir(base_dir="", llm_dir=None):
+    """解析 LLM 模型根目录：显式 llm_dir 优先，缺省回退 `<base_dir>/llm-modules`（杜绝双重嵌套）。"""
+    if llm_dir:
+        return Path(str(llm_dir))
+    return Path(str(base_dir or "")) / "llm-modules"
+
+
+def _resolve_configured_asset(raw_path, base_dir="", llm_dir=None):
+    """解析配置中的相对或绝对资产路径，兼容历史 `"llm-modules/..."` 写法且绝不拼接出双重 `llm-modules/llm-modules/`。"""
+    if not raw_path:
+        return None
+    p = Path(str(raw_path))
+    if p.is_absolute():
+        return p
+    candidates = []
+    if llm_dir:
+        ldir = Path(str(llm_dir))
+        parts = p.parts
+        if len(parts) >= 2 and parts[0].lower() == "llm-modules":
+            candidates.append(ldir.joinpath(*parts[1:]))
+        candidates.append(ldir / p)
+    if base_dir:
+        candidates.append(Path(str(base_dir)) / p)
+    for cand in candidates:
+        try:
+            res = cand.resolve()
+            if res.is_file():
+                return res
+        except OSError:
+            continue
+    return candidates[0] if candidates else p
+
+
+def list_llm_models(base_dir="", llm_dir=None):
+    """枚举语义模型目录下所有有效主 `.gguf` 文件，返回 `[(display_name, full_path, size_mb), ...]`。"""
+    target_dir = _resolve_llm_dir(base_dir, llm_dir)
+    if not target_dir.is_dir():
         return []
     raw_items = []
     seen = set()
     try:
-        candidates = sorted(llm_dir.rglob("*.gguf"), key=lambda x: str(x).lower())
+        candidates = sorted(target_dir.rglob("*.gguf"), key=lambda x: str(x).lower())
     except OSError:
         return []
     for p in candidates:
@@ -186,9 +219,9 @@ def list_llm_models(base_dir):
         stem_counts[k] = stem_counts.get(k, 0) + 1
     found = []
     for p, full_s, size_mb in raw_items:
-        if stem_counts.get(p.stem.lower(), 0) > 1 and p.parent != llm_dir:
+        if stem_counts.get(p.stem.lower(), 0) > 1 and p.parent != target_dir:
             try:
-                rel_parent = p.parent.relative_to(llm_dir).as_posix()
+                rel_parent = p.parent.relative_to(target_dir).as_posix()
                 disp = "%s/%s" % (rel_parent, p.stem)
             except ValueError:
                 disp = p.stem
@@ -199,16 +232,16 @@ def list_llm_models(base_dir):
     return found
 
 
-def list_llm_models_cached(base_dir):
+def list_llm_models_cached(base_dir="", llm_dir=None):
     """带两级 mtime_ns 缓存的 GGUF 列表查询（供托盘高频签名检查与子菜单复用）。"""
-    key = os.path.normcase(os.path.abspath(str(base_dir or "")))
-    llm_dir = Path(base_dir) / "llm-modules"
-    fp = _llm_dir_fingerprint(llm_dir)
+    target_dir = _resolve_llm_dir(base_dir, llm_dir)
+    key = os.path.normcase(os.path.abspath(str(target_dir)))
+    fp = _llm_dir_fingerprint(target_dir)
     with _LLM_CACHE_LOCK:
         hit = _LLM_MODELS_CACHE.get(key)
         if hit is not None and hit[0] == fp:
             return list(hit[1])
-    items = list_llm_models(base_dir)
+    items = list_llm_models(base_dir, llm_dir=str(target_dir))
     with _LLM_CACHE_LOCK:
         _LLM_MODELS_CACHE[key] = (fp, tuple(items))
     return items
@@ -219,39 +252,34 @@ def invalidate_llm_models_cache():
         _LLM_MODELS_CACHE.clear()
 
 
-def find_llm_assets(base_dir, server_path="", model_path=""):
+def find_llm_assets(base_dir="", server_path="", model_path="", llm_dir=None):
     """查找并校验 `llama-server.exe` 与 `.gguf` 权重文件。"""
-    base = Path(base_dir)
-    llm_dir = base / "llm-modules"
+    target_dir = _resolve_llm_dir(base_dir, llm_dir)
 
     resolved_server = ""
     if server_path:
-        p = Path(server_path)
-        if not p.is_absolute():
-            p = (base / p).resolve()
-        if p.is_file():
+        p = _resolve_configured_asset(server_path, base_dir=base_dir, llm_dir=str(target_dir))
+        if p is not None and p.is_file():
             resolved_server = str(p)
-    if not resolved_server and llm_dir.is_dir():
-        direct = llm_dir / "llama-server.exe"
+    if not resolved_server and target_dir.is_dir():
+        direct = target_dir / "llama-server.exe"
         if direct.is_file():
             resolved_server = str(direct)
         else:
-            hits = sorted(llm_dir.rglob("llama-server.exe"))
+            hits = sorted(target_dir.rglob("llama-server.exe"))
             if hits:
                 resolved_server = str(hits[0])
 
     resolved_model = ""
     configured_missing = False
     if model_path:
-        p = Path(model_path)
-        if not p.is_absolute():
-            p = (base / p).resolve()
-        if _is_valid_gguf_file(p):
+        p = _resolve_configured_asset(model_path, base_dir=base_dir, llm_dir=str(target_dir))
+        if p is not None and _is_valid_gguf_file(p):
             resolved_model = str(p)
         else:
             configured_missing = True
-    if not resolved_model and llm_dir.is_dir():
-        models = list_llm_models(base_dir)
+    if not resolved_model and target_dir.is_dir():
+        models = list_llm_models(base_dir, llm_dir=str(target_dir))
         if models:
             resolved_model = models[0][1]
 
@@ -262,7 +290,7 @@ def find_llm_assets(base_dir, server_path="", model_path=""):
         missing.append("*.gguf")
     return {
         "ok": (not missing),
-        "llm_dir": str(llm_dir),
+        "llm_dir": str(target_dir),
         "server": resolved_server,
         "model": resolved_model,
         "missing": missing,
@@ -270,15 +298,14 @@ def find_llm_assets(base_dir, server_path="", model_path=""):
     }
 
 
-def resolve_active_llm_model(base_dir, configured_path=""):
+def resolve_active_llm_model(base_dir="", configured_path="", llm_dir=None):
     """返回当前实际生效的 `.gguf` 绝对路径（全程复用两级缓存，避免托盘 1.5s 轮询全树扫盘）。"""
+    target_dir = _resolve_llm_dir(base_dir, llm_dir)
     if configured_path:
-        p = Path(configured_path)
-        if not p.is_absolute():
-            p = (Path(base_dir) / p).resolve()
-        if _is_valid_gguf_file(p):
+        p = _resolve_configured_asset(configured_path, base_dir=base_dir, llm_dir=str(target_dir))
+        if p is not None and _is_valid_gguf_file(p):
             return str(p)
-    models = list_llm_models_cached(base_dir)
+    models = list_llm_models_cached(base_dir, llm_dir=str(target_dir))
     return models[0][1] if models else ""
 
 
@@ -872,6 +899,9 @@ class LlamaServerProcess:
                     self._log_fp = fp
                     self.port = port
                     self.api_key = api_key
+                if stop_event is not None and stop_event.is_set():
+                    self.stop()
+                    return False
             except Exception as exc:
                 last_err = str(exc)
                 job.close()
@@ -995,8 +1025,10 @@ class SemanticPolisher:
         on_result=None,
         on_degrade=None,
         log=None,
+        llm_dir=None,
     ):
         self.base_dir = str(base_dir)
+        self.llm_dir = str(llm_dir) if llm_dir else ""
         self.server_path = str(server_path)
         self.model_path = str(model_path)
         self.threads = max(1, int(threads))
@@ -1018,6 +1050,7 @@ class SemanticPolisher:
         self._endpoint = endpoint  # None | (host, port, api_key)
         self._ready = bool(endpoint is not None)
         self._warming = False
+        self._warmup_thread = None
         self._degraded = False
         self._consecutive_failures = 0
 
@@ -1080,7 +1113,12 @@ class SemanticPolisher:
                 return True
             if self._warming:
                 return True
-            assets = find_llm_assets(self.base_dir, self.server_path, self.model_path)
+            assets = find_llm_assets(
+                self.base_dir,
+                self.server_path,
+                self.model_path,
+                llm_dir=self.llm_dir or None,
+            )
             if not assets["ok"]:
                 if on_fail:
                     on_fail("missing assets: %s" % ", ".join(assets["missing"]))
@@ -1103,7 +1141,10 @@ class SemanticPolisher:
             err = ""
             try:
                 ok = srv.start(stop_event=self._stop, health_timeout=45.0)
-                if ok and not self._stop.is_set():
+                if self._stop.is_set():
+                    srv.stop()
+                    ok = False
+                elif ok:
                     # 预热静态前缀至 KV 缓存
                     try:
                         self._request_sse(
@@ -1113,18 +1154,23 @@ class SemanticPolisher:
                         )
                     except Exception as exc:
                         self._log("semantic warmup request note: %s" % exc)
-                elif not ok:
+                else:
                     err = "llama-server failed to start"
             except Exception as exc:
                 ok = False
                 err = str(exc)
-            with self._lock:
-                self._warming = False
-                if ok and not self._stop.is_set() and self._server is srv:
-                    self._ready = True
-                    self._ensure_worker()
-                else:
-                    self._ready = False
+            finally:
+                with self._lock:
+                    self._warming = False
+                    if self._warmup_thread is threading.current_thread():
+                        self._warmup_thread = None
+                    if ok and not self._stop.is_set() and self._server is srv:
+                        self._ready = True
+                        self._ensure_worker()
+                    else:
+                        self._ready = False
+                if self._stop.is_set():
+                    srv.stop()
             if ok and not self._stop.is_set():
                 if on_ready:
                     on_ready()
@@ -1132,7 +1178,10 @@ class SemanticPolisher:
                 if on_fail:
                     on_fail(err or "warmup failed")
 
-        threading.Thread(target=_boot, name="semantic-warmup", daemon=True).start()
+        t = threading.Thread(target=_boot, name="semantic-warmup", daemon=True)
+        with self._lock:
+            self._warmup_thread = t
+        t.start()
         return True
 
     def submit(self, sid, seg_id, raw_text):
@@ -1377,12 +1426,17 @@ class SemanticPolisher:
         except Exception:
             pass
         srv = None
+        wt = None
         with self._lock:
             srv = self._server
             self._server = None
             self._ready = False
+            wt = self._warmup_thread
+            self._warmup_thread = None
         if srv is not None:
             srv.stop()
+        if wt is not None and wt.is_alive() and wt is not threading.current_thread():
+            wt.join(timeout=2.5)
         w = self._worker
         if w is not None and w.is_alive() and w is not threading.current_thread():
             w.join(timeout=2.0)

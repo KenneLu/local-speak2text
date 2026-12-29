@@ -54,8 +54,9 @@ def _is_active_asr_path(model_path):
 
 def _active_llm_norm(ctrl):
     base_dir = str(getattr(pipeline, "BASE_DIR", ""))
+    llm_dir = ctrl._llm_models_dir() if hasattr(ctrl, "_llm_models_dir") else pipeline.resolve_llm_models_dir()
     active = semantic_mod.resolve_active_llm_model(
-        base_dir, getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+        base_dir, getattr(pipeline, "SEMANTIC_MODEL_PATH", ""), llm_dir=llm_dir
     )
     return _norm_path(active) if active else ""
 
@@ -673,8 +674,9 @@ class BenchCenterWindow:
         asr_name = os.path.basename(os.path.normpath(asr_dir)) if asr_dir else "-"
         sem_on = bool(getattr(pipeline, "SEMANTIC_POLISH", False))
         base_dir = str(getattr(pipeline, "BASE_DIR", ""))
+        llm_dir = self.ctrl._llm_models_dir() if hasattr(self.ctrl, "_llm_models_dir") else pipeline.resolve_llm_models_dir()
         llm_file = semantic_mod.resolve_active_llm_model(
-            base_dir, getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+            base_dir, getattr(pipeline, "SEMANTIC_MODEL_PATH", ""), llm_dir=llm_dir
         )
         llm_stem = Path(llm_file).stem if llm_file else "-"
         if sem_on:
@@ -1419,6 +1421,10 @@ class BenchCenterWindow:
             if self.ctrl.notify:
                 self.ctrl.notify(i18n.t("notify_busy_benchmark"))
             return
+        if getattr(self.ctrl, "_migrating_models", False):
+            if self.ctrl.notify:
+                self.ctrl.notify(i18n.t("notify_busy_migrating"))
+            return
 
         rec = (
             self._recorder_factory()
@@ -1681,7 +1687,8 @@ class BenchCenterWindow:
                 cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 8))
 
         base_dir = str(getattr(pipeline, "BASE_DIR", ""))
-        llms = semantic_mod.list_llm_models_cached(base_dir)
+        llm_dir = self.ctrl._llm_models_dir() if hasattr(self.ctrl, "_llm_models_dir") else pipeline.resolve_llm_models_dir()
+        llms = semantic_mod.list_llm_models_cached(base_dir, llm_dir=llm_dir)
         cur_psig = semantic_bench.current_prompt_sig()
         if not llms:
             tk.Label(self._c_llm_checks_frame, text=i18n.t("menu_llm_models_empty"), fg="#6B7682", font=("Microsoft YaHei", 8)).pack(anchor="w")
@@ -2443,7 +2450,8 @@ class BenchCenterWindow:
         if not self.exists():
             return
         base_dir = str(getattr(pipeline, "BASE_DIR", ""))
-        llms = semantic_mod.list_llm_models_cached(base_dir)
+        llm_dir = self.ctrl._llm_models_dir() if hasattr(self.ctrl, "_llm_models_dir") else pipeline.resolve_llm_models_dir()
+        llms = semantic_mod.list_llm_models_cached(base_dir, llm_dir=llm_dir)
         cache = bench_cache.load_bench_cache(self._cache_path)
         l_sec = cache.get("llm_builtin") or {}
         cur_psig = semantic_bench.current_prompt_sig()

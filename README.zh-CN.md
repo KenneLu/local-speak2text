@@ -9,8 +9,7 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 ## 安装
 
 1. 从 [Releases](../../releases) 下载 `local-speak2text-<版本>-windows-x64.zip`，解压到任意目录。
-2. 下载 1～3 个 ASR 模型（见[模型](#模型)）放到 `asr-modules\` 文件夹——或者直接点托盘右键 → **复制 AI 一键导入模型提示词**，让 AI 助手先摸底你的电脑性能并给出 1～3 个优选方案，经你确认后自动下载并完成自测。
-3. 运行 `local-speak2text.exe`，它在托盘常驻。
+2. 运行 `local-speak2text.exe`（它在托盘常驻）。模型默认存放在数据目录 `%LOCALAPPDATA%\local-speak2text\asr-modules\` 与 `llm-modules\` 下（与程序目录解耦，避免自动更新误伤）；若希望放在 D 盘等非系统盘，可先点托盘右键 → **迁移模型目录…** 预设目标盘，再点 **复制 AI 一键导入模型提示词** 让 AI 助手摸底硬件、给出 1～3 个优选方案并在你确认后自动下载自测（也可手动放置模型，见[模型](#模型)）。
 
 ## 热键
 
@@ -22,11 +21,11 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 | 左 Ctrl+空格（`lctrl+space`） | 切换持续模式：一直说话一直出字；再按一次结束并键入（不劫持 `Ctrl+Shift+Space` 等其他组合键） |
 | Esc | 取消本次内容（不键入，保留为全局取消键） |
 
-托盘菜单（右键图标）：**使用指引**、**语音模型 ▸**（自动检测级联单选列表+实测评分徽标、**识别语言 (中文优先) ▸**、后台无卡顿切换、刷新/选目录/打开目录）、**语义整理 ▸**（顶部状态可见的开关、多 `.gguf` 体积与评分徽标单选、刷新/选文件/打开目录）、**模型评测中心…**（跨引擎唯一入口：真声用例库 / ASR+LLM 组合评测 / 语音单测 / 语义单测）、**编辑热词表…**、**复制 AI 一键导入模型提示词**（一体化实战准确度优先 ASR + 多档 LLM 硬件向导）、**打开日志目录**、**麦克风增益 (0 dB) ▸**（隐私零录音自动校准向导 + `-6 dB` 到 `+24 dB` 共 11 档 3 dB 精细前置增益）、**快捷键设置…**、**开机自启**、**English / 中文**、检查更新/立即更新、退出。
+托盘菜单（右键图标）：**使用指引**、**语音模型 ▸**（自动检测级联单选列表+实测评分徽标、**识别语言 (中文优先) ▸**、后台无卡顿切换、刷新/选目录/打开目录）、**语义整理 ▸**（顶部状态可见的开关、多 `.gguf` 体积与评分徽标单选、刷新/选文件/打开目录）、**模型评测中心…**（跨引擎唯一入口：真声用例库 / ASR+LLM 组合评测 / 语音单测 / 语义单测）、**编辑热词表…**、**复制 AI 一键导入模型提示词**（一体化实战准确度优先 ASR + 多档 LLM 硬件向导）、**打开日志目录**、**迁移模型目录…**（将 ASR / LLM 模型一键安全迁至其他盘，带实时进度条与逐文件 SHA-256 校验）、**麦克风增益 (0 dB) ▸**（隐私零录音自动校准向导 + `-6 dB` 到 `+24 dB` 共 11 档 3 dB 精细前置增益）、**快捷键设置…**、**开机自启**、**English / 中文**、检查更新/立即更新、退出。
 
 ## 模型
 
-把模型文件夹放进 `asr-modules\` 下——按文件布局与零依赖 ONNX `metadata_props` 元数据自动识别（加载前拦截错配），无需改配置：
+默认存放在 `%LOCALAPPDATA%\local-speak2text\asr-modules\`（可在托盘 **语音模型 ▸ 打开语音模型目录** 直达，或通过 **迁移模型目录…** 安全迁至 D 盘等任意路径）；把模型文件夹放进去即可按文件布局与零依赖 ONNX `metadata_props` 元数据自动识别（加载前拦截错配），无需改配置：
 
 | 目录内文件 | 识别为 | 自带标点 / ITN | 原生 `hotwords.txt` |
 |---|---|---|---|
@@ -66,7 +65,7 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 
 在托盘右键展开 **语义整理 ▸**，即可启用并管理仅监听本地回环（`127.0.0.1`）的托管 `llama-server` 子进程，在不上传任何数据的前提下自动删口癖（呃/额/嗯/那个）、结合整段上下文做谐音纠偏与自然列点，并统一消费 `hotwords.txt` 对**所有** ASR 模型（包括 `SenseVoice`、`FireRedASR2-CTC`）生效：
 
-1. 推荐直接点击托盘 **复制 AI 一键导入模型提示词**（AI 会先摸底 CPU/内存/显卡，分析推荐纯 ASR 还是快/均衡/高质多档 LLM 路线并等你确认后再下载）——或手动将 Windows x64 CPU/CUDA/Vulkan 版 `llama-server.exe` 及压缩包内**全部配套 DLL**（取自 [ggml-org/llama.cpp 发布页](https://github.com/ggml-org/llama.cpp/releases)）与 1～3 个 `Q4_K_M` `.gguf` 模型（纯 CPU 均衡推荐 `Qwen3.5-2B-Q4_K_M.gguf`，极速可选 `0.8B`，追求更高书面质量或独显可选 `4B`，可从 ModelScope 或 Hugging Face 获取）放进程序同级的 `llm-modules\` 目录；
+1. 推荐直接点击托盘 **复制 AI 一键导入模型提示词**（AI 会先摸底 CPU/内存/显卡，分析推荐纯 ASR 还是快/均衡/高质多档 LLM 路线并等你确认后再下载）——或点击托盘 **语义整理 ▸ 打开语义模型目录**（默认位于 `%LOCALAPPDATA%\local-speak2text\llm-modules\`，可经 **迁移模型目录…** 迁至其他盘），手动将 Windows x64 CPU/CUDA/Vulkan 版 `llama-server.exe` 及压缩包内**全部配套 DLL**（取自 [ggml-org/llama.cpp 发布页](https://github.com/ggml-org/llama.cpp/releases)）与 1～3 个 `Q4_K_M` `.gguf` 模型（纯 CPU 均衡推荐 `Qwen3.5-2B-Q4_K_M.gguf`，极速可选 `0.8B`，追求更高书面质量或独显可选 `4B`，可从 ModelScope 或 Hugging Face 获取）放进该目录；
 2. 在 **语义整理 ▸** 子菜单中可开关启用、单选切换多个 `.gguf` 模型（标注体积与实测评分徽标，开启态下自动后台热重启），或打开托盘 **模型评测中心…** 对本地所有 `.gguf` 运行内置 24 题口语单测与端到端 ASR+LLM 真声组合评测（支持进度/ETA/取消/后台运行、未通过用例置顶高亮与不关窗一键选用）。录音期间实时预览呈浅灰（`#8A9199`）、已识别原文呈蓝灰（`#4A6572`）；松手或结束时整段合并一次送 LLM 做自然全局整理（转纯黑 `#1F1F1F`），彻底避免按短停顿切碎导致的孤立口癖残留与前后文不联想；修改保存 `hotwords.txt` 后下次听写自动热加载生效，无需重启；
 3. 安全护栏、长句动态超时与 GPU 加速：子进程绑定 Win32 Job Object（主进程异常退出由内核原子回收零孤儿），仅经环境变量 `LLAMA_API_KEY` 传递随机鉴权令牌，支持通过 `config.json` 的 `semantic_n_gpu_layers` 启用 GPU 卸载（默认 `0` 纯 CPU，`-1` 全层卸载且异常自动回落纯 CPU），具备四重防思考与输出守卫（超时、`length` 截断或异常降级 100% 无损回退 ASR 原文）；超过 50 字的长句自动按字数线性放宽单段与收尾超时（最高 +55s），浮窗实时提示待整理字数与「按 Esc 取消」，收尾整理期间松手或重复按热键绝不打断处理，按 `Esc` 仍毫秒级打断在途 SSE 连接；并在粘贴前核对 `GetForegroundWindow()`——若整理期间切换了前台窗口，自动改走仅复制剪贴板并弹气泡提醒，杜绝误贴到聊天框或终端。
 
@@ -86,7 +85,9 @@ Windows 上的本地离线语音转文字听写工具：按住热键说话，松
 工具写入的一切都在 `%LOCALAPPDATA%\local-speak2text\`，不在解压目录里：
 
 ```text
-config.json      设置（模型目录、语言、热键调优、VAD 参数）
+asr-modules\     默认语音识别（ASR）模型目录（可经托盘「迁移模型目录…」安全迁至任意磁盘）
+llm-modules\     默认离线语义（LLM）模型与 llama-server 目录（可经「迁移模型目录…」迁至任意磁盘）
+config.json      设置（模型根目录、语言、热键调优、VAD 参数）
 hotwords.txt     热词表（每行一个词条，# 注释；托盘「编辑热词表…」一键打开）
 bench-cache.json 本地模型评测结果持久化缓存（供评测中心复用与托盘评分徽标显示）
 bench-suite\     程序化版本差分离线评测集缓存（按版本自动跳过/增量重生成）
@@ -95,11 +96,11 @@ logs\          滚动运行日志与识别耗时指标（默认不记录口述�
 logs\crash\    崩溃日志（每次独立文件，保留最近 10 份；不可写时兜底至 %TEMP%\local-speak2text\crash\）
 ```
 
-常用配置：`language`（界面语言 `zh` / `en` / `auto`）、`asr_language`（识别语言提示，默认 `zh` 兼顾中英且杜绝 `SenseVoice auto` 误切英文，可选 `auto` / `en` / `yue` / `ja` / `ko`）、`mic_gain_db`（前置麦克风 dB 增益 `-6～+24` dB，3 dB 精细步进共 11 档，带 `0.85` 连续软膝限幅，默认 `0`，向后兼容 `-10～+30`；亦可通过托盘「麦克风增益 ▸ 自动校准麦克风增益…」零录音自动匹配）、`vad_engine`（断句后端，默认内置神经 VAD `silero`，预留 `ten` 与 `rms` 兜底）、`vad_threshold`（Silero 语音激活阈值，默认 `0.35`）、`min_silence_seconds`（停顿断句秒数，新装默认 `0.95` 以包容自然思考停顿；老用户已有 `config.json` 中的数值保持不变，可按需手动调整）、`vad_onset_padding_seconds`（首段起音回填秒数，默认 `0.3`）、`semantic_polish`（离线语义整理开关，默认 `false`）、`semantic_model_path` / `semantic_n_gpu_layers`（GPU 层数卸载，默认 `0` 纯 CPU，`-1` 全层卸载并失败自动回落纯 CPU）/ `semantic_threads` / `semantic_seg_timeout_seconds`（默认 `10.0`）/ `semantic_finish_timeout_seconds`（默认 `8.0`）、`update_repo`（`用户名/仓库名`，填了才启用更新检查）、`num_threads`（ONNX 线程数——实测 16 线程 CPU 上 8 最快）、`model_dir`、`hotkey_hold`（默认 `rctrl`）、`hotkey_toggle`（默认 `lctrl+space`）、`hold_tap_ms`（按住轻碰防误触延迟，默认 `150` 毫秒，`0～500`，`0` 为关闭）、`hold_release_debounce_ms`（松手瞬断续录宽限，默认 `200` 毫秒，`0～500`，`0` 为关闭）。测试/便携模式可用环境变量 `LOCAL_SPEAK2TEXT_CONFIG` 指定配置文件；`LOCAL_SPEAK2TEXT_DATA_DIR` 重定向整个数据根（测试/CI 必须用它，绝不能与常驻托盘实例共享任何落盘文件）。
+常用配置：`asr_models_dir` / `llm_models_dir`（自定义语音/语义模型根目录，默认落在 `%LOCALAPPDATA%\local-speak2text\{asr-modules,llm-modules}`，推荐用托盘「迁移模型目录…」自动流式拷贝 + SHA-256 校验并同步更新缓存）、`language`（界面语言 `zh` / `en` / `auto`）、`asr_language`（识别语言提示，默认 `zh` 兼顾中英且杜绝 `SenseVoice auto` 误切英文，可选 `auto` / `en` / `yue` / `ja` / `ko`）、`mic_gain_db`（前置麦克风 dB 增益 `-6～+24` dB，3 dB 精细步进共 11 档，带 `0.85` 连续软膝限幅，默认 `0`，向后兼容 `-10～+30`；亦可通过托盘「麦克风增益 ▸ 自动校准麦克风增益…」零录音自动匹配）、`vad_engine`（断句后端，默认内置神经 VAD `silero`，预留 `ten` 与 `rms` 兜底）、`vad_threshold`（Silero 语音激活阈值，默认 `0.35`）、`min_silence_seconds`（停顿断句秒数，新装默认 `0.95` 以包容自然思考停顿；老用户已有 `config.json` 中的数值保持不变，可按需手动调整）、`vad_onset_padding_seconds`（首段起音回填秒数，默认 `0.3`）、`semantic_polish`（离线语义整理开关，默认 `false`）、`semantic_model_path` / `semantic_n_gpu_layers`（GPU 层数卸载，默认 `0` 纯 CPU，`-1` 全层卸载并失败自动回落纯 CPU）/ `semantic_threads` / `semantic_seg_timeout_seconds`（默认 `10.0`）/ `semantic_finish_timeout_seconds`（默认 `8.0`）、`update_repo`（`用户名/仓库名`，填了才启用更新检查）、`num_threads`（ONNX 线程数——实测 16 线程 CPU 上 8 最快）、`model_dir`、`hotkey_hold`（默认 `rctrl`）、`hotkey_toggle`（默认 `lctrl+space`）、`hold_tap_ms`（按住轻碰防误触延迟，默认 `150` 毫秒，`0～500`，`0` 为关闭）、`hold_release_debounce_ms`（松手瞬断续录宽限，默认 `200` 毫秒，`0～500`，`0` 为关闭）。测试/便携模式可用环境变量 `LOCAL_SPEAK2TEXT_CONFIG` 指定配置文件；`LOCAL_SPEAK2TEXT_DATA_DIR` 重定向整个数据根（测试/CI 必须用它，绝不能与常驻托盘实例共享任何落盘文件）。
 
 ## 更新
 
-托盘菜单里的**检查更新**。新版本下载时带 SHA-256 校验，退出托盘时原地替换应用；你的配置在 `%LOCALAPPDATA%`，更新全程不动。
+托盘菜单里的**检查更新**。新版本下载时带 SHA-256 校验，退出托盘时原地替换应用；配置与默认模型位于 `%LOCALAPPDATA%\local-speak2text\`（或你通过「迁移模型目录…」指定的其他盘），同时 `app_params.py` 声明了 `UPDATE_PRESERVE_DIRS = ("asr-modules", "llm-modules")` 更新白名单，即使老版本模型留在程序目录内也会在升级时完整保留且不重复备份。
 
 ## 常见问题
 

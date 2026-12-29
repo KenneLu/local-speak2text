@@ -127,7 +127,7 @@ rem ---------------------------------------------------------------------------
 rem GATE 1: compile every module
 rem ---------------------------------------------------------------------------
 echo [TEST] compile check ...
-"%PY%" -m py_compile src/main.py src/pipeline.py src/vad.py src/bench_suite.py src/bench_cache.py src/combo_bench.py src/bench_center.py src/semantic.py src/semantic_bench.py src/icons.py src/hotkeys.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py
+"%PY%" -m py_compile src/main.py src/pipeline.py src/vad.py src/bench_suite.py src/bench_cache.py src/combo_bench.py src/bench_center.py src/semantic.py src/semantic_bench.py src/model_migrator.py src/model_migrator_ui.py src/icons.py src/hotkeys.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py
 if errorlevel 1 (
   echo [ERROR] compile check failed.
   if not defined NOPAUSE pause
@@ -315,11 +315,12 @@ if exist README.zh-CN.md copy /y README.zh-CN.md "%RELEASE_DIR%" >nul
 if exist CHANGELOG.md copy /y CHANGELOG.md "%RELEASE_DIR%" >nul
 if exist LICENSE copy /y LICENSE "%RELEASE_DIR%" >nul
 
-rem Packaged config: model_dir sits NEXT TO the exe (the natural layout for an
-rem unpacked zip; the 2GB models folder is never shipped inside the package).
-rem Falls back to defaults when config.json is absent (fresh CI checkout).
+rem Packaged config: pure factory defaults ONLY (never leak dev machine paths).
+rem Models default to %LOCALAPPDATA%\local-speak2text\{asr-modules,llm-modules}
+rem (configurable via Tray > Migrate model folders...); --smoke below resolves the
+rem repo's asr-modules\ via upward fallback.
 echo [CONFIG] writing packaged config.json ...
-"%PY%" -c "import json,os; cfg=json.load(open('config.json',encoding='utf-8-sig')) if os.path.exists('config.json') else {'mic_gain_db':0,'vad_engine':'silero','vad_threshold':0.35,'min_silence_seconds':0.95,'min_speech_seconds':0.18,'vad_onset_padding_seconds':0.3,'max_segment_seconds':30.0,'vad_floor':0.005,'segment_padding':0.15,'num_threads':8,'language':'auto','asr_language':'zh','semantic_polish':False,'update_repo':'KenneLu/local-speak2text','hotkey_hold':'rctrl','hotkey_toggle':'lctrl+space','hold_tap_ms':150,'hold_release_debounce_ms':200}; cfg['model_dir']='asr-modules/sensevoice-small-int8'; json.dump(cfg,open(r'%RELEASE_DIR%\config.json','w',encoding='utf-8'),ensure_ascii=False,indent=2)"
+"%PY%" -c "import json; cfg={'mic_gain_db':0,'vad_engine':'silero','vad_threshold':0.35,'min_silence_seconds':0.95,'min_speech_seconds':0.18,'vad_onset_padding_seconds':0.3,'max_segment_seconds':30.0,'vad_floor':0.005,'segment_padding':0.15,'num_threads':8,'language':'auto','asr_language':'zh','asr_models_dir':'','llm_models_dir':'','model_dir':'','semantic_polish':False,'update_repo':'KenneLu/local-speak2text','hotkey_hold':'rctrl','hotkey_toggle':'lctrl+space','hold_tap_ms':150,'hold_release_debounce_ms':200}; json.dump(cfg,open(r'%RELEASE_DIR%\config.json','w',encoding='utf-8'),ensure_ascii=False,indent=2)"
 if errorlevel 1 (
   echo [ERROR] write config failed.
   if not defined NOPAUSE pause

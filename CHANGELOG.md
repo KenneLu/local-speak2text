@@ -3,6 +3,10 @@
 All notable changes to local-speak2text are documented here.
 The tagging convention matches the versions in this file.
 
+## Unreleased
+- **默认模型目录合规外迁与 OTA 保留白名单双重防护**：默认语音与离线语义模型目录迁至 `%LOCALAPPDATA%\local-speak2text\{asr-modules,llm-modules}`（由 `config.json` 新增 `asr_models_dir` / `llm_models_dir` 控制，同时兼容老版本程序目录原位只读回退），并同步升级 `src/template` 借条至 `d54e28d`、在 `src/app_params.py` 声明 `UPDATE_PRESERVE_DIRS = ("asr-modules", "llm-modules")`，即使模型留在程序目录内也在 OTA 升级时跳过 `_backup` 冗余拷贝与 `/purge` 清理；`build.bat` 打包配置纯化为无本机路径泄漏的出厂默认。
+- **托盘「迁移模型目录…」安全向导（实时进度条 + SHA-256 独立回读校验）**：在托盘打开区新增唯一入口，支持异步统计目录体积、智能防嵌套路径预览（含空目录直接预设目标盘）、合并磁盘可用空间校验、Windows 8.3 短名/祖先重解析点拦截、4 MiB 流式拷贝至暂存目录 + 独立回读逐文件 SHA-256 校验与 `mtime_ns` 保留、原子切换与 `bench-cache.json`/选择性 `config.json` 路径改写（外部路径零误改），以及全链路并发互斥（含 OTA 更新双向互斥与退出线程收敛）；若清理旧目录遇到文件占用则保留新目录生效并提供一键「打开原目录」。
+
 ## 1.5.0
 - **Silero 神经 VAD 断句与全链路收音加固**：内置并随包交付 `silero_vad.onnx`（SHA-256 校验，缺省自动回落 RMS 阈值），默认 0.95s 停顿阈值与 0.3s 起音回填；补齐麦克风尾音保护、WASAPI 线程 COM 独立初始化及失败自动回落 MME；新增 `-6 dB`～`+24 dB` 共 11 档 3 dB 精细前置增益（含 `0.85` 连续软膝限幅）与隐私零录音自动校准向导。
 - **可自定义双热键与五态防抖**：默认按住右 Ctrl（`rctrl`）说话、左 Ctrl+空格（`lctrl+space`）切换持续模式，托盘「快捷键设置…」支持自定义、清除（无快捷键）与恢复默认并即时热重载；内置轻碰防误触（`hold_tap_ms`）、松手瞬断续录宽限（`hold_release_debounce_ms`）及收尾识别/整理期防误打断保护（保留 `Esc` 全局毫秒级取消）。

@@ -92,14 +92,18 @@ AUTO_GAIN_MAX = 20.0
 
 BASE_DIR = str(APP_DIR)
 CONFIG_PATH = str(_USER_CONFIG_PATH)
-MODELS_DIR = os.path.join(BASE_DIR, "asr-modules")            # 资源模块目录（1.4.0 起，原 models/ 自动迁移）
+DEFAULT_ASR_MODELS_DIR = os.path.join(str(USER_DATA_DIR), "asr-modules")
+DEFAULT_LLM_MODELS_DIR = os.path.join(str(USER_DATA_DIR), "llm-modules")
+ASR_MODELS_DIR = ""
+LLM_MODELS_DIR = ""
+MODELS_DIR = DEFAULT_ASR_MODELS_DIR
 LEGACY_MODELS_DIR = os.path.join(BASE_DIR, "models")
-if os.path.isdir(LEGACY_MODELS_DIR) and not os.path.isdir(MODELS_DIR):
+if os.path.isdir(LEGACY_MODELS_DIR) and not os.path.isdir(os.path.join(BASE_DIR, "asr-modules")):
     try:
-        os.rename(LEGACY_MODELS_DIR, MODELS_DIR)   # 一次性迁移，用户已下载的模型不重下
+        os.rename(LEGACY_MODELS_DIR, os.path.join(BASE_DIR, "asr-modules"))   # 历史 1.3.x 一次性原地改名
     except OSError:
         pass
-DEFAULT_MODEL_DIR = os.path.join(MODELS_DIR, "sensevoice-small-int8")   # 默认模型：更轻、RTF 更低（1.4.0 起）
+DEFAULT_MODEL_DIR = os.path.join(DEFAULT_ASR_MODELS_DIR, "sensevoice-small-int8")   # 默认模型：合规落在数据目录
 MODEL_DIR = DEFAULT_MODEL_DIR
 MODEL_NAME = os.path.basename(MODEL_DIR)
 MODEL_DIR_CONFIGURED = DEFAULT_MODEL_DIR   # 配置里写的（未回退前）的值
@@ -184,6 +188,73 @@ def create_vad_session(log=None):
     return _VAD_RUNTIME.create_session(current_vad_settings(), log=log or perf_log)
 
 
+def _dir_has_entries(path):
+    """O(1) 探测目录是否存在且包含至少一个条目（零递归扫盘，供托盘高频签名安全调用）。"""
+    if not path or not os.path.isdir(path):
+        return False
+    try:
+        with os.scandir(path) as it:
+            return next(it, None) is not None
+    except OSError:
+        return False
+
+
+def _resolve_configured_root(raw_dir):
+    val = str(raw_dir or "").strip()
+    if not val:
+        return ""
+    if os.path.isabs(val):
+        return os.path.normpath(val)
+    return os.path.normpath(os.path.join(BASE_DIR, val))
+
+
+def resolve_asr_models_dir(prefer_model_parent=True):
+    """解析当前生效的语音模型（ASR）根目录。
+
+    优先级：
+      1. config.json 显式配置的 `asr_models_dir`；
+      2. 当前生效 `MODEL_DIR` 的已存在父目录（兼容手动「选择其他目录…」与旧配置）；
+      3. 合规默认 `%LOCALAPPDATA%\\local-speak2text\\asr-modules`（若已存在且非空）；
+      4. 程序目录内 `<BASE_DIR>\\asr-modules`（若已存在且非空，兼容源码运行与老版本原位安装）；
+      5. 合规默认 `%LOCALAPPDATA%\\local-speak2text\\asr-modules`（全新安装标准落盘位置）。
+    """
+    explicit = _resolve_configured_root(ASR_MODELS_DIR)
+    if explicit:
+        return explicit
+    if prefer_model_parent and MODEL_DIR:
+        parent = os.path.dirname(os.path.normpath(MODEL_DIR))
+        if parent and os.path.isdir(parent):
+            return parent
+    default_dir = os.path.join(str(USER_DATA_DIR), "asr-modules")
+    if _dir_has_entries(default_dir):
+        return default_dir
+    legacy_dir = os.path.join(BASE_DIR, "asr-modules")
+    if _dir_has_entries(legacy_dir):
+        return legacy_dir
+    return default_dir
+
+
+def resolve_llm_models_dir():
+    """解析当前生效的离线语义模型（LLM）根目录。
+
+    优先级：
+      1. config.json 显式配置的 `llm_models_dir`；
+      2. 合规默认 `%LOCALAPPDATA%\\local-speak2text\\llm-modules`（若已存在且非空）；
+      3. 程序目录内 `<BASE_DIR>\\llm-modules`（若已存在且非空，兼容源码运行与老版本原位安装）；
+      4. 合规默认 `%LOCALAPPDATA%\\local-speak2text\\llm-modules`（全新安装标准落盘位置）。
+    """
+    explicit = _resolve_configured_root(LLM_MODELS_DIR)
+    if explicit:
+        return explicit
+    default_dir = os.path.join(str(USER_DATA_DIR), "llm-modules")
+    if _dir_has_entries(default_dir):
+        return default_dir
+    legacy_dir = os.path.join(BASE_DIR, "llm-modules")
+    if _dir_has_entries(legacy_dir):
+        return legacy_dir
+    return default_dir
+
+
 def _engine_default_model_dir():
     """`AsrEngine()` 不带参数时，**此刻**会用的模型目录（与 `__init__` 共用同一规则）。"""
     return MODEL_DIR
@@ -191,20 +262,77 @@ def _engine_default_model_dir():
 
 def _resolve_model_dir(value):
     if not value:
-        return DEFAULT_MODEL_DIR
+        root = _resolve_configured_root(ASR_MODELS_DIR) or os.path.join(str(USER_DATA_DIR), "asr-modules")
+        return os.path.join(root, "sensevoice-small-int8")
     if os.path.isabs(value):
-        return value
-    return os.path.normpath(os.path.join(BASE_DIR, value))
+        return os.path.normpath(value)
+    # 相对路径（如 "asr-modules/sensevoice-small-int8"）：优先匹配数据目录或自定义根目录，再回退 BASE_DIR
+    val_norm = os.path.normpath(value)
+    parts = Path(val_norm).parts
+    explicit_root = _resolve_configured_root(ASR_MODELS_DIR)
+    if explicit_root:
+        if len(parts) >= 2 and parts[0].lower() == "asr-modules":
+            cand_exp = os.path.normpath(os.path.join(explicit_root, *parts[1:]))
+        else:
+            cand_exp = os.path.normpath(os.path.join(explicit_root, val_norm))
+        if os.path.isdir(cand_exp):
+            return cand_exp
+    cand_user = os.path.normpath(os.path.join(str(USER_DATA_DIR), val_norm))
+    if os.path.isdir(cand_user):
+        return cand_user
+    cand_base = os.path.normpath(os.path.join(BASE_DIR, val_norm))
+    if os.path.isdir(cand_base):
+        return cand_base
+    return cand_user
+
+
+def _list_candidate_model_subdirs(root):
+    """枚举目录下的候选语音模型子目录（模块导入早期 `iter_model_dirs` 尚未定义时用轻量布局探测兜底）。"""
+    fn = globals().get("iter_model_dirs")
+    if callable(fn):
+        return [mpath for _n, mpath, _t in fn(str(root))]
+    out = []
+    try:
+        for name in sorted(os.listdir(str(root))):
+            sub = os.path.join(str(root), name)
+            if not os.path.isdir(sub):
+                continue
+            try:
+                entries = {e.lower() for e in os.listdir(sub)}
+            except OSError:
+                continue
+            if any(e.endswith(".onnx") for e in entries) and (
+                "tokens.txt" in entries
+                or any(e.endswith("-tokens.txt") or e.endswith("_tokens.txt") for e in entries)
+                or "tokenizer" in entries
+            ):
+                out.append(sub)
+    except OSError:
+        pass
+    return out
 
 
 def _find_existing_model_dir(configured):
-    """模型目录解析：配置值优先；不存在则向上层目录查找；返回 `(目录, 来源)`。"""
+    """模型目录解析：配置值优先；不存在则按数据目录 -> 程序目录与上层目录回退；返回 `(目录, 来源)`。"""
     candidates = [configured]
+    search_roots = []
+    explicit_root = _resolve_configured_root(ASR_MODELS_DIR)
+    if explicit_root:
+        search_roots.append(Path(explicit_root))
+    search_roots.append(Path(str(USER_DATA_DIR)) / "asr-modules")
+    for root in search_roots:
+        candidates.append(str(root / "sensevoice-small-int8"))
+        candidates.append(str(root / "qwen3-asr-0.6B"))
+        if root.is_dir():
+            candidates.extend(_list_candidate_model_subdirs(root))
     here = Path(BASE_DIR)
     for parent in [here] + list(here.parents)[:3]:
         candidates.append(str(parent / "asr-modules" / "sensevoice-small-int8"))
         candidates.append(str(parent / "asr-modules" / "qwen3-asr-0.6B"))
         candidates.append(str(parent / "models" / "sensevoice-small-int8"))   # 1.3.x 旧位置兜底
+    here_asr = here / "asr-modules"
+    if here_asr.is_dir():
+        candidates.extend(_list_candidate_model_subdirs(here_asr))
     for i, cand in enumerate(candidates):
         if cand and os.path.isdir(cand):
             return cand, ("config" if i == 0 else "fallback")
@@ -334,12 +462,17 @@ def _cfg_str(cfg, key, default, warn):
 def load_config(log=None):
     """逐字段解析、边界钳位并记录告警，确保单个非法字段绝不丢弃 model_dir 等有效配置。"""
     global AUTO_GAIN, MIC_GAIN_DB, SEGMENT_PADDING, VAD_FLOOR, MODEL_DIR, MODEL_NAME, NUM_THREADS_CFG
-    global MODEL_DIR_CONFIGURED, MODEL_DIR_SOURCE
+    global MODEL_DIR_CONFIGURED, MODEL_DIR_SOURCE, ASR_MODELS_DIR, LLM_MODELS_DIR, MODELS_DIR
+    global DEFAULT_ASR_MODELS_DIR, DEFAULT_LLM_MODELS_DIR, DEFAULT_MODEL_DIR
     global VAD_ENGINE, VAD_MODEL_PATH, VAD_THRESHOLD, MIN_SILENCE_SECONDS
     global MIN_SPEECH_SECONDS, VAD_ONSET_PADDING_SECONDS, MAX_SEGMENT_SECONDS
     global SILENCE_END, ASR_LANGUAGE, PUNCT_MODEL_DIR
     global SEMANTIC_POLISH, SEMANTIC_SERVER_PATH, SEMANTIC_MODEL_PATH
     global SEMANTIC_THREADS, SEMANTIC_N_GPU_LAYERS, SEMANTIC_SEG_TIMEOUT, SEMANTIC_FINISH_TIMEOUT
+
+    DEFAULT_ASR_MODELS_DIR = os.path.join(str(USER_DATA_DIR), "asr-modules")
+    DEFAULT_LLM_MODELS_DIR = os.path.join(str(USER_DATA_DIR), "llm-modules")
+    DEFAULT_MODEL_DIR = os.path.join(DEFAULT_ASR_MODELS_DIR, "sensevoice-small-int8")
 
     warn = log or perf_log
     cfg = {}
@@ -377,6 +510,8 @@ def load_config(log=None):
     MAX_SEGMENT_SECONDS = _cfg_float(
         cfg, "max_segment_seconds", vad_mod.DEFAULT_MAX_SEGMENT_SECONDS, 5.0, 60.0, warn
     )
+    ASR_MODELS_DIR = _cfg_str(cfg, "asr_models_dir", "", warn)
+    LLM_MODELS_DIR = _cfg_str(cfg, "llm_models_dir", "", warn)
     ASR_LANGUAGE = _cfg_choice(cfg, "asr_language", "zh", VALID_ASR_LANGUAGES, warn)
     PUNCT_MODEL_DIR = _cfg_str(cfg, "punct_model_dir", "", warn)
     SEMANTIC_POLISH = _cfg_bool(cfg, "semantic_polish", False, warn)
@@ -399,6 +534,7 @@ def load_config(log=None):
     else:
         MODEL_DIR_SOURCE = hit
     MODEL_NAME = os.path.basename(os.path.normpath(MODEL_DIR))
+    MODELS_DIR = resolve_asr_models_dir()
 
 
 def set_auto_gain(enabled):
@@ -1252,8 +1388,16 @@ def _find_punctuation_model(model_dir):
     """为无标点模型（如 FireRedASR2-CTC）按配置或同级 asr-modules 兄弟目录查找经元数据核验的 CT-Transformer 标点模型。"""
     candidates = []
     if PUNCT_MODEL_DIR:
-        p = PUNCT_MODEL_DIR if os.path.isabs(PUNCT_MODEL_DIR) else os.path.normpath(os.path.join(BASE_DIR, PUNCT_MODEL_DIR))
-        candidates.append(p)
+        if os.path.isabs(PUNCT_MODEL_DIR):
+            candidates.append(os.path.normpath(PUNCT_MODEL_DIR))
+        else:
+            p_norm = os.path.normpath(PUNCT_MODEL_DIR)
+            parts = Path(p_norm).parts
+            asr_root = resolve_asr_models_dir()
+            if len(parts) >= 2 and parts[0].lower() == "asr-modules":
+                candidates.append(os.path.normpath(os.path.join(asr_root, *parts[1:])))
+            candidates.append(os.path.normpath(os.path.join(asr_root, p_norm)))
+            candidates.append(os.path.normpath(os.path.join(BASE_DIR, p_norm)))
     parent = os.path.dirname(os.path.normpath(model_dir))
     if parent and os.path.isdir(parent):
         try:
@@ -3368,4 +3512,12 @@ def selftest(wav_path):
 
 
 if __name__ == "__main__":
-    selftest(sys.argv[1] if len(sys.argv) > 1 else os.path.join(MODELS_DIR, "test_zh.wav"))
+    if len(sys.argv) > 1:
+        _wav_arg = sys.argv[1]
+    else:
+        _wav_cands = [
+            os.path.join(resolve_asr_models_dir(), "test_zh.wav"),
+            os.path.join(BASE_DIR, "asr-modules", "test_zh.wav"),
+        ]
+        _wav_arg = next((w for w in _wav_cands if os.path.isfile(w)), _wav_cands[0])
+    selftest(_wav_arg)

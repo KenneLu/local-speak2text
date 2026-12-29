@@ -605,15 +605,29 @@ _custom_models_root = Path(_TMP) / "custom-asr-root"
 _custom_model_sub = _custom_models_root / "sensevoice-small-int8"
 _custom_model_sub.mkdir(parents=True, exist_ok=True)
 _orig_model_dir = P.MODEL_DIR
+_orig_asr_root = P.ASR_MODELS_DIR
+_orig_base_dir = P.BASE_DIR
 try:
+    P.ASR_MODELS_DIR = ""
     P.MODEL_DIR = str(_custom_model_sub)
     check("_active_models_dir prefers Path(pipeline.MODEL_DIR).parent when it exists",
           Path(_c8._active_models_dir()) == _custom_models_root, _c8._active_models_dir())
+    # 无显式 asr_models_dir、MODEL_DIR 父目录不存在、且 BASE_DIR 下无旧模型时，合规回落 USER_DATA_DIR/asr-modules
+    _empty_base = Path(_TMP) / "empty-base-dir"
+    _empty_base.mkdir(parents=True, exist_ok=True)
+    P.BASE_DIR = str(_empty_base)
     P.MODEL_DIR = str(Path(_TMP) / "missing-parent" / "sensevoice-small-int8")
-    check("_active_models_dir falls back to RUN_DIR/asr-modules when parent missing",
-          Path(_c8._active_models_dir()) == Path(M.RUN_DIR) / "asr-modules", _c8._active_models_dir())
+    check("_active_models_dir falls back to USER_DATA_DIR/asr-modules when parent & legacy missing",
+          Path(_c8._active_models_dir()) == Path(M.USER_DATA_DIR) / "asr-modules", _c8._active_models_dir())
+    # 显式配置 asr_models_dir 优先级最高
+    _explicit_asr = Path(_TMP) / "explicit-asr-root"
+    P.ASR_MODELS_DIR = str(_explicit_asr)
+    check("_active_models_dir respects explicit pipeline.ASR_MODELS_DIR",
+          Path(_c8._active_models_dir()) == _explicit_asr, _c8._active_models_dir())
 finally:
     P.MODEL_DIR = _orig_model_dir
+    P.ASR_MODELS_DIR = _orig_asr_root
+    P.BASE_DIR = _orig_base_dir
 
 import wave as _wave  # noqa: E402
 

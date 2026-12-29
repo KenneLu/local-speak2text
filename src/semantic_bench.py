@@ -691,9 +691,15 @@ def run_semantic_benchmark(
     on_detail_progress=None,
     endpoint_factory=None,
     cached_map=None,
+    llm_dir=None,
 ):
-    """批量评测 `llm-modules/` 下（及当前配置的外部）所有 `.gguf` 语义整理模型。"""
-    assets = sem_mod.find_llm_assets(base_dir, server_path=server_path, model_path=configured_model_path)
+    """批量评测语义模型目录下（及当前配置的外部）所有 `.gguf` 语义整理模型。"""
+    assets = sem_mod.find_llm_assets(
+        base_dir,
+        server_path=server_path,
+        model_path=configured_model_path,
+        llm_dir=llm_dir,
+    )
     if endpoint_factory is None and not assets["server"]:
         return {
             "error": "no_server",
@@ -701,13 +707,13 @@ def run_semantic_benchmark(
             "results": [],
         }
 
-    models = sem_mod.list_llm_models(base_dir)
+    models = sem_mod.list_llm_models(base_dir, llm_dir=llm_dir)
     listed_norms = {os.path.normcase(os.path.abspath(p)) for _n, p, _mb in models}
     if configured_model_path:
-        cfg_p = Path(configured_model_path)
-        if not cfg_p.is_absolute():
-            cfg_p = (Path(base_dir) / cfg_p).resolve()
-        if sem_mod._is_valid_gguf_file(cfg_p):
+        cfg_p = sem_mod._resolve_configured_asset(
+            configured_model_path, base_dir=base_dir, llm_dir=assets["llm_dir"]
+        )
+        if cfg_p is not None and sem_mod._is_valid_gguf_file(cfg_p):
             norm_cfg = os.path.normcase(os.path.abspath(str(cfg_p)))
             if norm_cfg not in listed_norms:
                 size_mb = round(cfg_p.stat().st_size / (1024.0 * 1024.0), 1)

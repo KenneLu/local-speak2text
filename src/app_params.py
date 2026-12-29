@@ -21,6 +21,9 @@ REPO_OWNER = "KenneLu"
 REPO_NAME = "local-speak2text"
 EXE_NAME = "local-speak2text.exe"
 
+# OTA 更新保留白名单（纵深兜底：老用户仍将模型留在安装目录内时，跳过 _backup 拷贝与 /purge 清理）
+UPDATE_PRESERVE_DIRS = ("asr-modules", "llm-modules")
+
 # 托盘/图标配色：蓝 = 空闲，橙 = 录音中
 COLOR_IDLE = (30, 120, 230, 255)
 COLOR_RECORDING = (240, 140, 20, 255)

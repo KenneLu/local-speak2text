@@ -1417,6 +1417,90 @@ def clear_custom_and_combo_cache(cache_path=None):
             save_bench_cache(data, cache_path)
 
 
+def _canonical_cache_path(raw_path):
+    """展开已存在祖先的 8.3 短名与联接，确保缓存路径与短名/长名源目录匹配一致。"""
+    abs_p = os.path.normpath(os.path.abspath(str(raw_path)))
+    p = Path(abs_p)
+    tail = []
+    cur = p
+    while not cur.exists():
+        if cur.parent == cur:
+            break
+        tail.append(cur.name)
+        cur = cur.parent
+    try:
+        real_base = os.path.realpath(str(cur)) if cur.exists() else str(cur)
+    except OSError:
+        real_base = str(cur)
+    if tail:
+        return os.path.normpath(os.path.join(real_base, *reversed(tail)))
+    return os.path.normpath(real_base)
+
+
+def _rewrite_path_prefix(raw_path, norm_pairs):
+    """按严格目录边界（整段相等或 `<old>\\...` 子路径，展开 8.3 短名）改写缓存中的模型路径。"""
+    if not raw_path or not isinstance(raw_path, str):
+        return raw_path, False
+    abs_p = _canonical_cache_path(raw_path)
+    norm_p = os.path.normcase(abs_p)
+    for old_norm, old_prefix_sep, new_abs in norm_pairs:
+        if norm_p == old_norm:
+            return new_abs, True
+        if norm_p.startswith(old_prefix_sep):
+            rel = abs_p[len(old_prefix_sep):]
+            return os.path.normpath(os.path.join(new_abs, rel)), True
+    return raw_path, False
+
+
+def rewrite_cached_paths(path_renames, cache_path=None):
+    """模型目录迁移完成后，原子改写 `bench-cache.json` 中指向旧目录的模型路径前缀（保留实测成绩与指纹）。"""
+    norm_pairs = []
+    for old_root, new_root in (path_renames or ()):
+        if not old_root or not new_root:
+            continue
+        old_abs = _canonical_cache_path(old_root)
+        new_abs = _canonical_cache_path(new_root)
+        old_norm = os.path.normcase(old_abs)
+        if old_norm == os.path.normcase(new_abs):
+            continue
+        norm_pairs.append((old_norm, old_norm.rstrip("\\/") + os.sep, new_abs))
+    if not norm_pairs:
+        return 0
+    with _CACHE_LOCK:
+        p = Path(cache_path) if cache_path is not None else default_cache_path()
+        if not p.is_file():
+            return 0
+        data = load_bench_cache(p)
+        rewritten = 0
+        for sec_name in ("asr_builtin", "asr_custom", "llm_builtin"):
+            sec = data.get(sec_name)
+            if not isinstance(sec, dict):
+                continue
+            for ent in sec.values():
+                if not isinstance(ent, dict):
+                    continue
+                row = ent.get("row")
+                if isinstance(row, dict) and row.get("path"):
+                    new_p, hit = _rewrite_path_prefix(row["path"], norm_pairs)
+                    if hit:
+                        row["path"] = new_p
+                        rewritten += 1
+        combo = data.get("combo")
+        if isinstance(combo, dict) and isinstance(combo.get("results"), list):
+            for row in combo["results"]:
+                if not isinstance(row, dict):
+                    continue
+                for key in ("asr_path", "llm_path"):
+                    if row.get(key):
+                        new_p, hit = _rewrite_path_prefix(row[key], norm_pairs)
+                        if hit:
+                            row[key] = new_p
+                            rewritten += 1
+        if rewritten > 0:
+            save_bench_cache(data, p)
+        return rewritten
+
+
 def clear_all_voice_recordings(custom_dir=None, lang="zh", cache_path=None):
     """一键彻底清空本地全部真声录音与自定义用例（内置模板恢复未录状态，并同步清理残留真声/组合缓存）。"""
     cdir = Path(custom_dir) if custom_dir is not None else bench_mod.default_custom_bench_dir()

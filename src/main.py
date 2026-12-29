@@ -13,6 +13,7 @@
 """
 import ctypes
 from ctypes import wintypes
+import gc
 import json
 import os
 import queue
@@ -44,6 +45,8 @@ import bench_suite
 import combo_bench
 import hotkeys
 from keyboard_hook import KeyboardHook
+import model_migrator
+import model_migrator_ui
 import semantic as semantic_mod
 import semantic_bench
 # ⚠️ `MODEL_DIR` / `MODEL_NAME` 有意**不**在这里 from-import：`from ... import X` 绑的是
@@ -401,10 +404,16 @@ class Tray:
         ctrl = getattr(self, "controller", None)
         if ctrl is not None and hasattr(ctrl, "_active_models_dir"):
             return ctrl._active_models_dir()
-        return str(Path(RUN_DIR) / "asr-modules")
+        return pipeline.resolve_asr_models_dir()
 
     def _llm_base_dir(self):
         return str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+
+    def _llm_models_dir(self):
+        ctrl = getattr(self, "controller", None)
+        if ctrl is not None and hasattr(ctrl, "_llm_models_dir"):
+            return ctrl._llm_models_dir()
+        return pipeline.resolve_llm_models_dir()
 
     def _make_select_action(self, target_dir):
         def _action(icon, item):
@@ -427,7 +436,9 @@ class Tray:
     def _make_llm_checked_fn(self, norm_path):
         def _checked(_item):
             active = semantic_mod.resolve_active_llm_model(
-                self._llm_base_dir(), getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+                self._llm_base_dir(),
+                getattr(pipeline, "SEMANTIC_MODEL_PATH", ""),
+                llm_dir=self._llm_models_dir(),
             )
             return bool(active) and os.path.normcase(os.path.abspath(active)) == norm_path
         return _checked
@@ -535,9 +546,10 @@ class Tray:
 
     def _build_llm_submenu(self):
         base_dir = self._llm_base_dir()
-        models = semantic_mod.list_llm_models_cached(base_dir)
+        llm_dir = self._llm_models_dir()
+        models = semantic_mod.list_llm_models_cached(base_dir, llm_dir=llm_dir)
         active_file = semantic_mod.resolve_active_llm_model(
-            base_dir, getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+            base_dir, getattr(pipeline, "SEMANTIC_MODEL_PATH", ""), llm_dir=llm_dir
         )
         cur_norm = os.path.normcase(os.path.abspath(active_file)) if active_file else ""
         items = [
@@ -658,6 +670,7 @@ class Tray:
             pystray.Menu.SEPARATOR,
             # ⑤ 打开区
             pystray.MenuItem(i18n.t("menu_open_logs"), self._open_logs),
+            pystray.MenuItem(i18n.t("menu_migrate_models"), self._open_model_migrator),
             pystray.Menu.SEPARATOR,
             # ⑥ 偏好区
             pystray.MenuItem(gain_title, self._build_mic_gain_submenu()),
@@ -683,8 +696,9 @@ class Tray:
 
     def _menu_signature(self):
         """菜单上会"显示出来"的状态；只有它变了才值得重建（首槽固定语言、末槽固定状态文案）。"""
+        models_dir = self._models_dir()
         models_sig = tuple(
-            (name, mtype) for name, _p, mtype in pipeline.list_models_cached(self._models_dir())
+            (name, mtype) for name, _p, mtype in pipeline.list_models_cached(models_dir)
         )
         cur_model = (
             os.path.normcase(os.path.abspath(pipeline.MODEL_DIR))
@@ -692,11 +706,12 @@ class Tray:
             else ""
         )
         base_dir = self._llm_base_dir()
+        llm_dir = self._llm_models_dir()
         llm_models_sig = tuple(
-            (stem, size_mb) for stem, _p, size_mb in semantic_mod.list_llm_models_cached(base_dir)
+            (stem, size_mb) for stem, _p, size_mb in semantic_mod.list_llm_models_cached(base_dir, llm_dir=llm_dir)
         )
         active_llm = semantic_mod.resolve_active_llm_model(
-            base_dir, getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+            base_dir, getattr(pipeline, "SEMANTIC_MODEL_PATH", ""), llm_dir=llm_dir
         )
         cur_llm = os.path.normcase(os.path.abspath(active_llm)) if active_llm else ""
         cfg = load_config_dict()
@@ -707,8 +722,10 @@ class Tray:
             str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh"),
             bool(cfg.get("semantic_polish", False)),
             is_autostart_enabled(),
+            os.path.normcase(os.path.abspath(models_dir)) if models_dir else "",
             models_sig,
             cur_model,
+            os.path.normcase(os.path.abspath(llm_dir)) if llm_dir else "",
             llm_models_sig,
             cur_llm,
             bench_cache.cache_stamp_for_tray(),
@@ -924,6 +941,9 @@ class Tray:
 
     def _open_logs(self, icon, item):
         open_log_dir()
+
+    def _open_model_migrator(self, icon, item):
+        self.controller.ui_q.put(("open_model_migrator",))
 
     def _quit(self, icon, item):
         # 托盘点「退出」不直接退：走 UI 线程的二次确认（队列封送）
@@ -1263,6 +1283,10 @@ class Controller:
         self._recording_custom_sample = False
         self._custom_voice_win = None
         self._custom_voice_recorder = None
+        self._migrating_models = False
+        self._migrator_win = None
+        self._migrator_cancel_ev = None
+        self._migrator_thread = None
         self._poll_scheduled = False
         self._state_lock = threading.RLock()
         self._pending_mode = None
@@ -1557,7 +1581,7 @@ class Controller:
         swallow = False
         with self._state_lock:
             self._phys_down_vks.add(vk)
-            if self._calibrating_gain or self._recording_custom_sample:
+            if self._calibrating_gain or self._recording_custom_sample or self._migrating_models:
                 return False
             hold_spec = self.hold_spec
             toggle_spec = self.toggle_spec
@@ -1732,6 +1756,7 @@ class Controller:
                 or self._polishing_wait
                 or self._calibrating_gain
                 or self._recording_custom_sample
+                or self._migrating_models
             ):
                 if mode == "hold" and not self.active:
                     self._cancel_hold_timer_locked()
@@ -2055,6 +2080,7 @@ class Controller:
         self._hotwords_stamp = self._hotwords_file_stamp()
         return semantic_mod.SemanticPolisher(
             base_dir=pipeline.BASE_DIR,
+            llm_dir=self._llm_models_dir(),
             server_path=pipeline.SEMANTIC_SERVER_PATH,
             model_path=pipeline.SEMANTIC_MODEL_PATH,
             threads=pipeline.SEMANTIC_THREADS,
@@ -2072,7 +2098,10 @@ class Controller:
         if not bool(getattr(pipeline, "SEMANTIC_POLISH", False)):
             return False
         assets = semantic_mod.find_llm_assets(
-            pipeline.BASE_DIR, pipeline.SEMANTIC_SERVER_PATH, pipeline.SEMANTIC_MODEL_PATH
+            pipeline.BASE_DIR,
+            pipeline.SEMANTIC_SERVER_PATH,
+            pipeline.SEMANTIC_MODEL_PATH,
+            llm_dir=self._llm_models_dir(),
         )
         if not assets["ok"]:
             log("semantic_polish enabled in config but llm-modules assets missing: %s" % assets["missing"])
@@ -2226,6 +2255,12 @@ class Controller:
             if self.tray is not None and hasattr(self.tray, "refresh"):
                 self.tray.refresh()
             return
+        if getattr(self, "_migrating_models", False):
+            if self.notify:
+                self.notify(i18n.t("notify_busy_migrating"))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return
         cfg = load_config_dict()
         want_on = not bool(cfg.get("semantic_polish", False))
         if not want_on:
@@ -2246,7 +2281,10 @@ class Controller:
 
         # 开启前先校验 llm-modules 资产是否齐全，缺失则拦截勾选并给出清晰安装指引
         assets = semantic_mod.find_llm_assets(
-            pipeline.BASE_DIR, pipeline.SEMANTIC_SERVER_PATH, pipeline.SEMANTIC_MODEL_PATH
+            pipeline.BASE_DIR,
+            pipeline.SEMANTIC_SERVER_PATH,
+            pipeline.SEMANTIC_MODEL_PATH,
+            llm_dir=self._llm_models_dir(),
         )
         if not assets["ok"]:
             if self.notify:
@@ -2602,6 +2640,18 @@ class Controller:
             self._open_custom_voice_dialog()
         elif kind == "open_bench_center":
             self.open_bench_center(initial_tab=ev[1] if len(ev) > 1 else None)
+        elif kind == "open_model_migrator":
+            self.open_model_migrator()
+        elif kind == "migration_scan_done":
+            win_obj = ev[1]
+            if win_obj is not None and win_obj.exists():
+                win_obj._apply_scan_results()
+        elif kind == "migration_progress":
+            win_obj = ev[1]
+            if win_obj is not None and win_obj.exists():
+                win_obj._apply_progress(ev[2])
+        elif kind == "migration_done":
+            self._on_migration_done(ev[1], ev[2], ev[3], ev[4], ev[5], ev[6])
         elif kind == "select_asr_language":
             self._select_asr_language(ev[1])
         elif kind == "toggle_semantic":
@@ -2696,11 +2746,16 @@ class Controller:
         if not getattr(sys, "frozen", False):
             log("update skipped: non-frozen runtime")
             return
-        with self._update_lock:
-            if self._update_in_progress:
-                log("update dialog already in progress; ignoring re-entry")
+        with self._state_lock:
+            if getattr(self, "_migrating_models", False):
+                if self.notify:
+                    self.notify(i18n.t("notify_busy_migrating"))
                 return
-            self._update_in_progress = True
+            with self._update_lock:
+                if self._update_in_progress:
+                    log("update dialog already in progress; ignoring re-entry")
+                    return
+                self._update_in_progress = True
         try:
             repo = update_repo()
             if not repo:
@@ -2842,6 +2897,10 @@ class Controller:
         if getattr(self, "_model_switching", False):
             if self.notify:
                 self.notify(i18n.t("notify_model_switching_busy"))
+            return
+        if getattr(self, "_migrating_models", False):
+            if self.notify:
+                self.notify(i18n.t("notify_busy_migrating"))
             return
 
         with self._state_lock:
@@ -3072,6 +3131,10 @@ class Controller:
         if getattr(self, "_model_switching", False):
             if self.notify:
                 self.notify(i18n.t("notify_model_switching_busy"))
+            return
+        if getattr(self, "_migrating_models", False):
+            if self.notify:
+                self.notify(i18n.t("notify_busy_migrating"))
             return
 
         with self._state_lock:
@@ -3366,6 +3429,7 @@ class Controller:
                 or getattr(self, "_recording_custom_sample", False)
             )
             cal_key = "notify_busy_custom_voice" if getattr(self, "_recording_custom_sample", False) else "notify_busy_calibrating"
+            mig_busy = bool(getattr(self, "_migrating_models", False))
         if busy:
             if self.notify:
                 self.notify(i18n.t("notify_busy_recording"))
@@ -3373,6 +3437,10 @@ class Controller:
         if cal_busy:
             if self.notify:
                 self.notify(i18n.t(cal_key))
+            return
+        if mig_busy:
+            if self.notify:
+                self.notify(i18n.t("notify_busy_migrating"))
             return
 
         existing = self._hotkeys_win
@@ -3751,16 +3819,253 @@ class Controller:
             pass
 
     def _active_models_dir(self):
-        """优先派生自当前生效模型目录的父目录，不存在时回退 RUN_DIR / asr-modules。"""
-        current = getattr(pipeline, "MODEL_DIR", "")
-        if current:
-            parent = Path(current).parent
-            if parent.is_dir():
-                return str(parent)
-        return str(Path(RUN_DIR) / "asr-modules")
+        """解析当前生效的语音模型根目录（显式配置 > 生效模型父目录 > 数据目录默认 > 旧安装目录）。"""
+        return pipeline.resolve_asr_models_dir()
 
     def _llm_models_dir(self):
-        return str(Path(getattr(pipeline, "BASE_DIR", RUN_DIR)) / "llm-modules")
+        """解析当前生效的离线语义模型根目录（显式配置 > 数据目录默认 > 旧安装目录）。"""
+        return pipeline.resolve_llm_models_dir()
+
+    def _migration_busy_key_locked(self):
+        """在已持有 `_state_lock` 时原子检查所有互斥态（固定锁序 `_state_lock -> _update_lock`）。"""
+        if (
+            self.active
+            or self._pending_mode is not None
+            or self._hold_state != _HOLD_IDLE
+            or self._polishing_wait
+        ):
+            return "notify_busy_recording"
+        if getattr(self, "_recording_custom_sample", False):
+            return "notify_busy_custom_voice"
+        if getattr(self, "_calibrating_gain", False):
+            return "notify_busy_calibrating"
+        if getattr(self, "_bench_running", False):
+            return "notify_busy_benchmark"
+        if getattr(self, "_model_switching", False):
+            return "notify_model_switching_busy"
+        if getattr(self, "_migrating_models", False):
+            return "notify_busy_migrating"
+        with self._update_lock:
+            if self._update_in_progress:
+                return "notify_busy_updating"
+        return None
+
+    def _migration_busy_key(self):
+        """检查是否存在阻止启动模型目录迁移的并发操作；空闲返回 None。"""
+        with self._state_lock:
+            return self._migration_busy_key_locked()
+
+    def _try_begin_migration(self):
+        """在 `_state_lock` 内原子复核全部互斥态并置位 `_migrating_models = True`；被拒返回 i18n 键。"""
+        with self._state_lock:
+            busy = self._migration_busy_key_locked()
+            if busy is not None:
+                return busy
+            self._migrating_models = True
+            return None
+
+    def open_model_migrator(
+        self,
+        asr_src=None,
+        llm_src=None,
+        cache_path=None,
+        disk_usage_fn=None,
+        chunk_size=model_migrator.DEFAULT_CHUNK_SIZE,
+        _post_copy_hook=None,
+        skip_cancel_confirm=False,
+    ):
+        """打开或置前单实例模型目录迁移向导（浏览不锁热键，仅点击开始迁移后置位互斥锁）。"""
+        existing = getattr(self, "_migrator_win", None)
+        if existing is not None and existing.exists():
+            existing.bring_to_front()
+            return existing
+        win = model_migrator_ui.ModelMigratorWindow(
+            self,
+            asr_src=asr_src,
+            llm_src=llm_src,
+            cache_path=cache_path,
+            disk_usage_fn=disk_usage_fn,
+            chunk_size=chunk_size,
+            _post_copy_hook=_post_copy_hook,
+            skip_cancel_confirm=skip_cancel_confirm,
+        )
+        self._migrator_win = win
+        return win
+
+    def close_model_migrator(self):
+        """应用退出时协作取消正在运行的迁移、等待后台线程安全收敛清暂存，再销毁迁移窗口。"""
+        ev = getattr(self, "_migrator_cancel_ev", None)
+        if ev is not None:
+            try:
+                ev.set()
+            except Exception:
+                pass
+        t = getattr(self, "_migrator_thread", None)
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=5.0)
+            except Exception:
+                pass
+        self._migrator_thread = None
+        win = getattr(self, "_migrator_win", None)
+        self._migrator_win = None
+        if win is not None:
+            try:
+                win.close()
+            except Exception:
+                pass
+
+    def _run_migration_worker(
+        self,
+        plan,
+        delete_source=True,
+        cancel_event=None,
+        on_progress=None,
+        on_done=None,
+        cache_path=None,
+        chunk_size=model_migrator.DEFAULT_CHUNK_SIZE,
+        _post_copy_hook=None,
+    ):
+        """在后台线程执行模型目录迁移，阶段三前释放模型句柄，提交后重载引擎并回传主线程刷新。"""
+        state = {
+            "unloaded": False,
+            "had_engine": False,
+            "was_semantic_on": False,
+            "new_engine": None,
+            "eng_error": None,
+        }
+
+        def _before_commit():
+            bench_cache.stop_wav_playback()
+            state["was_semantic_on"] = bool(getattr(pipeline, "SEMANTIC_POLISH", False))
+            self.shutdown_semantic()
+            with self._state_lock:
+                old_eng = self.engine
+                state["had_engine"] = (old_eng is not None)
+                self.engine = None
+                state["unloaded"] = True
+            del old_eng
+            gc.collect()
+
+        def _commit_config(committed_plan):
+            cfg = load_config_dict()
+            patch = model_migrator.build_migrated_config_patch(
+                cfg, committed_plan["items"], base_dir=pipeline.BASE_DIR
+            )
+            save_config_dict(patch)
+            renames = [(it["src"], it["dst"]) for it in committed_plan["items"]]
+            try:
+                bench_cache.rewrite_cached_paths(renames, cache_path=cache_path)
+            except Exception as exc:
+                log("rewrite bench cache paths after migration failed: %s" % exc)
+            load_config()
+            pipeline.invalidate_models_cache()
+            semantic_mod.invalidate_llm_models_cache()
+
+        def _reload_asr():
+            if not state["unloaded"]:
+                return
+            if os.path.isdir(pipeline.MODEL_DIR):
+                try:
+                    state["new_engine"] = AsrEngine()
+                except Exception as exc:
+                    state["eng_error"] = str(exc)
+                    log("reload ASR engine after migration failed: %s" % exc)
+
+        def _after_commit(_committed_plan):
+            _reload_asr()
+
+        def _on_abort():
+            load_config()
+            _reload_asr()
+
+        def _worker():
+            try:
+                result = model_migrator.execute_migration(
+                    plan,
+                    delete_source=delete_source,
+                    cancel_event=cancel_event,
+                    progress_cb=on_progress,
+                    before_commit_cb=_before_commit,
+                    commit_config_cb=_commit_config,
+                    after_commit_cb=_after_commit,
+                    on_abort_cb=_on_abort,
+                    chunk_size=chunk_size,
+                    _post_copy_hook=_post_copy_hook,
+                )
+            except Exception as exc:
+                result = {
+                    "ok": False,
+                    "cancelled": False,
+                    "committed": False,
+                    "error_code": "io_error",
+                    "error": str(exc),
+                    "migrated": [],
+                    "cleanup_warnings": [],
+                    "elapsed_s": 0.0,
+                }
+            self.ui_q.put((
+                "migration_done",
+                result,
+                state["unloaded"],
+                state["new_engine"],
+                state["eng_error"],
+                state["was_semantic_on"],
+                on_done,
+            ))
+
+        t = threading.Thread(target=_worker, name="model-migrator", daemon=True)
+        self._migrator_thread = t
+        t.start()
+
+    def _on_migration_done(self, result, unloaded, new_engine, eng_error, was_semantic_on, on_done):
+        with self._state_lock:
+            self._migrating_models = False
+            self._migrator_cancel_ev = None
+            self._migrator_thread = None
+            if unloaded:
+                self.engine = new_engine
+                self._model_load_failed = (new_engine is None and eng_error is not None)
+
+        tray = getattr(self, "tray", None)
+        if unloaded and tray is not None:
+            if new_engine is not None:
+                tray.set_title(i18n.t("tray_ready") % (APP_NAME, new_engine.model_type))
+            elif eng_error is not None:
+                tray.set_title(i18n.t("tray_load_failed") % APP_NAME)
+
+        if (
+            unloaded
+            and was_semantic_on
+            and bool(getattr(pipeline, "SEMANTIC_POLISH", False))
+            and not self.exit_requested
+        ):
+            self.init_semantic_if_enabled()
+
+        if tray is not None and hasattr(tray, "refresh"):
+            tray.refresh()
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            try:
+                bc.refresh_asr_view()
+                bc.refresh_llm_view()
+                bc.refresh_combo_selectors()
+                bc.refresh_combo_view()
+                bc.refresh_active_badges()
+            except Exception:
+                pass
+
+        if callable(on_done):
+            try:
+                on_done(result)
+            except Exception:
+                pass
+
+        if result.get("ok") and self.notify:
+            if result.get("cleanup_warnings"):
+                self.notify(i18n.t("notify_migration_done_warn"))
+            else:
+                self.notify(i18n.t("notify_migration_done"))
 
     def _copy_model_prompt(self):
         body = (
@@ -3959,6 +4264,10 @@ class Controller:
             if self.notify:
                 self.notify(i18n.t("notify_busy_benchmark"))
             return False
+        if getattr(self, "_migrating_models", False):
+            if self.notify:
+                self.notify(i18n.t("notify_busy_migrating"))
+            return False
 
         # 先完成 LLM 资产预检，防止 ASR 切了一半才发现缺少 llama-server / GGUF
         if llm_path is not None:
@@ -3971,6 +4280,7 @@ class Controller:
                 base_dir,
                 server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
                 model_path=llm_path,
+                llm_dir=self._llm_models_dir(),
             )
             if not assets["ok"]:
                 if self.notify:
@@ -4047,6 +4357,10 @@ class Controller:
         if getattr(self, "_model_switching", False):
             if self.notify:
                 self.notify(i18n.t("notify_model_switching_busy"))
+            return False
+        if getattr(self, "_migrating_models", False):
+            if self.notify:
+                self.notify(i18n.t("notify_busy_migrating"))
             return False
         return True
 
@@ -4195,10 +4509,12 @@ class Controller:
             return
         bench_cache.stop_wav_playback()
         base_dir = str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+        llm_dir = self._llm_models_dir()
         assets = semantic_mod.find_llm_assets(
             base_dir,
             server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
             model_path=getattr(pipeline, "SEMANTIC_MODEL_PATH", ""),
+            llm_dir=llm_dir,
         )
         if not assets["ok"]:
             self._show_modal_box(
@@ -4238,7 +4554,7 @@ class Controller:
             try:
                 cached_map = None
                 if not force_retest:
-                    llms = semantic_mod.list_llm_models(base_dir)
+                    llms = semantic_mod.list_llm_models(base_dir, llm_dir=llm_dir)
                     cached_map = bench_cache.get_valid_llm_builtin_map(
                         llms,
                         server_path=resolved_srv,
@@ -4257,6 +4573,7 @@ class Controller:
                     cancel_event=cancel_ev,
                     on_detail_progress=detail_cb,
                     cached_map=cached_map,
+                    llm_dir=llm_dir,
                 )
             except Exception as exc:
                 result = {"error": str(exc)}
@@ -4277,12 +4594,14 @@ class Controller:
             return
         bench_cache.stop_wav_playback()
         base_dir = str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+        llm_dir = self._llm_models_dir()
         srv_resolved = ""
         if llm_models:
             assets = semantic_mod.find_llm_assets(
                 base_dir,
                 server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
                 model_path=llm_models[0][1],
+                llm_dir=llm_dir,
             )
             if not assets.get("server"):
                 self._show_modal_box(
@@ -4434,10 +4753,12 @@ class Controller:
         if not self._bench_precheck("semantic"):
             return
         base_dir = str(getattr(pipeline, "BASE_DIR", RUN_DIR))
+        llm_dir = self._llm_models_dir()
         assets = semantic_mod.find_llm_assets(
             base_dir,
             server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
             model_path=getattr(pipeline, "SEMANTIC_MODEL_PATH", ""),
+            llm_dir=llm_dir,
         )
         if not assets["ok"]:
             self._show_modal_box(
@@ -4484,6 +4805,7 @@ class Controller:
                     n_gpu_layers=ngl,
                     cancel_event=cancel_ev,
                     on_detail_progress=detail_cb,
+                    llm_dir=llm_dir,
                 )
             except Exception as exc:
                 result = {"error": str(exc)}
@@ -4672,6 +4994,7 @@ class Controller:
                     str(getattr(pipeline, "BASE_DIR", RUN_DIR)),
                     server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
                     model_path=getattr(pipeline, "SEMANTIC_MODEL_PATH", ""),
+                    llm_dir=self._llm_models_dir(),
                 ).get("server")
                 or ""
             )
@@ -5327,6 +5650,13 @@ class Controller:
         `return result or None` 因此**恒为 dict**——取消不会被误当成「链路不可用」，
         这正是三态能分开的前提。（该 docstring 与实现不符，已上报模板侧。）
         """
+        if getattr(self, "_migrating_models", False):
+            self._show_modal_box(
+                messagebox.showwarning,
+                i18n.t("mig_title"),
+                i18n.t("mig_quit_blocked"),
+            )
+            return
         if getattr(self, "_quit_dialog_open", False):
             return
         self._quit_dialog_open = True
@@ -5410,7 +5740,10 @@ class Controller:
 
     def _refresh_llm_models(self):
         semantic_mod.invalidate_llm_models_cache()
-        models = semantic_mod.list_llm_models_cached(str(getattr(pipeline, "BASE_DIR", RUN_DIR)))
+        models = semantic_mod.list_llm_models_cached(
+            str(getattr(pipeline, "BASE_DIR", RUN_DIR)),
+            llm_dir=self._llm_models_dir(),
+        )
         tray = getattr(self, "tray", None)
         if tray is not None and hasattr(tray, "refresh"):
             tray.refresh()
@@ -5437,6 +5770,10 @@ class Controller:
             if self.notify:
                 self.notify(i18n.t("notify_busy_benchmark"))
             return False
+        if getattr(self, "_migrating_models", False):
+            if self.notify:
+                self.notify(i18n.t("notify_busy_migrating"))
+            return False
         if not semantic_mod._is_valid_gguf_file(chosen_file):
             if self.notify:
                 self.notify(i18n.t("notify_llm_invalid_file") % chosen_file)
@@ -5452,6 +5789,7 @@ class Controller:
                 base_dir,
                 server_path=getattr(pipeline, "SEMANTIC_SERVER_PATH", ""),
                 model_path=norm_file,
+                llm_dir=self._llm_models_dir(),
             )
             if not assets["ok"]:
                 if self.notify:
@@ -5524,6 +5862,10 @@ class Controller:
         if self._bench_running:
             if self.notify:
                 self.notify(i18n.t("notify_busy_benchmark"))
+            return
+        if getattr(self, "_migrating_models", False):
+            if self.notify:
+                self.notify(i18n.t("notify_busy_migrating"))
             return
         if getattr(self, "_choose_llm_open", False):
             return
@@ -5668,6 +6010,12 @@ class Controller:
             if self.tray is not None and hasattr(self.tray, "refresh"):
                 self.tray.refresh()
             return False
+        if getattr(self, "_migrating_models", False):
+            if self.notify:
+                self.notify(i18n.t("notify_busy_migrating"))
+            if self.tray is not None and hasattr(self.tray, "refresh"):
+                self.tray.refresh()
+            return False
         norm = str(lang_code or "").strip().lower()
         if norm not in pipeline.VALID_ASR_LANGUAGES:
             return False
@@ -5724,6 +6072,8 @@ class Controller:
                     busy_key = "notify_busy_benchmark"
                 elif getattr(self, "_model_switching", False):
                     busy_key = "notify_model_switching_busy"
+                elif getattr(self, "_migrating_models", False):
+                    busy_key = "notify_busy_migrating"
                 elif ui_q is not None:
                     self._model_switching = True
                     self._model_switching_name = target_name
@@ -5745,6 +6095,8 @@ class Controller:
                 busy_key = "notify_busy_benchmark"
             elif getattr(self, "_model_switching", False):
                 busy_key = "notify_model_switching_busy"
+            elif getattr(self, "_migrating_models", False):
+                busy_key = "notify_busy_migrating"
             elif ui_q is not None:
                 self._model_switching = True
                 self._model_switching_name = target_name
@@ -5807,6 +6159,10 @@ class Controller:
         if getattr(self, "_model_switching", False):
             if getattr(self, "notify", None):
                 self.notify(i18n.t("notify_model_switching_busy"))
+            return
+        if getattr(self, "_migrating_models", False):
+            if getattr(self, "notify", None):
+                self.notify(i18n.t("notify_busy_migrating"))
             return
         if getattr(self, "_choose_model_open", False):
             return
@@ -6094,6 +6450,7 @@ def main():
                 except Exception:
                     pass
         bench_cache.stop_wav_playback()
+        ctrl.close_model_migrator()
         ctrl.close_bench_center()
         ctrl.close_gain_calibration()
         ctrl.close_custom_voice_recorder()
