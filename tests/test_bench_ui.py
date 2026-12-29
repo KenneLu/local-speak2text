@@ -125,12 +125,27 @@ finally:
 
 
 # ---------- Case B: 点击「后台运行」继续测速并在完成后自动弹出准确度结果窗 ----------
-# 若本机存在 sensevoice-small-int8，则仅对其跑真实 6 条标准集（约 3 秒）；否则走仿真结果
+# 若本机存在 sensevoice-small-int8 且系统装有中文 SAPI 离线语音，则对其跑真实标准集；否则走仿真结果（兼容 en-US 无中文语音的 CI 运行器）
 _REAL_SV = Path(P.BASE_DIR) / "asr-modules" / "sensevoice-small-int8"
 _REAL_MODELS_SUB = Path(_TMP) / "single-model-root"
 _REAL_MODELS_SUB.mkdir(parents=True, exist_ok=True)
+_has_zh_sapi = False
+if sys.platform == "win32":
+    try:
+        import subprocess as _sp
+        _r_zh = _sp.run(
+            [
+                "powershell", "-NoProfile", "-Command",
+                "Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                "@($s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -like 'zh*' }).Count",
+            ],
+            capture_output=True, text=True, timeout=15,
+        )
+        _has_zh_sapi = (_r_zh.returncode == 0) and int((_r_zh.stdout or "0").strip() or "0") > 0
+    except Exception:
+        _has_zh_sapi = False
 _use_real_sv = False
-if (_REAL_SV / "model.int8.onnx").is_file() and (_REAL_SV / "tokens.txt").is_file():
+if _has_zh_sapi and (_REAL_SV / "model.int8.onnx").is_file() and (_REAL_SV / "tokens.txt").is_file():
     _link = _REAL_MODELS_SUB / "sensevoice-small-int8"
     try:
         os.symlink(str(_REAL_SV), str(_link), target_is_directory=True)

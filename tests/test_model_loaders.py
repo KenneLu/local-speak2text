@@ -425,7 +425,7 @@ if sys.platform == "win32":
                 "id": "01_br", "version": 1, "category": "daily",
                 "label_zh": "日常", "label_en": "Daily",
                 "gender": "female", "rate": 2, "is_long": False,
-                "speak_text": "测试方括号路径。", "ref_text": "测试方括号路径。",
+                "speak_text": "Bracket path test 测试方括号路径。", "ref_text": "Bracket path test 测试方括号路径。",
             }],
         }, ensure_ascii=False),
         encoding="utf-8",

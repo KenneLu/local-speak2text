@@ -3,6 +3,17 @@
 All notable changes to local-speak2text are documented here.
 The tagging convention matches the versions in this file.
 
+## 1.5.0
+- **Silero 神经 VAD 断句与全链路收音加固**：内置并随包交付 `silero_vad.onnx`（SHA-256 校验，缺省自动回落 RMS 阈值），默认 0.95s 停顿阈值与 0.3s 起音回填；补齐麦克风尾音保护、WASAPI 线程 COM 独立初始化及失败自动回落 MME；新增 `-6 dB`～`+24 dB` 共 11 档 3 dB 精细前置增益（含 `0.85` 连续软膝限幅）与隐私零录音自动校准向导。
+- **可自定义双热键与五态防抖**：默认按住右 Ctrl（`rctrl`）说话、左 Ctrl+空格（`lctrl+space`）切换持续模式，托盘「快捷键设置…」支持自定义、清除（无快捷键）与恢复默认并即时热重载；内置轻碰防误触（`hold_tap_ms`）、松手瞬断续录宽限（`hold_release_debounce_ms`）及收尾识别/整理期防误打断保护（保留 `Esc` 全局毫秒级取消）。
+- **多引擎 ASR 自动识别与统一热词表**：零依赖流式解析 ONNX `metadata_props` 自动识别 SenseVoice / x-asr-zipformer / Whisper / Qwen3-ASR / FireRedASR2-CTC & AED / Fun-ASR-Nano / Paraformer 共 8 类架构并加载前拦截错配；新增托盘「语音模型 ▸」自动扫描列表、后台无卡顿切换与识别语言切换（默认 `zh` 兼顾中英并杜绝 `SenseVoice auto` 误切）；新增 `%LOCALAPPDATA%\local-speak2text\hotwords.txt` 公共热词表与一体化交互式 AI 一键导入模型提示词。
+- **可选本地离线语义整理（LLM）**：新增托盘「语义整理 ▸」，托管仅监听 `127.0.0.1` 的 `llama-server`（绑定 Win32 Job Object、环境变量鉴权、支持 `semantic_n_gpu_layers` 独显卸载与纯 CPU 自动回落）；录音期间三态浮窗实时上屏，松手/结束时整段合并一次整理（去口癖、上下文纠偏、热词统一生效、自然多行编号分点与疑问句问号），带 4 重防思考/防抢答守卫、长句动态超时与切窗防误贴保护（超时或取消 100% 无损回退原文）。
+- **一体化 4 页「模型评测中心…」**：托盘顶层统一入口并记住上次停留页签，持久化评测缓存（`bench-cache.json`）并在托盘模型菜单直接展示紧凑评分徽标：
+  - **我的真声用例库**：内置 6 套正交通用只读引导模板（支持直接录音或「复制为自定义」生成可编辑副本）与无限新增自定义（最长 60s 录音 + `▶ 试听`，严格区分「照稿实读」与「仅测组合」），旧版已录模板升级时自动幂等无损迁出为自定义用例；
+  - **ASR+LLM 组合评测**：与语音单测共用统一真声解码缓存通道（`asr_voice_decodes`），0ms 复用并同步回写本人真声分与托盘徽标；提供「不复用语音缓存」「含纯语音对照」、四态「✓不抢答 / ⚠易抢答 / (待重测)」提示（统一按提示词版本校验防过期误显）、多屏安全悬浮说明与三行对照，支持不关窗一键应用组合；
+  - **语音单测 (ASR) 与语义单测 (LLM)**：内置版本差分管理的泛化 **v2.1.0 实战压力评测集**（轻声底噪/模拟气泡音/快语速/慢停顿中英/变速要点/长段底噪，实战准确度优先排序，中阿数字对称规整消除无 ITN 偏心）与 24 题语义评测集（规则版本 3，含「只整理不抢答」红线与规则过期提示横幅），支持缓存复用、逐条 `▶ 试听` 与不关窗切换模型。
+- **更新模板引用至 `diy-tool-kit` `v1.0.1`（`8cd6362`）与 CI 健壮性加固**：推进 `src/template` 借条至 `v1.0.1`（同步 `icons 2.2.0` 与最新模板工具链）；适配英文 CI 运行器无中文 SAPI 语音时的离线测试回退。VERSION 1.4.15 -> 1.5.0。
+
 ## 1.4.15
 - **在线更新原地落点与运行时安全加固**：更新目标改为当前运行目录 `RUN_DIR`，日志接入主日志通道；补充打包态（`sys.frozen`）守卫、弹窗防重入锁与「稍后更新」待执行脚本校验；`src/app_params.py` 声明 `AUTOSTART_TARGET = "runtime"` 对齐原地运行自启模式。
 - **模板共享能力接入与启动清扫**：配置原子写接入 `template.config_kit.save_json_config`，重复启动移交接入 `template.tray_kit` 公共函数；启动期接入 `temp_kit.sweep(log=log)` 与 `sweep_stale_update_dirs(extra_dirs=[UPDATE_DIR])` 回收过期临时目录与更新暂存。
