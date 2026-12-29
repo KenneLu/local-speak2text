@@ -133,6 +133,7 @@ def run_combo_benchmark(
     cache_path=None,
     use_voice_cache=False,
     force_redecode_asr=False,
+    prompt_snapshot=None,
 ):
     """执行两阶段 O(M + N) 端到端 ASR × LLM 组合实战评测（阶段一复用统一真声解码通道）。
 
@@ -247,7 +248,9 @@ def run_combo_benchmark(
 
     # ---------- 阶段二：N 次 LLM（每个 LLM 仅冷启 1 次，批处理全部 M 款 ASR 原稿） ----------
     hw_list = list(hotwords) if hotwords is not None else pipeline.load_hotword_entries()
-    sys_msg = sem_mod.build_static_system_prompt(hw_list)
+    prompt_snap = prompt_snapshot if isinstance(prompt_snapshot, dict) else sem_mod.load_active_prompt_config()
+    sys_msg = sem_mod.build_static_system_prompt(hw_list, base_prompt=prompt_snap["system_prompt"])
+    snap_few_shots = tuple(prompt_snap["few_shot_turns"])
 
     for l_idx, (l_name, l_path, _l_mb) in enumerate(llm_models, 1):
         if _cancelled():
@@ -297,6 +300,7 @@ def run_combo_benchmark(
                         host, port, api_key, sys_msg, "你好测试一下",
                         timeout=30.0, cancel_event=cancel_event,
                         conn_holder=conn_holder, holder_lock=holder_lock,
+                        few_shot_turns=snap_few_shots,
                     )
                 except Exception:
                     if _cancelled():
@@ -339,6 +343,7 @@ def run_combo_benchmark(
                                 host, port, api_key, sys_msg, raw_txt,
                                 timeout=t_to, cancel_event=cancel_event,
                                 conn_holder=conn_holder, holder_lock=holder_lock,
+                                few_shot_turns=snap_few_shots,
                             )
                             final_txt, p_status = sem_mod.validate_polished_output(
                                 raw_txt,

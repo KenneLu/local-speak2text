@@ -47,6 +47,7 @@ import hotkeys
 from keyboard_hook import KeyboardHook
 import model_migrator
 import model_migrator_ui
+import prompt_editor_ui
 import semantic as semantic_mod
 import semantic_bench
 # ⚠️ `MODEL_DIR` / `MODEL_NAME` 有意**不**在这里 from-import：`from ... import X` 绑的是
@@ -611,6 +612,8 @@ class Tray:
         items.append(pystray.MenuItem(i18n.t("menu_refresh_llm_models"), self._refresh_llm_models))
         items.append(pystray.MenuItem(i18n.t("menu_choose_llm_model"), self._choose_llm_model))
         items.append(pystray.MenuItem(i18n.t("menu_open_llm_dir"), self._open_llm_dir))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem(i18n.t("menu_edit_semantic_prompt"), self._edit_semantic_prompt))
         return pystray.Menu(*items)
 
     @staticmethod
@@ -739,6 +742,7 @@ class Tray:
             llm_models_sig,
             cur_llm,
             bench_cache.cache_stamp_for_tray(),
+            semantic_mod.prompt_file_stamp(),
             getattr(self, "status_text", ""),
         )
 
@@ -869,6 +873,10 @@ class Tray:
                     ctrl.ui_q.put(("refresh_status_lang",))
                 except Exception:
                     pass
+            try:
+                ctrl.ui_q.put(("refresh_prompt_editor_lang",))
+            except Exception:
+                pass
         self.notify(i18n.t("notify_lang_switched"))
         self.refresh()
 
@@ -936,6 +944,9 @@ class Tray:
 
     def _open_llm_dir(self, icon, item):
         self.controller.ui_q.put(("open_llm_dir",))
+
+    def _edit_semantic_prompt(self, icon, item):
+        self.controller.ui_q.put(("edit_semantic_prompt",))
 
     def _start_semantic_benchmark(self, icon, item):
         self.controller.ui_q.put(("semantic_benchmark_start",))
@@ -1265,6 +1276,7 @@ class Controller:
         self._cancelled_sid = 0
         self._semantic_gen = 0
         self._hotwords_stamp = None
+        self._prompt_stamp = None
         self._asr_hw_stamp = self._hotwords_file_stamp()
         self._last_hw_poll_t = 0.0
         self._start_hwnd = 0
@@ -1308,6 +1320,7 @@ class Controller:
         self._custom_voice_recorder = None
         self._migrating_models = False
         self._migrator_win = None
+        self._prompt_editor_win = None
         self._migrator_cancel_ev = None
         self._migrator_thread = None
         self._poll_scheduled = False
@@ -2121,19 +2134,35 @@ class Controller:
             return (False, 0, 0)
 
     def _sync_polisher_hotwords(self, force=False):
-        """按 hotwords.txt 的 mtime_ns 轻量热刷新语义整理词表（文件未变时保持前缀字节恒定、100% 命中 KV 缓存）。"""
+        """按 hotwords.txt 与 semantic_prompt.txt 的 mtime_ns 双戳轻量热刷新 LLM 提示词与词表（未变时 100% 命中 KV 缓存）。"""
         pol = getattr(self, "polisher", None)
         if pol is None:
             return
-        stamp = self._hotwords_file_stamp()
-        if not force and stamp == self._hotwords_stamp:
+        hw_stamp = self._hotwords_file_stamp()
+        p_stamp = semantic_mod.prompt_file_stamp()
+        if not force and hw_stamp == self._hotwords_stamp and p_stamp == getattr(self, "_prompt_stamp", None):
             return
-        self._hotwords_stamp = stamp
+        self._hotwords_stamp = hw_stamp
+        self._prompt_stamp = p_stamp
         entries = pipeline.load_hotword_entries()
-        pol.update_hotwords(entries)
+        pcfg = semantic_mod.load_active_prompt_config(log=log)
+        pol.update_prompt_and_hotwords(
+            entries,
+            system_prompt=pcfg["system_prompt"],
+            few_shot_turns=pcfg["few_shot_turns"],
+        )
         eng = getattr(self, "engine", None)
         asr_native = bool(eng is not None and pipeline.model_supports_native_hotwords(getattr(eng, "model_type", "")))
-        log("hotwords synced to LLM: %d entry(s) (asr_native=%s, llm_active=True)" % (len(entries), asr_native))
+        log(
+            "semantic prompt & hotwords synced to LLM: prompt=%s(%d chars, %d few_shots), hotwords=%d (asr_native=%s, llm_active=True)"
+            % (
+                pcfg.get("source", "default"),
+                len(pcfg.get("system_prompt") or ""),
+                len(pcfg.get("few_shot_turns") or ()),
+                len(entries),
+                asr_native,
+            )
+        )
 
     def _build_polisher(self, gen):
         def _on_polish_result(sid, seg_id, text, status):
@@ -2143,10 +2172,21 @@ class Controller:
             self.ui_q.put(("semantic_degraded", gen, reason))
 
         self._hotwords_stamp = self._hotwords_file_stamp()
+        self._prompt_stamp = semantic_mod.prompt_file_stamp()
         entries = pipeline.load_hotword_entries()
+        pcfg = semantic_mod.load_active_prompt_config(log=log)
         eng = getattr(self, "engine", None)
         asr_native = bool(eng is not None and pipeline.model_supports_native_hotwords(getattr(eng, "model_type", "")))
-        log("hotwords loaded for LLM polisher: %d entry(s) (asr_native=%s)" % (len(entries), asr_native))
+        log(
+            "LLM polisher initialized: prompt=%s(%d chars, %d few_shots), hotwords=%d (asr_native=%s)"
+            % (
+                pcfg.get("source", "default"),
+                len(pcfg.get("system_prompt") or ""),
+                len(pcfg.get("few_shot_turns") or ()),
+                len(entries),
+                asr_native,
+            )
+        )
         return semantic_mod.SemanticPolisher(
             base_dir=pipeline.BASE_DIR,
             llm_dir=self._llm_models_dir(),
@@ -2157,6 +2197,8 @@ class Controller:
             seg_timeout=pipeline.SEMANTIC_SEG_TIMEOUT,
             finish_timeout=pipeline.SEMANTIC_FINISH_TIMEOUT,
             hotwords=entries,
+            system_prompt=pcfg["system_prompt"],
+            few_shot_turns=pcfg["few_shot_turns"],
             on_result=_on_polish_result,
             on_degrade=_on_degrade,
             log=log,
@@ -2761,6 +2803,10 @@ class Controller:
             self._choose_llm_model()
         elif kind == "open_llm_dir":
             self._open_llm_dir()
+        elif kind == "edit_semantic_prompt":
+            self.open_prompt_editor()
+        elif kind == "refresh_prompt_editor_lang":
+            self._refresh_prompt_editor_lang()
         elif kind == "edit_hotwords":
             self._edit_hotwords()
         elif kind == "model_switch_done":
@@ -4014,6 +4060,52 @@ class Controller:
             except Exception:
                 pass
 
+    def open_prompt_editor(self, prompt_path=None):
+        """打开或置前单实例离线语义提示词编辑与出厂默认审阅窗口（绝不锁听写热键）。"""
+        existing = getattr(self, "_prompt_editor_win", None)
+        if existing is not None and existing.exists():
+            existing.bring_to_front()
+            return existing
+        win = prompt_editor_ui.PromptEditorWindow(self, prompt_path=prompt_path)
+        self._prompt_editor_win = win
+        return win
+
+    def close_prompt_editor(self, force=True):
+        win = getattr(self, "_prompt_editor_win", None)
+        self._prompt_editor_win = None
+        if win is not None:
+            try:
+                win.close(force=force)
+            except Exception:
+                pass
+
+    def _refresh_prompt_editor_lang(self):
+        """切换语言时仅当编辑器无未保存草稿才无缝重绘，保护用户编辑中的文本。"""
+        win = getattr(self, "_prompt_editor_win", None)
+        if win is None or not win.exists():
+            return
+        if win.is_dirty():
+            return
+        pp = getattr(win, "_prompt_path", None)
+        self.close_prompt_editor(force=True)
+        self.open_prompt_editor(prompt_path=pp)
+
+    def _on_prompt_config_changed(self):
+        """提示词保存/还原/重载后统一热同步：常驻 LLM + 托盘菜单 + 评测中心 Tab 4 / Tab 2。"""
+        if getattr(self, "polisher", None) is not None and hasattr(self, "_sync_polisher_hotwords"):
+            self._sync_polisher_hotwords(force=True)
+        if getattr(self, "tray", None) is not None and hasattr(self.tray, "refresh"):
+            self.tray.refresh()
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            try:
+                bc.refresh_llm_view()
+                bc.refresh_combo_selectors()
+                if getattr(bc, "_combo_selected_row", None) is not None:
+                    bc._c_render_detail(bc._combo_selected_row)
+            except Exception:
+                pass
+
     def _run_migration_worker(
         self,
         plan,
@@ -4809,7 +4901,8 @@ class Controller:
         srv_path = getattr(pipeline, "SEMANTIC_SERVER_PATH", "")
         cfg_model = getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
         resolved_srv = assets.get("server") or srv_path
-        prompt_sig = semantic_bench.current_prompt_sig()
+        prompt_snap = semantic_mod.load_active_prompt_config(log=log)
+        prompt_sig = semantic_bench.current_prompt_sig(prompt_snap)
 
         def detail_cb(payload):
             self.ui_q.put(("benchmark_detail", payload))
@@ -4838,6 +4931,7 @@ class Controller:
                     on_detail_progress=detail_cb,
                     cached_map=cached_map,
                     llm_dir=llm_dir,
+                    prompt_snapshot=prompt_snap,
                 )
             except Exception as exc:
                 result = {"error": str(exc)}
@@ -4894,6 +4988,7 @@ class Controller:
         threads = int(getattr(pipeline, "SEMANTIC_THREADS", 8))
         ngl = int(getattr(pipeline, "SEMANTIC_N_GPU_LAYERS", 0))
         hotwords = pipeline.load_hotword_entries()
+        prompt_snap = semantic_mod.load_active_prompt_config(log=log)
 
         def detail_cb(payload):
             self.ui_q.put(("benchmark_detail", payload))
@@ -4914,6 +5009,7 @@ class Controller:
                     cache_path=cache_path,
                     use_voice_cache=True,
                     force_redecode_asr=force_redecode_asr,
+                    prompt_snapshot=prompt_snap,
                 )
             except Exception as exc:
                 result = {"error": str(exc), "results": []}
@@ -5055,6 +5151,8 @@ class Controller:
         ngl = int(getattr(pipeline, "SEMANTIC_N_GPU_LAYERS", 0))
         srv_path = getattr(pipeline, "SEMANTIC_SERVER_PATH", "")
         cfg_model = getattr(pipeline, "SEMANTIC_MODEL_PATH", "")
+        prompt_snap = semantic_mod.load_active_prompt_config(log=log)
+        prompt_sig = semantic_bench.current_prompt_sig(prompt_snap)
 
         def detail_cb(payload):
             self.ui_q.put(("benchmark_detail", payload))
@@ -5070,9 +5168,12 @@ class Controller:
                     cancel_event=cancel_ev,
                     on_detail_progress=detail_cb,
                     llm_dir=llm_dir,
+                    prompt_snapshot=prompt_snap,
                 )
             except Exception as exc:
                 result = {"error": str(exc)}
+            if isinstance(result, dict):
+                result["_prompt_sig"] = prompt_sig
             self.ui_q.put(("semantic_benchmark_done", result))
 
         threading.Thread(target=worker, name="semantic-benchmark", daemon=True).start()
@@ -6749,6 +6850,7 @@ def main():
                 except Exception:
                     pass
         bench_cache.stop_wav_playback()
+        ctrl.close_prompt_editor(force=True)
         ctrl.close_model_migrator()
         ctrl.close_bench_center()
         ctrl.close_gain_calibration()

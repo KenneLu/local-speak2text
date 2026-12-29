@@ -533,6 +533,7 @@ class BenchCenterWindow:
                 "stale_var": self._l_stale_var,
                 "missing_btn": self._l_missing_btn,
                 "all_btn": self._l_all_btn,
+                "edit_prompt_btn": self._l_edit_prompt_btn,
                 "switch_btn": self._l_switch_btn,
                 "row_map": self._llm_row_map,
                 "switch_selected": self._l_switch_selected,
@@ -2640,6 +2641,13 @@ class BenchCenterWindow:
         )
         self._l_all_btn.pack(side="left", padx=(8, 0))
         _HoverTooltip.attach(self._l_all_btn, i18n.t("bc_tip_llm_all"))
+        self._l_edit_prompt_btn = tk.Button(
+            bar, text=i18n.t("bc_llm_btn_edit_prompt"),
+            command=self._l_open_prompt_editor,
+            padx=10, pady=3,
+        )
+        self._l_edit_prompt_btn.pack(side="left", padx=(8, 0))
+        _HoverTooltip.attach(self._l_edit_prompt_btn, i18n.t("bc_tip_llm_edit_prompt"))
         self._l_cache_info_var = tk.StringVar(value="")
         tk.Label(bar, textvariable=self._l_cache_info_var, font=("Microsoft YaHei", 8), fg="#5F6B76").pack(side="right")
 
@@ -2708,6 +2716,10 @@ class BenchCenterWindow:
     def _l_start(self, force=False):
         bench_cache.stop_wav_playback()
         self.ctrl._start_llm_benchmark_center(force_retest=force, cache_path=self._cache_path)
+
+    def _l_open_prompt_editor(self):
+        if hasattr(self.ctrl, "open_prompt_editor"):
+            self.ctrl.open_prompt_editor()
 
     def _l_tree_tooltip(self, region, row_id, col_id):
         if region == "heading":

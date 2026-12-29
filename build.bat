@@ -127,7 +127,7 @@ rem ---------------------------------------------------------------------------
 rem GATE 1: compile every module
 rem ---------------------------------------------------------------------------
 echo [TEST] compile check ...
-"%PY%" -m py_compile src/main.py src/pipeline.py src/hotwords.py src/vad.py src/bench_suite.py src/bench_cache.py src/combo_bench.py src/bench_center.py src/semantic.py src/semantic_bench.py src/model_migrator.py src/model_migrator_ui.py src/icons.py src/hotkeys.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py
+"%PY%" -m py_compile src/main.py src/pipeline.py src/hotwords.py src/vad.py src/bench_suite.py src/bench_cache.py src/combo_bench.py src/bench_center.py src/semantic.py src/semantic_bench.py src/prompt_editor_ui.py src/model_migrator.py src/model_migrator_ui.py src/icons.py src/hotkeys.py src/keyboard_hook.py src/wasapi_probe.py src/app_params.py src/template/i18n/i18n.py src/template/appconfig/appconfig.py src/template/config_kit/config_kit.py src/template/paths/paths.py src/template/log_kit/log_kit.py src/template/autostart/autostart.py src/template/tray_kit/tray_kit.py src/template/tray_icons/tray_icons.py src/template/temp_kit/temp_kit.py src/template/update_helper/update_helper.py src/template/update_ui/update_ui.py
 if errorlevel 1 (
   echo [ERROR] compile check failed.
   if not defined NOPAUSE pause

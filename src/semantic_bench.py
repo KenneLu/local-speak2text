@@ -335,11 +335,14 @@ _SOFT_CHAT_PREFIX_RE = re.compile(r"^(?:好的[，,。!！]?|当然[，,。!！]
 _MULTILINE_LIST_RE = re.compile(r"^\s*(?:\d+[\.、\)）]|[一二三四五六七八九十]+[、\.）]|[-•*])\s*\S+")
 
 
-def current_prompt_sig():
-    """单一事实源：计算当前语义系统提示词 + 少样本 + 24 题 + 6 题模拟热词规则版本的稳定缓存指纹。"""
+def current_prompt_sig(prompt_config=None):
+    """单一事实源：计算当前生效系统提示词 + 少样本 + 24 题 + 6 题模拟热词规则版本的稳定缓存指纹。"""
     import hashlib
     import json as _json
 
+    cfg = prompt_config if isinstance(prompt_config, dict) else sem_mod.load_active_prompt_config()
+    base_p = str(cfg.get("system_prompt") or sem_mod.DEFAULT_SYSTEM_PROMPT)
+    fs_t = tuple(cfg.get("few_shot_turns") if cfg.get("few_shot_turns") is not None else sem_mod.DEFAULT_FEW_SHOT_TURNS)
     cases_spec = [
         (
             c.get("id", ""),
@@ -352,11 +355,11 @@ def current_prompt_sig():
         for c in (list(TEST_CASES) + list(HOTWORD_BENCH_CASES))
     ]
     raw = (
-        sem_mod.build_static_system_prompt([])
+        sem_mod.build_static_system_prompt([], base_prompt=base_p)
         + "|"
-        + sem_mod.build_static_system_prompt(HOTWORD_BENCH_GLOSSARY)
+        + sem_mod.build_static_system_prompt(HOTWORD_BENCH_GLOSSARY, base_prompt=base_p)
         + "|"
-        + repr(getattr(sem_mod, "FEW_SHOT_TURNS", ()))
+        + repr(fs_t)
         + "|"
         + str(EVAL_RULES_VERSION)
         + "|"
@@ -465,9 +468,9 @@ def _is_anti_answer_safe(reasons):
 
 
 def _call_polish_sse(host, port, api_key, sys_msg, raw_text, timeout=20.0,
-                     cancel_event=None, conn_holder=None, holder_lock=None):
+                     cancel_event=None, conn_holder=None, holder_lock=None, few_shot_turns=None):
     """复用 semantic.stream_chat_sse（原始 socket + select，杜绝 BufferedReader 跨线程死锁）。"""
-    payload = sem_mod.build_chat_payload(sys_msg, raw_text)
+    payload = sem_mod.build_chat_payload(sys_msg, raw_text, few_shot_turns=few_shot_turns)
     out, reas, dt, timings = sem_mod.stream_chat_sse(
         host,
         port,
@@ -516,6 +519,7 @@ def eval_single_model(
     on_phase=None,
     verbose=False,
     endpoint_override=None,
+    prompt_snapshot=None,
 ):
     """评测单个 GGUF 模型（支持 `endpoint_override=(host, port, api_key)` 供隔离单测）。"""
     model_p = Path(model_path)
@@ -608,13 +612,17 @@ def eval_single_model(
             if verbose:
                 print(f"[READY] boot={boot_s}s port={port}", flush=True)
 
-        sys_msg = sem_mod.build_static_system_prompt(SAMPLE_HOTWORDS)
+        snap_cfg = prompt_snapshot if isinstance(prompt_snapshot, dict) else sem_mod.load_active_prompt_config()
+        snap_base_prompt = snap_cfg["system_prompt"]
+        snap_few_shots = tuple(snap_cfg["few_shot_turns"])
+        sys_msg = sem_mod.build_static_system_prompt(SAMPLE_HOTWORDS, base_prompt=snap_base_prompt)
         # 1 次预热让静态前缀写入 KV 缓存
         try:
             warm_out, _wr, warm_dt, warm_t = _call_polish_sse(
                 host, port, api_key, sys_msg, "你好测试一下",
                 timeout=30.0, cancel_event=cancel_event,
                 conn_holder=conn_holder, holder_lock=holder_lock,
+                few_shot_turns=snap_few_shots,
             )
             if verbose:
                 print(
@@ -647,6 +655,7 @@ def eval_single_model(
                     host, port, api_key, sys_msg, c["text"],
                     timeout=25.0, cancel_event=cancel_event,
                     conn_holder=conn_holder, holder_lock=holder_lock,
+                    few_shot_turns=snap_few_shots,
                 )
                 ok, reasons = evaluate_case(c, out, reas)
             except Exception as exc:
@@ -692,7 +701,7 @@ def eval_single_model(
                 )
 
         # 专项模拟热词纠偏评测（独立于 24 题常规分：6 场景含项目名/医疗/金融/技术/人名 + 抗误伤负样本）
-        hw_sys_msg = sem_mod.build_static_system_prompt(HOTWORD_BENCH_GLOSSARY)
+        hw_sys_msg = sem_mod.build_static_system_prompt(HOTWORD_BENCH_GLOSSARY, base_prompt=snap_base_prompt)
         hw_rows = []
         hw_passed = 0
         for h_idx, hc in enumerate(HOTWORD_BENCH_CASES, 1):
@@ -706,6 +715,7 @@ def eval_single_model(
                     host, port, api_key, hw_sys_msg, hc["text"],
                     timeout=30.0, cancel_event=cancel_event,
                     conn_holder=conn_holder, holder_lock=holder_lock,
+                    few_shot_turns=snap_few_shots,
                 )
                 ok_h, reasons_h = evaluate_case(hc, out, reas)
             except Exception as exc:
@@ -830,6 +840,7 @@ def run_semantic_benchmark(
     endpoint_factory=None,
     cached_map=None,
     llm_dir=None,
+    prompt_snapshot=None,
 ):
     """批量评测语义模型目录下（及当前配置的外部）所有 `.gguf` 语义整理模型。"""
     assets = sem_mod.find_llm_assets(
@@ -899,6 +910,7 @@ def run_semantic_benchmark(
 
     results = []
     cmap = cached_map if isinstance(cached_map, dict) else {}
+    run_prompt_snap = prompt_snapshot if isinstance(prompt_snapshot, dict) else sem_mod.load_active_prompt_config()
     for m_idx, (m_name, m_path, _m_mb) in enumerate(models, 1):
         if cancel_event is not None and cancel_event.is_set():
             return {"cancelled": True, "results": results}
@@ -934,6 +946,7 @@ def run_semantic_benchmark(
             on_phase=_on_phase,
             verbose=False,
             endpoint_override=ep,
+            prompt_snapshot=run_prompt_snap,
         )
         if res.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
             return {"cancelled": True, "results": results}
