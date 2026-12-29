@@ -404,6 +404,7 @@ if not "%SMOKE_RC%"=="0" (
 echo smoke OK
 echo.
 echo [DONE] release: %FROZEN_EXE%
+set "DIY_TOOL_NO_DIALOG="
 if defined RUN_AFTER (
   echo [RUN] starting %APPNAME%.exe ...
   start "" "%FROZEN_EXE%"

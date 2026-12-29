@@ -3,10 +3,10 @@
 All notable changes to local-speak2text are documented here.
 The tagging convention matches the versions in this file.
 
-## Unreleased
-- **公共模板升级至 `diy-tool-kit v1.1.0`**：接入 `update_helper 1.8.0`（`ETag` 304 免配额、公开 `releases/latest` 网页 302 跳转兜底、401/403/429/404 精细分类与冷却短路、严格 Fail-Closed 本地纯数字回环测试源）与 `update_ui 1.3.0`（单飞防重入、去 1 秒双气泡节流、失败/限频与勿扰兜底经唯一 Tk 主线程弹窗且在听写忙态自动延后防抢焦点、检查结果与失败详情写入主日志）；`.github/workflows/release.yml` 与 `release.bat` 统一切至单源 `package_release.py`（确定性扁平 `.zip` + `.sha256`、布局/PE 与禁带 `.gguf`/`llama-server.exe` 校验）、`preflight.py` 远端 CI 防烧 Tag 预检与第一档本地免推真包 OTA 预演。
+## 1.5.2
+- **公共模板升级至 `diy-tool-kit v1.1.1`**：接入 `update_helper 1.8.0`（`ETag` 304 免配额、公开 `releases/latest` 网页 302 跳转兜底、401/403/429/404 精细分类与冷却短路、严格 Fail-Closed 本地纯数字回环测试源）与 `update_ui 1.3.0`（单飞防重入、去 1 秒双气泡节流、失败/限频与勿扰兜底经唯一 Tk 主线程弹窗且在听写忙态自动延后防抢焦点、检查结果与失败详情写入主日志）；`.github/workflows/release.yml` 与 `release.bat` 统一切至单源 `package_release.py`（确定性扁平 `.zip` + `.sha256`、布局/PE 与禁带 `.gguf`/`llama-server.exe` 校验）、`preflight.py` 远端 CI 防烧 Tag 预检与第一档本地免推真包 OTA 预演。
 - **语音单测内置标准集去除热词干扰**：`pipeline.run_benchmark` 评测内置标准实战集时强制 `hotwords=[]` 考模型纯裸识别能力（消除原生热词模型相对非原生热词模型的榜单偏置），并按独立无热词指纹隔离 `asr_builtin` 缓存；个人真声单测与 ASR+LLM 组合评测仍按用户真实 `hotwords.txt` 还原日常听写配置。
-- **模型目录迁移主日志摘要**：`Controller._run_migration_worker` 向 `local-speak2text.log` 记录结构化迁移起止摘要（条目数、文件数、总字节数、耗时、提交状态与清理告警数，不记录任何音频或隐私文本）。
+- **模型目录迁移主日志摘要**：`Controller._run_migration_worker` 向 `local-speak2text.log` 记录结构化迁移起止摘要（条目数、文件数、总字节数、耗时、提交状态与清理告警数，不记录任何音频或隐私文本）。VERSION 1.5.1 -> 1.5.2.
 
 ## 1.5.1
 - **默认模型目录合规外迁与 OTA 保留白名单双重防护**：默认语音与离线语义模型目录迁至 `%LOCALAPPDATA%\local-speak2text\{asr-modules,llm-modules}`（由 `config.json` 新增 `asr_models_dir` / `llm_models_dir` 控制，同时兼容老版本程序目录原位只读回退），并同步升级 `src/template` 借条至 `diy-tool-kit v1.0.2`（`a0335ba`）、在 `src/app_params.py` 声明 `UPDATE_PRESERVE_DIRS = ("asr-modules", "llm-modules")`，即使模型留在程序目录内也在 OTA 升级时跳过 `_backup` 冗余拷贝与 `/purge` 清理；`build.bat` 打包配置纯化为无本机路径泄漏的出厂默认。
