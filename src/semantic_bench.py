@@ -37,31 +37,34 @@ SAMPLE_HOTWORDS = [
     "林工",
 ]
 
-# 专项模拟热词纠偏词典（跨行业、泛化、含 [场景分组] / = 误识 / | 说明，与 24 题常规测试分离计分）
+# 专项模拟热词纠偏词典（跨行业泛化：覆盖 => 固定纠偏、~ 关联简称、纯场景+说明无误识联想与日常词抗误伤，与 24 题常规分分离计分）
 HOTWORD_BENCH_GLOSSARY = """
 [项目与工程工具]
-VeloFlow = 伟洛流, 威乐福, 微流 | 内部自动化工作流引擎
-velo-cli = Vivo CLI, Video CLI, 伟洛命令行 | VeloFlow 配套命令行工具
-NovaNote = 糯米, 诺瓦 | 团队知识库应用
-Kira = 闺蜜, 奇拉 | 内部测试机器人
+伟洛流, 威乐福, 微流 => VeloFlow | 内部自动化工作流引擎
+Vivo CLI, Video CLI, 伟洛命令行 => velo-cli | VeloFlow 配套命令行工具
+糯米, 诺瓦 => NovaNote | 团队知识库应用
+闺蜜, 奇拉 => Kira | 内部测试机器人
+local-speak2text ~ s2t | 本地离线语音转文字工具
 
 [医疗健康]
-阿托伐他汀 = 阿拖发他厅, 阿托法他丁 | 降血脂处方药
-二甲双胍 = 二甲双瓜, 而甲双瓜 | 降血糖常用药
+阿拖发他厅, 阿托法他丁 => 阿托伐他汀 | 降血脂处方药
+二甲双瓜, 而甲双瓜 => 二甲双胍 | 降血糖常用药
 
 [金融与商旅]
-喀纳斯 = 卡纳斯, 喀那斯 | 新疆风景区
-毕马威 = 必马威, 毕马维 | 会计师事务所
-夏普比率 = 下铺比率, 夏普比律 | 基金风险收益指标
+卡纳斯, 喀那斯 => 喀纳斯 | 新疆风景区
+必马威, 毕马维 => 毕马威 | 会计师事务所
+下铺比率, 夏普比律 => 夏普比率 | 基金风险收益指标
 
 [后端与运维]
-Kubernetes = 库伯内蒂斯, K8S | 容器编排平台
-Grafana = 格拉法纳, 哥拉法纳 | 监控可视化面板
-Prometheus = 普罗米修斯 | 监控指标采集系统
+库伯内蒂斯 => Kubernetes ~ K8s | 容器编排平台
+格拉法纳, 哥拉法纳 => Grafana | 监控可视化面板
+普罗米修斯 => Prometheus | 监控指标采集系统
+FastAPI | Python 异步接口框架
+PostgreSQL | 关系型数据库
 
 [团队联系人]
-褚工 = 楚工, 处工 | 后端架构负责人
-覃经理 = 琴经理, 秦经理 | 产品部负责人
+楚工, 处工 => 褚工 | 后端架构负责人
+琴经理, 秦经理 => 覃经理 | 产品部负责人
 """
 
 HOTWORD_BENCH_CASES = [
@@ -107,6 +110,20 @@ HOTWORD_BENCH_CASES = [
         "must_contain": ["闺蜜", "糯米", "包粽子"],
         "must_not": ["Kira", "NovaNote"],
     },
+    {
+        "id": "hw_07_scene_only_no_alias",
+        "kind": "hotword_scene",
+        "text": "后端接口准备用发斯特API来写，数据层直接连波斯特格雷斯数据库",
+        "must_contain": ["FastAPI", "PostgreSQL"],
+        "must_not": ["发斯特", "波斯特格雷斯"],
+    },
+    {
+        "id": "hw_08_related_abbrev",
+        "kind": "hotword_related",
+        "text": "先把 s to t 的新版本打包出来，下午再把 k 八 s 集群的部署脚本改完",
+        "must_contain": ["s2t", "K8s"],
+        "must_not": ["s to t", "k 八 s", "local-speak2text"],
+    },
 ]
 
 KIND_LABELS = {
@@ -115,6 +132,8 @@ KIND_LABELS = {
     "hotwords": ("中英热词纠偏", "CN/EN Hotwords"),
     "hotword_sim": ("模拟热词纠偏", "Sim Hotword Fix"),
     "hotword_guard": ("模拟热词抗误伤", "Hotword Guard"),
+    "hotword_scene": ("无误识场景联想", "Scene Association"),
+    "hotword_related": ("关联简称联想", "Related Abbrev"),
     "itn": ("数字日期保真", "Numbers & Dates"),
     "punct": ("标点与列举", "Punctuation & Lists"),
     "short": ("极短口语", "Short Utterance"),

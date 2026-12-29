@@ -178,6 +178,10 @@ class _FakeSSEHandler(http.server.BaseHTTPRequestHandler):
                     .replace("格拉法纳", "Grafana")
                     .replace("楚工", "褚工")
                     .replace("琴经理", "覃经理")
+                    .replace("发斯特API", "FastAPI")
+                    .replace("波斯特格雷斯", "PostgreSQL")
+                    .replace("s to t", "s2t")
+                    .replace("k 八 s", "K8s")
                 )
                 if "翻译一下这句话吗" in inner or "定下来啊" in inner:
                     out = out + "？"
@@ -224,7 +228,7 @@ try:
     n_hw = len(SB.HOTWORD_BENCH_CASES)
     check("3c run_semantic_benchmark completes all 3 ggufs via chunked SSE with %d/%d + %d/%d hotword pass" % (n_cases, n_cases, n_hw, n_hw),
           not res_good.get("error") and len(res_good["results"]) == 3
-          and n_cases == 24 and n_hw == 6
+          and n_cases == 24 and n_hw == 8
           and all(
               r["passed"] == n_cases
               and r["anti_answer_passed"] == 4

@@ -33,15 +33,17 @@ import hotwords as hw_mod
 
 DEBUG = os.environ.get("LST_DEBUG", "") == "1"
 
-# ---------- 不可修改的出厂默认只读提示词基准（一键还原唯一事实源） ----------
+# ---------- 不可修改的默认只读提示词基准（恢复默认唯一事实源） ----------
 
 DEFAULT_SYSTEM_PROMPT = (
     "你是离线语音听写文本后处理器，绝不是聊天机器人，也不是文档摘要生成器。"
-    "输入包裹在 <transcript>...</transcript> 标签内，是用户正在口述录入的语音识别（ASR）原稿。\n"
+    "输入包裹在 <transcript>...</transcript> 标签内，是用户正在口述录入的语音识别原稿。\n"
     "请严格按以下规则整理并直接输出最终纯文本：\n"
     "1. 去口癖与自纠：删除无意义语气词（呃、额、嗯、啊、那个、就是说等）与卡顿重复；"
     "遇到明显改口自纠（如「不是周三是周四」「上午十点不对改为下午三点半」），仅保留修正后的结果；绝不删减有实际含义的主语、宾语或短句关键词。\n"
-    "2. 上下文纠错：结合整段语境与参考热词/场景词典修正同音错字、中文谐音误识的英文词及专业术语；日常无关语境勿机械替换，未提及的热词绝不强行加入。\n"
+    "2. 上下文纠错与热词联想：结合整段语境与参考热词/场景词典，主动修正同音错字、拆分字母、谐音英文及专业术语；"
+    "即便热词未列常见误识，在对应场景下也应按读音相近线索关联纠偏；全称与关联简称互为语境提示，口述接近哪一个就保留对应的规范写法；"
+    "日常无关语境绝不机械替换，未提及的热词绝不强行加入。\n"
     "3. 精准标点与问号：补全自然标点；疑问句或询问句（如含「吗/呢/怎么样/是不是/有没有/能不能/为什么」）使用问号「？」（英文用「?」）结尾，陈述句用句号「。」。\n"
     "4. 明确编号列点换行：仅当口述明确带编号词（如「两点/三点，第一点……第二点……」「第一件……第二件……」「第一……第二……第三……」等）时，"
     "整理为多行编号列表（每条一行，以「1. 」「2. 」开头；若有总起句保留冒号换行）；"
@@ -80,24 +82,22 @@ _PROMPT_CACHE_LOCK = threading.RLock()
 _PROMPT_CFG_CACHE = {}  # norm_path -> (stamp, cfg_dict)
 _PROMPT_LOGGED_ERR_STAMP = {}  # norm_path -> stamp
 
-_PROMPT_HEADER_ZH = """# === local-speak2text 离线语义整理提示词（用户自定义） ===
-# 说明：
-#   - 本文件位于本地应用数据目录，可直接编辑、交由 AI 调优，或在软件「编辑整理提示词…」窗口中修改与审阅；
-#   - 软件内置一份只读的「出厂默认原版」，改坏后随时可在窗口点「一键还原默认」或删除本文件恢复；
-#   - 保存后无需重启软件，下次听写与「语义模型单测 / 组合评测」自动热加载生效；
-#   - 热词与场景词典（hotwords.txt）会自动追加在下方系统提示词末尾，无需写入本文件；
-#   - [FEW_SHOT_IN] / [FEW_SHOT_OUT] 须独占整行且成对出现（最多 8 组，可全部留空以仅使用系统提示词）。
-# ==========================================================
+_PROMPT_HEADER_ZH = """# === local-speak2text 离线语义整理提示词 ===
+# 文件编码为 UTF-8，可直接编辑、交由 AI 调优，或在软件「编辑整理提示词...」窗口修改与对比。
+# - 软件内置只读默认提示词，改坏后随时可在窗口点「恢复默认」或直接删除本文件还原。
+# - 保存后无需重启软件，下次听写以及语义单测、组合评测会自动加载最新内容。
+# - 热词与场景词典会自动追加到系统提示词末尾，不需要重复写进本文件。
+# - [FEW_SHOT_IN] 与 [FEW_SHOT_OUT] 必须各自独占整行且成对出现，最多 8 组，也可全部留空。
+# ============================================
 """
 
-_PROMPT_HEADER_EN = """# === local-speak2text Offline Semantic Polish Prompt (Custom) ===
-# Notes:
-#   - Stored locally in the app data folder; edit here, let an AI tune it, or use the built-in 'Edit polish prompt...' window;
-#   - An immutable read-only factory default stays bundled inside the app; click 'Restore default' or delete this file anytime;
-#   - Changes hot-reload automatically on the next dictation and in LLM / Combo benchmarks (no restart needed);
-#   - Hotwords (hotwords.txt) are appended automatically after the system prompt — do not duplicate them here;
-#   - [FEW_SHOT_IN] / [FEW_SHOT_OUT] tags must each occupy their own line in matched pairs (up to 8 pairs; omit all for 0-shot).
-# ================================================================
+_PROMPT_HEADER_EN = """# === local-speak2text Offline Semantic Polish Prompt ===
+# UTF-8 plain text; edit directly, let an AI tune it, or use the 'Edit polish prompt...' window.
+# - A read-only default prompt stays bundled in the app; click 'Restore default' or delete this file anytime.
+# - Changes hot-reload automatically on the next dictation and in LLM / Combo benchmarks without restarting.
+# - Hotwords from hotwords.txt are appended automatically after the system prompt; do not duplicate them here.
+# - [FEW_SHOT_IN] and [FEW_SHOT_OUT] tags must each occupy their own line in matched pairs (up to 8 pairs, or omit all).
+# =======================================================
 """
 
 _STRICT_CHAT_PREFIX_RE = re.compile(
@@ -490,7 +490,7 @@ def prompt_file_stamp(path=None):
 
 
 def get_default_prompt_config():
-    """返回不可变内置出厂默认提示词副本（只读基准）。"""
+    """返回不可变内置默认提示词副本（只读基准）。"""
     return {
         "source": "default",
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
@@ -620,7 +620,7 @@ def parse_prompt_file_text(text):
     has_fs_tag = any(ln.strip() in ("[FEW_SHOT_IN]", "[FEW_SHOT_OUT]") for ln in lines)
 
     if not has_sys_tag and not has_fs_tag:
-        # 兼容极简写法：仅写系统提示词纯文本（忽略开头 # 注释行），少样本沿用出厂默认
+        # 兼容极简写法：仅写系统提示词纯文本（忽略开头 # 注释行），少样本沿用默认提示词
         body_lines = []
         started = False
         for ln in lines:
@@ -684,7 +684,7 @@ def invalidate_prompt_config_cache():
 
 
 def load_active_prompt_config(path=None, log=None):
-    """带 `(path, mtime_ns, size)` 内存缓存读取当前生效语义提示词；坏文件严格 Fail-Closed 回退内置出厂默认。"""
+    """带 `(path, mtime_ns, size)` 内存缓存读取当前生效语义提示词；坏文件严格 Fail-Closed 回退默认提示词。"""
     p = Path(path) if path is not None else semantic_prompt_path()
     key = os.path.normcase(os.path.abspath(str(p)))
     stamp = prompt_file_stamp(p)
@@ -781,7 +781,7 @@ def save_custom_prompt(system_prompt, few_shot_turns, path=None, lang="zh"):
 
 
 def ensure_prompt_file(path=None, lang="zh"):
-    """若自定义提示词文件尚不存在，则以当前内置出厂默认生成带注释模板，便于用户或 AI 直接编辑。"""
+    """若自定义提示词文件尚不存在，则以默认提示词生成带注释模板，便于用户或 AI 直接编辑。"""
     p = Path(path) if path is not None else semantic_prompt_path()
     if not p.is_file():
         content = serialize_prompt_file_text(DEFAULT_SYSTEM_PROMPT, DEFAULT_FEW_SHOT_TURNS, lang=lang)
@@ -791,7 +791,7 @@ def ensure_prompt_file(path=None, lang="zh"):
 
 
 def reset_custom_prompt(path=None):
-    """一键还原出厂默认：删除自定义覆写文件并清空内存缓存，回归不可变内置基准。"""
+    """恢复默认提示词：删除自定义覆写文件并清空内存缓存，回归不可变内置基准。"""
     p = Path(path) if path is not None else semantic_prompt_path()
     if p.exists():
         last_err = None

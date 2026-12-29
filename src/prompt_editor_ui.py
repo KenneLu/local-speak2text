@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""离线语义整理提示词编辑与出厂默认审阅窗口（非置顶单实例、双 Tab、热生效、零脚本依赖）。
+"""离线语义整理提示词编辑与默认提示词审阅窗口（非置顶单实例、双 Tab、热生效、零脚本依赖）。
 
 核心交互不变量：
   1. 打开/编辑/保存提示词窗口绝不锁全局听写热键，且保存后保持窗口打开，方便立刻按热键实测效果；
   2. Tab 1「当前编辑」拆分系统提示词与少样本示例，内置严格校验（保护 -c 4096 预算与标签成对）；
-  3. Tab 2「出厂默认原版」始终展示不可修改的只读内置基准，支持拖拽复制、一键「复制出厂默认全文」及差异状态对比；
-  4. 脏状态 `is_dirty()` 按当前文本值与上次加载/保存快照精确对比（撤销回原值即清脏），未保存时关闭或重载必弹确认；
-  5. 语义单测或组合评测运行期间拦截保存/还原/重载，防中途漂移污染评测结果；外部坏文件重载绝不覆盖当前编辑内容；
+  3. Tab 2「默认提示词（只读）」始终展示不可修改的软件内置默认提示词，支持拖拽复制、一键「复制默认提示词」及差异状态对比；
+  4. 脏状态 `is_dirty()` 按当前文本值与上次加载/保存快照精确对比（撤回原值即清脏），未保存时关闭或重载必弹确认；
+  5. 语义单测或组合评测运行期间拦截保存/恢复/重载，防中途漂移污染评测结果；外部坏文件重载绝不覆盖当前编辑内容；
   6. 所有模态确认/报错弹窗均先调用 `ctrl._schedule_poll()` 续约事件泵并显式绑定 `parent=self.win`。
 """
 import os
@@ -57,7 +57,7 @@ def _norm_editor_text(raw):
 
 
 class PromptEditorWindow:
-    """单实例离线语义提示词编辑与出厂默认审阅窗口（由 Controller 持有）。"""
+    """单实例离线语义提示词编辑与默认提示词审阅窗口（由 Controller 持有）。"""
 
     def __init__(self, ctrl, prompt_path=None):
         self.ctrl = ctrl
@@ -594,7 +594,7 @@ class PromptEditorWindow:
     # ---------- 用户动作 ----------
 
     def open_local_file(self):
-        """若本地文件尚不存在则按出厂默认生成带注释模板，并用系统编辑器打开（便于用户或 AI 调优）。"""
+        """若本地文件尚不存在则按默认提示词生成带注释模板，并用系统编辑器打开（便于用户或 AI 调优）。"""
         try:
             p = semantic_mod.ensure_prompt_file(path=self._prompt_path, lang=i18n.current_lang())
             try:
@@ -683,7 +683,7 @@ class PromptEditorWindow:
         return True
 
     def restore_default(self):
-        """一键还原出厂默认：删除本地覆写文件，回归不可变内置基准并立即热同步。"""
+        """恢复默认提示词：删除本地覆写文件，回归不可变内置基准并立即热同步。"""
         if self._is_prompt_bench_busy():
             self._show_info(i18n.t("pe_title"), i18n.t("pe_busy_bench"))
             return False
@@ -705,7 +705,7 @@ class PromptEditorWindow:
         return True
 
     def copy_default(self):
-        """一键复制不可变出厂默认提示词全文到剪贴板（方便发给 AI 作为调优基准）。"""
+        """一键复制不可变默认提示词全文到剪贴板（方便发给 AI 作为调优基准）。"""
         try:
             content = semantic_mod.serialize_prompt_file_text(
                 semantic_mod.DEFAULT_SYSTEM_PROMPT,

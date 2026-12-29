@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
 """结构化热词表解析器、模板生成器与 LLM 场景词典格式化器。
 
-支持 100% 向后兼容旧版「每行一个纯词条」写法，同时扩展 3 种零门槛 TXT 语法：
-  1. 场景/类别分组：      [我的项目（开发工具与文档工作流）]
-  2. 常见误识/读音别名：  reme = 瑞米, 闺蜜, 秘密, 日历, 人力
-  3. 简短用途/场景说明：  reme-helper = Redmi Help, REMAIN HELP | 本机辅助工具项目名
-                         sherpa-onnx | 离线语音识别推理框架
+支持完全兼容旧版「每行一个纯词条」及旧版 `=` / `<=` 写法，并提供 4 种直白 TXT 语法：
+  1. 纯词条：        VS Code
+  2. 场景与说明：    [后端开发] / FastAPI | Python 接口开发框架
+  3. 关联简称组：    Kubernetes ~ K8s | 容器编排平台
+                    PostgreSQL ~ Postgres, PG | 关系型数据库
+  4. 固定纠偏映射：  库伯内蒂斯 => Kubernetes | 容器编排平台（左侧写常见错字，右侧写标准词）
 
 消费分工：
-  - 原生支持热词的 ASR（Qwen3-ASR / Fun-ASR-Nano / Zipformer）仅消费纯净的标准词列表；
-  - 离线语义整理（LLM）消费完整分组场景、常见误识/读音线索与说明（按规范排序确保 KV 缓存字节稳定）。
+  - 有热词的语音模型（Qwen3-ASR / Fun-ASR-Nano / Zipformer）消费全部标准词与关联简称，绝不喂入错字；
+  - 离线语义整理（LLM）消费完整场景分组、关联简称、说明与纠偏规则，并按规范排序确保 KV 缓存字节稳定。
 """
 import os
 from pathlib import Path
@@ -20,54 +21,60 @@ HOTWORD_GUIDE_MARKER = "# === local-speak2text"
 _SECTION_RE = re.compile(r"^\[([^\[\]]+)\]$")
 _ALIAS_SPLIT_RE = re.compile(r"[,，、/;；]+")
 
-_HOTWORDS_TEMPLATE_ZH = """# === local-speak2text 热词与场景词典（UTF-8，# 开头为注释） ===
-# 生效说明：
-#   - 语音识别层（原生热词）：Qwen3-ASR、Fun-ASR-Nano、x-asr-zipformer 在解码阶段直接生效（仅读取标准词）；
-#   - 其余语音模型（SenseVoice、Paraformer、FireRedASR2-AED/CTC、Whisper）无原生热词能力；
-#   - 离线语义整理层（LLM）：全模型通用，自动消费下方的「[场景分组]」「= 常见误识/读音」「| 说明」结合上下文纠偏。
+_HOTWORDS_TEMPLATE_ZH = """# === local-speak2text 热词与场景词典 ===
+# 文件编码为 UTF-8，# 开头为注释行，保存后自动生效。
 #
-# 四种写法示例（按需取消行首 # 或直接追加；纯词条旧写法完全兼容）：
+# 生效方式：
+# - 语音识别层：标有「有热词」的模型（Qwen3-ASR、Fun-ASR-Nano、x-asr-zipformer）在识别时直接使用词典里的标准词与简称。
+# - 语义整理层：开启离线语义整理后，所有语音模型都会结合下方的场景分组、关联简称、说明和纠偏规则做上下文整理。
 #
-# 1) 纯词条（最简单）：
+# 常用写法示例（按需删掉行首 # 即可生效）：
+#
+# 1. 直接写常用词，最省事：
 # VS Code
 # PyInstaller
 #
-# 2) 按场景分组（用 [分组名] 框定主题，LLM 会优先往该场景语境纠偏）：
-# [我的项目（开发工具与文档工作流）]
-# reme = 瑞米, 闺蜜, 秘密, 日历, 人力 | 本地长期记忆工具名（读作瑞米）
-# reme-helper = Redmi Help, REMAIN HELP, 瑞米助手 | 本机工具项目名
+# 2. 用 [场景名] 分组，并可用 | 补充简短说明，帮助模型理解语境：
+# [后端开发]
+# FastAPI | Python 接口开发框架
+# Nginx | 反向代理与 Web 服务器
 #
-# 3) 只写常见误识/读音（用 = 或 <= 分隔，多个误识用逗号隔开）：
-# Kubernetes = 库伯内蒂斯, K8S
+# 3. 用 ~ 把同一事物的全称和简称归为一类，模型会互相联想并保留你口述的写法：
+# Kubernetes ~ K8s | 容器编排平台
+# PostgreSQL ~ Postgres, PG | 关系型数据库
 #
-# 4) 只写用途/领域说明（用 | 分隔）：
-# sherpa-onnx | 离线语音识别推理框架
-# =====================================================================
+# 4. 仅在某个词反复被听错时，用 => 指定固定纠偏，左边写常见错字，右边写标准词：
+# 库伯内蒂斯 => Kubernetes
+# 发斯特API => FastAPI
+# ========================================
 """
 
-_HOTWORDS_TEMPLATE_EN = """# === local-speak2text Hotwords & Context Glossary (UTF-8, # comments) ===
+_HOTWORDS_TEMPLATE_EN = """# === local-speak2text Hotwords & Context Glossary ===
+# UTF-8 plain text; lines starting with # are comments and changes auto-apply after saving.
+#
 # How hotwords apply:
-#   - Speech (ASR native hotwords): Qwen3-ASR, Fun-ASR-Nano, and x-asr-zipformer consume clean standard terms natively;
-#   - Other ASR models (SenseVoice, Paraformer, FireRedASR2-AED/CTC, Whisper) have NO native hotword capability;
-#   - Offline Semantic Polish (LLM): works for ALL ASR models and consumes [Scene Groups], = aliases/misrecognitions, and | notes.
+# - Speech recognition: models marked 'Hotwords' (Qwen3-ASR, Fun-ASR-Nano, x-asr-zipformer) bias standard terms and abbreviations natively.
+# - Offline semantic polish: works with every speech model, using scene groups, related abbreviations, notes, and correction rules.
 #
-# Four supported formats (uncomment or add your own; plain one-term-per-line stays 100% compatible):
+# Supported formats (remove the leading # to enable an example):
 #
-# 1) Plain term:
+# 1. Plain terms, one per line:
 # VS Code
 # PyInstaller
 #
-# 2) Scene / category group header ([Group Name] guides LLM contextual disambiguation):
-# [My Projects (Dev Tools & Workflow)]
-# reme = remi, ray me, raymi | Local long-term memory tool
-# reme-helper = Redmi Help, REMAIN HELP | Companion desktop helper project
+# 2. Group by [Scene Name] and optionally add a brief | note for context:
+# [Backend Engineering]
+# FastAPI | Python async web framework
+# Nginx | Reverse proxy and web server
 #
-# 3) Common misrecognitions / phonetic hints (separate with = or <=, comma-separated aliases):
-# Kubernetes = kuber netties, K8S
+# 3. Link full names and abbreviations with ~ so the model associates them while keeping whichever form you spoke:
+# Kubernetes ~ K8s | Container orchestration platform
+# PostgreSQL ~ Postgres, PG | Relational database
 #
-# 4) Optional description / domain note (separate with |):
-# sherpa-onnx | Offline speech recognition runtime
-# ========================================================================
+# 4. Only when a word is repeatedly misheard, map misrecognitions to the standard term with => (wrong on left, right on right):
+# kuber netties => Kubernetes
+# fast a p i => FastAPI
+# ====================================================
 """
 
 
@@ -75,8 +82,22 @@ def hotwords_template_text(lang="zh"):
     return _HOTWORDS_TEMPLATE_ZH if str(lang or "zh").startswith("zh") else _HOTWORDS_TEMPLATE_EN
 
 
+def _split_clean_list(raw_part, exclude_lower):
+    out = []
+    seen = set(exclude_lower)
+    for tok in _ALIAS_SPLIT_RE.split(raw_part or ""):
+        clean = tok.strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(clean)
+    return out
+
+
 def parse_hotwords_text(text):
-    """解析热词文本为保序去重后的结构化词条列表 `[{"term", "aliases", "note", "section"}, ...]`。"""
+    """解析热词文本为保序去重后的结构化词条列表 `[{"term", "related", "aliases", "note", "section"}, ...]`。"""
     if not text:
         return []
     section = ""
@@ -98,35 +119,48 @@ def parse_hotwords_text(text):
         else:
             left, note = line, ""
 
-        aliases = []
-        if "<=" in left:
+        alias_part = ""
+        rel_part = ""
+        if "=>" in left:
+            # 新标准方向：左侧常见误识 => 右侧标准词（右侧可选继续带 ~ 关联简称）
+            alias_part, right_part = left.split("=>", 1)
+            if "~" in right_part:
+                term_part, rel_part = right_part.split("~", 1)
+            else:
+                term_part = right_part
+        elif "<=" in left:
+            # 兼容历史旧写法：标准词 <= 误识
             term_part, alias_part = left.split("<=", 1)
         elif "=" in left:
+            # 兼容历史旧写法：标准词 = 误识
             term_part, alias_part = left.split("=", 1)
+        elif "~" in left:
+            # 同类关联/简称组：全称 ~ 简称1, 简称2
+            term_part, rel_part = left.split("~", 1)
         else:
-            term_part, alias_part = left, ""
+            term_part = left
 
         term = term_part.strip()
         if not term:
             continue
 
-        if alias_part:
-            seen_a = {term.lower()}
-            for a in _ALIAS_SPLIT_RE.split(alias_part):
-                a_clean = a.strip()
-                if not a_clean:
-                    continue
-                low = a_clean.lower()
-                if low not in seen_a:
-                    seen_a.add(low)
-                    aliases.append(a_clean)
+        related = _split_clean_list(rel_part, {term.lower()})
+        rel_low = {term.lower()} | {r.lower() for r in related}
+        aliases = _split_clean_list(alias_part, rel_low)
 
         existing = by_term.get(term)
         if existing is not None:
-            ex_seen = {existing["term"].lower()} | {x.lower() for x in existing["aliases"]}
+            ex_rel_seen = {existing["term"].lower()} | {x.lower() for x in existing["related"]}
+            for r in related:
+                if r.lower() not in ex_rel_seen:
+                    ex_rel_seen.add(r.lower())
+                    existing["related"].append(r)
+            # 合法关联简称绝不留在误识列表里
+            existing["aliases"] = [a for a in existing["aliases"] if a.lower() not in ex_rel_seen]
+            ex_alias_seen = set(ex_rel_seen) | {x.lower() for x in existing["aliases"]}
             for a in aliases:
-                if a.lower() not in ex_seen:
-                    ex_seen.add(a.lower())
+                if a.lower() not in ex_alias_seen:
+                    ex_alias_seen.add(a.lower())
                     existing["aliases"].append(a)
             if note and not existing["note"]:
                 existing["note"] = note
@@ -136,6 +170,7 @@ def parse_hotwords_text(text):
 
         item = {
             "term": term,
+            "related": related,
             "aliases": aliases,
             "note": note,
             "section": section,
@@ -162,11 +197,23 @@ def normalize_hotword_entries(hotwords):
             return
         sec = str(ent.get("section") or "").strip()
         note = str(ent.get("note") or "").strip()
+
+        rel_in = ent.get("related") or ()
+        if isinstance(rel_in, str):
+            rel_in = _ALIAS_SPLIT_RE.split(rel_in)
+        related = []
+        seen_r = {term.lower()}
+        for r in rel_in:
+            rc = str(r).strip()
+            if rc and rc.lower() not in seen_r:
+                seen_r.add(rc.lower())
+                related.append(rc)
+
         aliases_in = ent.get("aliases") or ()
         if isinstance(aliases_in, str):
             aliases_in = _ALIAS_SPLIT_RE.split(aliases_in)
         aliases = []
-        seen_a = {term.lower()}
+        seen_a = set(seen_r)
         for a in aliases_in:
             ac = str(a).strip()
             if ac and ac.lower() not in seen_a:
@@ -175,17 +222,29 @@ def normalize_hotword_entries(hotwords):
 
         ex = by_term.get(term)
         if ex is not None:
-            ex_seen = {ex["term"].lower()} | {x.lower() for x in ex["aliases"]}
+            ex_rel_seen = {ex["term"].lower()} | {x.lower() for x in ex["related"]}
+            for r in related:
+                if r.lower() not in ex_rel_seen:
+                    ex_rel_seen.add(r.lower())
+                    ex["related"].append(r)
+            ex["aliases"] = [a for a in ex["aliases"] if a.lower() not in ex_rel_seen]
+            ex_alias_seen = set(ex_rel_seen) | {x.lower() for x in ex["aliases"]}
             for a in aliases:
-                if a.lower() not in ex_seen:
-                    ex_seen.add(a.lower())
+                if a.lower() not in ex_alias_seen:
+                    ex_alias_seen.add(a.lower())
                     ex["aliases"].append(a)
             if note and not ex["note"]:
                 ex["note"] = note
             if sec and not ex["section"]:
                 ex["section"] = sec
             return
-        item = {"term": term, "aliases": aliases, "note": note, "section": sec}
+        item = {
+            "term": term,
+            "related": related,
+            "aliases": aliases,
+            "note": note,
+            "section": sec,
+        }
         by_term[term] = item
         merged.append(item)
 
@@ -207,8 +266,16 @@ def normalize_hotword_entries(hotwords):
 
 
 def extract_hotword_terms(hotwords):
-    """提取纯净去重保序的标准词列表（供原生热词 ASR 引擎消费，剥离别名、分组与说明）。"""
-    return [e["term"] for e in normalize_hotword_entries(hotwords)]
+    """提取纯净去重保序的标准词与关联简称列表，供有热词能力的语音模型消费（绝不含左侧错字）。"""
+    out = []
+    seen = set()
+    for e in normalize_hotword_entries(hotwords):
+        for candidate in [e["term"]] + list(e.get("related") or ()):
+            low = candidate.lower()
+            if low not in seen:
+                seen.add(low)
+                out.append(candidate)
+    return out
 
 
 def load_hotword_entries_from_file(path):
@@ -223,7 +290,7 @@ def load_hotword_entries_from_file(path):
 
 
 def load_hotwords_from_file(path):
-    return [e["term"] for e in load_hotword_entries_from_file(path)]
+    return extract_hotword_terms(load_hotword_entries_from_file(path))
 
 
 def ensure_hotwords_file(path, lang="zh", ensure_guide=False):
@@ -260,17 +327,17 @@ def ensure_hotwords_file(path, lang="zh", ensure_guide=False):
 def format_hotwords_for_llm(hotwords):
     """将热词列表/结构化词典格式化为字节级稳定的静态系统提示词后缀（保障 KV 缓存命中）。
 
-    - 纯词条列表：输出紧凑单行（与历史契约兼容，排序去重）；
-    - 含 `[场景分组]` / `= 误识` / `| 说明`：输出分组清晰的场景词典，引导 LLM 结合主题与读音纠偏。
+    - 纯词条列表：输出紧凑单行，引导结合语境与读音主动联想纠偏；
+    - 含场景分组 / 关联简称 / 纠偏映射 / 说明：输出清晰分组词典，兼顾无误识词联想、简称保真与固定纠偏。
     """
     entries = normalize_hotword_entries(hotwords)
     if not entries:
         return ""
 
-    has_rich = any(e["section"] or e["aliases"] or e["note"] for e in entries)
+    has_rich = any(e["section"] or e["related"] or e["aliases"] or e["note"] for e in entries)
     if not has_rich:
         terms = sorted({e["term"] for e in entries})
-        return "\n参考热词（优先结合整段语境与读音相近线索纠偏；与语境无关的词勿强行加入）：" + ", ".join(terms)
+        return "\n参考热词（语境相符时按读音相近线索主动纠偏为下方规范拼写；无关语境勿强行加入）：" + ", ".join(terms)
 
     grouped = {}
     for e in entries:
@@ -283,7 +350,7 @@ def format_hotwords_for_llm(hotwords):
         ordered_secs.append("")
 
     lines = [
-        "\n参考热词与场景词典（仅当整句/整段属于对应场景或技术/项目语境时，严格按箭头右侧标准拼写与大小写替换左侧误识词；日常无关语境如买菜、逛街、亲友闲聊绝不替换）："
+        "\n参考热词与场景词典（仅当整段话题属于对应场景时生效；含「→」严格按右侧标准拼写与大小写替换左侧误识，含「关联简称」按口述保留对应全称或简称，无「→」词条在对应场景下按读音相近主动联想纠偏；日常无关语境如买菜、逛街、亲友闲聊绝不替换）："
     ]
     for sec in ordered_secs:
         sec_title = sec if sec else "通用"
@@ -292,13 +359,17 @@ def format_hotwords_for_llm(hotwords):
         for e in sec_items:
             if e["aliases"]:
                 sorted_aliases = sorted(e["aliases"], key=lambda a: (a.lower(), a))
-                alias_str = " / ".join(sorted_aliases)
-                if e["note"]:
-                    lines.append("- %s → %s（%s）" % (alias_str, e["term"], e["note"]))
-                else:
-                    lines.append("- %s → %s" % (alias_str, e["term"]))
-            elif e["note"]:
-                lines.append("- %s（%s）" % (e["term"], e["note"]))
+                core = "%s → %s" % (" / ".join(sorted_aliases), e["term"])
             else:
-                lines.append("- %s" % e["term"])
+                core = e["term"]
+            extras = []
+            if e["related"]:
+                sorted_rel = sorted(e["related"], key=lambda r: (r.lower(), r))
+                extras.append("关联简称：%s" % ", ".join(sorted_rel))
+            if e["note"]:
+                extras.append(e["note"])
+            if extras:
+                lines.append("- %s | %s" % (core, " | ".join(extras)))
+            else:
+                lines.append("- %s" % core)
     return "\n".join(lines)

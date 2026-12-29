@@ -68,45 +68,67 @@ def _mk_asr_dir(root, name, mtype="sense_voice"):
     return str(d)
 
 
-# ---------- 1. 结构化热词解析、双层消费与旧文件无损前置指南 ----------
+# ---------- 1. 结构化热词解析（=> 固定纠偏 / ~ 关联简称 / 兼容旧 = 与 <=）、双层消费与无损前置指南 ----------
 raw_txt_a = """
 # comment
 VS Code
 
-[我的项目（开发工具）]
-reme = 瑞米, 闺蜜，秘密 | 本地长期记忆工具
-reme-helper <= Redmi Help / REMAIN HELP | 桌面辅助项目
-reme = 日历, 闺蜜
+[后端开发]
+FastAPI | Python 接口开发框架
+Kubernetes ~ K8s | 容器编排平台
+库伯内蒂斯, 酷伯内蒂斯 => Kubernetes
+PostgreSQL ~ Postgres, PG | 关系型数据库
+发斯特API => FastAPI
+VeloFlow = 伟洛流, 微流 | 自动化工作流引擎
+velo-cli <= Vivo CLI / Video CLI | 配套命令行工具
 """
 raw_txt_b = """
-[我的项目（开发工具）]
-reme-helper = REMAIN HELP, Redmi Help | 桌面辅助项目
-reme = 秘密, 日历, 瑞米, 闺蜜 | 本地长期记忆工具
+[后端开发]
+酷伯内蒂斯, 库伯内蒂斯 => Kubernetes ~ K8s | 容器编排平台
+PostgreSQL ~ PG, Postgres | 关系型数据库
+发斯特API => FastAPI | Python 接口开发框架
+velo-cli = Video CLI, Vivo CLI | 配套命令行工具
+VeloFlow = 微流, 伟洛流 | 自动化工作流引擎
 [通用]
 VS Code
 """
 entries_a = HW.parse_hotwords_text(raw_txt_a)
 terms_a = HW.extract_hotword_terms(entries_a)
-check("1a structured parser extracts clean ASR terms & merges duplicate term aliases/notes",
-      terms_a == ["VS Code", "reme", "reme-helper"]
-      and entries_a[1]["section"] == "我的项目（开发工具）"
-      and entries_a[1]["aliases"] == ["瑞米", "闺蜜", "秘密", "日历"]
-      and entries_a[1]["note"] == "本地长期记忆工具"
-      and entries_a[2]["aliases"] == ["Redmi Help", "REMAIN HELP"],
-      repr(entries_a))
+by_t = {e["term"]: e for e in entries_a}
+check("1a structured parser handles =>, ~ related abbrevs, legacy =/<=, merges dupes & excludes left misrecognitions from ASR",
+      terms_a == ["VS Code", "FastAPI", "Kubernetes", "K8s", "PostgreSQL", "Postgres", "PG", "VeloFlow", "velo-cli"]
+      and "库伯内蒂斯" not in terms_a and "发斯特API" not in terms_a
+      and by_t["Kubernetes"]["section"] == "后端开发"
+      and by_t["Kubernetes"]["related"] == ["K8s"]
+      and by_t["Kubernetes"]["aliases"] == ["库伯内蒂斯", "酷伯内蒂斯"]
+      and by_t["Kubernetes"]["note"] == "容器编排平台"
+      and by_t["PostgreSQL"]["related"] == ["Postgres", "PG"]
+      and by_t["FastAPI"]["aliases"] == ["发斯特API"]
+      and by_t["VeloFlow"]["aliases"] == ["伟洛流", "微流"]
+      and by_t["velo-cli"]["aliases"] == ["Vivo CLI", "Video CLI"],
+      repr((terms_a, by_t.get("Kubernetes"))))
 
 fmt_a = HW.format_hotwords_for_llm(entries_a)
 fmt_b = HW.format_hotwords_for_llm(HW.parse_hotwords_text(raw_txt_b))
-check("1b LLM structured glossary is byte-deterministic regardless of term/alias order (KV cache safe)",
+check("1b LLM structured glossary is byte-deterministic regardless of term/related/alias order (KV cache safe)",
       fmt_a == fmt_b
-      and "【我的项目（开发工具）】" in fmt_a
-      and "→ reme（本地长期记忆工具）" in fmt_a
-      and "Redmi Help" in fmt_a and "→ reme-helper" in fmt_a,
-      repr((fmt_a == fmt_b, fmt_a[:160])))
+      and "【后端开发】" in fmt_a
+      and "库伯内蒂斯 / 酷伯内蒂斯 → Kubernetes | 关联简称：K8s | 容器编排平台" in fmt_a
+      and "PostgreSQL | 关联简称：PG, Postgres | 关系型数据库" in fmt_a
+      and "发斯特API → FastAPI | Python 接口开发框架" in fmt_a,
+      repr((fmt_a == fmt_b, fmt_a[:260])))
+
+# 确认中英文模板均不含个人私域项目名且展示新标准 => 与 ~ 语法
+tpl_zh = HW.hotwords_template_text("zh")
+tpl_en = HW.hotwords_template_text("en")
+check("1b-2 hotwords templates contain zero personal project names and teach => and ~ cleanly",
+      ("reme" not in tpl_zh.lower()) and ("reme" not in tpl_en.lower())
+      and ("=>" in tpl_zh) and ("~" in tpl_zh)
+      and ("=>" in tpl_en) and ("~" in tpl_en))
 
 # 无示例头的既有旧 hotwords.txt：ensure_guide=True 必须无损前置示例头且保留原词条
 legacy_hw = Path(_TMP) / "legacy_hotwords.txt"
-legacy_hw.write_text("VS Code\nreme\nreme-helper\n", encoding="utf-8")
+legacy_hw.write_text("VS Code\nFastAPI\nKubernetes ~ K8s\n", encoding="utf-8")
 HW.ensure_hotwords_file(legacy_hw, lang="zh", ensure_guide=True)
 after_1 = legacy_hw.read_text(encoding="utf-8")
 HW.ensure_hotwords_file(legacy_hw, lang="zh", ensure_guide=True)
@@ -114,7 +136,7 @@ after_2 = legacy_hw.read_text(encoding="utf-8")
 check("1c ensure_guide=True prepends commented syntax guide idempotently without losing user terms",
       HW.HOTWORD_GUIDE_MARKER in after_1
       and after_1 == after_2
-      and HW.load_hotwords_from_file(legacy_hw) == ["VS Code", "reme", "reme-helper"],
+      and HW.load_hotwords_from_file(legacy_hw) == ["VS Code", "FastAPI", "Kubernetes", "K8s"],
       repr(HW.load_hotwords_from_file(legacy_hw)))
 
 
@@ -248,7 +270,7 @@ P.iter_model_dirs = lambda _d: [
 ]
 P.invalidate_models_cache()
 try:
-    # 4a 托盘子菜单展示「原生热词 / 无热词」（zh & en）
+    # 4a 托盘子菜单展示「有热词 / 无热词」（zh & en）
     tray_s = object.__new__(M.Tray)
     tray_s.controller = ctrl
     tray_s.status_text = "ready"
@@ -256,8 +278,8 @@ try:
     i18n.init("en")
     sub_en = [str(it.text) for it in M.Tray._build_model_submenu(tray_s).items if not getattr(it, "separator", False)]
     i18n.init("zh")
-    check("4a tray ASR submenu clearly marks native hotwords vs no-hotwords in both ZH and EN",
-          any("qwen3-asr-0.6B [Qwen3-ASR] · 原生热词" in x for x in sub_zh)
+    check("4a tray ASR submenu clearly marks hotwords vs no-hotwords in both ZH and EN",
+          any("qwen3-asr-0.6B [Qwen3-ASR] · 有热词" in x for x in sub_zh)
           and any("fireredasr2-aed-int8 [FireRedASR2-AED] · 无热词" in x for x in sub_zh)
           and any("qwen3-asr-0.6B [Qwen3-ASR] · Hotwords" in x for x in sub_en)
           and any("fireredasr2-aed-int8 [FireRedASR2-AED] · No HW" in x for x in sub_en),
