@@ -1762,6 +1762,7 @@ def decode_voice_clips_cached(
             a_err = str(exc)
             load_s = round(time.perf_counter() - t_load, 1)
         finally:
+            custom_eng = None
             eng = None
             gc.collect()
 
@@ -2198,18 +2199,42 @@ def run_benchmark(
         })
         progress("load", name)
 
+        # 内置标准实战集强制禁热词（hotwords=[]）考模型纯裸识别能力，杜绝原生热词引擎的榜单偏置；
+        # 仅对未命中缓存的个人真声样本按用户真实 hotwords.txt 还原日常听写配置。
+        user_hotwords = load_hotwords()
+        need_builtin_eng = any(not c.get("is_custom") for c in clips_to_run)
+        need_custom_decode = any(c.get("is_custom") and c["id"] not in cached_vclips for c in clips_to_run)
+        need_separate_custom_eng = (
+            need_builtin_eng
+            and need_custom_decode
+            and bool(user_hotwords)
+            and model_supports_native_hotwords(mtype)
+        )
+
         eng = None
+        custom_eng = None
         t0 = time.perf_counter()
         try:
-            eng = AsrEngine(model_dir=d)
-            load_s = time.perf_counter() - t0
+            if need_builtin_eng:
+                eng = AsrEngine(model_dir=d, hotwords=[])
+                load_s = time.perf_counter() - t0
+                if need_separate_custom_eng:
+                    custom_eng = AsrEngine(model_dir=d, hotwords=user_hotwords)
+                else:
+                    custom_eng = eng
+            else:
+                custom_eng = AsrEngine(model_dir=d, hotwords=user_hotwords)
+                eng = custom_eng
+                load_s = time.perf_counter() - t0
             if _cancelled():
                 return {"cancelled": True, "results": results}
 
             progress("decode", name)
             # 用最短片段预热 ONNX 会话（截取 ≤2s 避免 60s 长真声预热过慢）
             warm_arr = clips_to_run[0]["samples"]
-            eng.recognize(warm_arr[: min(len(warm_arr), SAMPLE_RATE * 2)])
+            (eng if need_builtin_eng else custom_eng).recognize(
+                warm_arr[: min(len(warm_arr), SAMPLE_RATE * 2)]
+            )
             if _cancelled():
                 return {"cancelled": True, "results": results}
 
@@ -2269,7 +2294,7 @@ def run_benchmark(
                     tc0 = time.perf_counter()
                     if clip.get("is_custom"):
                         hyp = transcribe_clip_realistic(
-                            eng, clip["samples"], use_vad=True, cancel_event=cancel_event
+                            custom_eng, clip["samples"], use_vad=True, cancel_event=cancel_event
                         )
                     else:
                         hyp = eng.recognize(clip["samples"])
@@ -2437,6 +2462,7 @@ def run_benchmark(
                 "cases": [],
             })
         finally:
+            custom_eng = None
             eng = None
             gc.collect()
         completed_weight += cur_model_est

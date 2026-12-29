@@ -24,6 +24,7 @@ jobs:
     runs-on: windows-latest
     env:
       PYTHONUTF8: "1"
+      DIY_TOOL_NO_DIALOG: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,41 +94,34 @@ jobs:
             exit 1
           }
 
-      - name: Package zip (OTA layout + PE version gates)
+      - name: Package zip (single-source OTA layout + PE version + SHA-256 gate)
         shell: pwsh
         run: |
           $pkg = "${{ steps.version.outputs.package }}"
           $version = "${{ steps.version.outputs.version }}"
           $appId = "${{ steps.version.outputs.app_id }}"
-          $dir = "release/$pkg"
-          if (-not (Test-Path "$dir/local-speak2text.exe")) { throw "build produced no exe in $dir" }
-          # Flat layout has no inner folder at all - so no version folder either.
-          $zip = "release/$pkg-windows-x64.zip"
-          Compress-Archive -Path "$dir/*" -DestinationPath $zip
-          # OTA layout gate: exe at zip root, and no version-looking top-level FOLDER.
-          # Only folders are checked: the stable exe name itself may contain digits
-          # (local-speak2text.exe) - the rule is about version numbers in paths.
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
-          try {
-            $folders = @($archive.Entries | Where-Object { $_.FullName -like '*/*' } |
-              ForEach-Object { ($_.FullName -split '/')[0] } | Sort-Object -Unique)
-            $bad = @($folders | Where-Object { $_ -match '\d' })
-            if ($bad.Count -gt 0) { throw "OTA layout gate: version-looking top-level folders: [$($bad -join ', ')]" }
-            if (-not ($archive.Entries | Where-Object { $_.FullName -eq "local-speak2text.exe" })) {
-              throw "OTA layout gate: local-speak2text.exe missing from zip root"
-            }
-          } finally {
-            $archive.Dispose()
-          }
-          $fv = (Get-Item "$dir/local-speak2text.exe").VersionInfo.FileVersion
-          if (-not $fv -or -not $fv.StartsWith($version)) {
-            throw "PE version gate: FileVersion='$fv', expected '$version' (embed via --version-file)"
-          }
-          Get-FileHash $zip -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash)  $pkg-windows-x64.zip" } |
-            Set-Content "release/$pkg-windows-x64.zip.sha256"
+          python src/template/build_release/package_release.py `
+            --tool-dir . `
+            --source-dir "release/$pkg" `
+            --output-zip "release/$pkg-windows-x64.zip" `
+            --app-id "$appId" `
+            --version "$version" `
+            --layout flat `
+            --forbid-glob "*.gguf" `
+            --forbid-glob "llama-server.exe"
           Get-ChildItem release | Format-Table Name, Length
+
+      - name: Tier-1 local loopback OTA rehearsal against packaged zip
+        shell: pwsh
+        run: |
+          $pkg = "${{ steps.version.outputs.package }}"
+          $version = "${{ steps.version.outputs.version }}"
+          python src/template/ota_test/run_local_ota_rehearsal.py `
+            --tool-dir . `
+            --zip "release/$pkg-windows-x64.zip" `
+            --version "$version" `
+            --smoke-arg=--smoke `
+            --smoke-config "release/$pkg/config.json"
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

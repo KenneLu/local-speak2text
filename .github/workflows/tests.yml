@@ -14,6 +14,7 @@ jobs:
     # would encode it as cp1252 and die on the first non-ASCII print.
     env:
       PYTHONUTF8: "1"
+      DIY_TOOL_NO_DIALOG: "1"
     steps:
       - uses: actions/checkout@v4
         with:

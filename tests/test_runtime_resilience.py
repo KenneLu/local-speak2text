@@ -707,6 +707,125 @@ try:
 finally:
     M.tray_icons.set_state = _orig_set_state
 
+
+# ---------- 11. Wave 2 新增回归：检查更新忙态延后弹窗、迁移主日志摘要、内置单测禁热词 ----------
+check("update_check_dialog is registered in _MODAL_EVENTS",
+      "update_check_dialog" in M._MODAL_EVENTS)
+
+_modal_seen = []
+_orig_show_modal = _ctrl._show_modal_box
+try:
+    _ctrl._show_modal_box = lambda fn, t, m: _modal_seen.append((fn, t, m))
+    # 听写忙态时必须延后 300ms 而不抢焦点弹窗
+    _ctrl.overlay.root.after_calls.clear()
+    _ctrl.active = True
+    _ctrl._show_update_check_dialog("T", "M", "error")
+    check("update_check_dialog defers 300ms while dictation busy",
+          _modal_seen == [] and len(_ctrl.overlay.root.after_calls) == 1
+          and _ctrl.overlay.root.after_calls[0][0] == 300,
+          f"modal={_modal_seen!r} after={_ctrl.overlay.root.after_calls!r}")
+    # 空闲态立弹 warning / info
+    _ctrl.active = False
+    _ctrl._show_update_check_dialog("ErrTitle", "ErrBody", "error")
+    _ctrl._show_update_check_dialog("OkTitle", "OkBody", "newer")
+    check("update_check_dialog routes error->showwarning and newer->showinfo when idle",
+          len(_modal_seen) == 2
+          and _modal_seen[0] == (M.messagebox.showwarning, "ErrTitle", "ErrBody")
+          and _modal_seen[1] == (M.messagebox.showinfo, "OkTitle", "OkBody"),
+          repr(_modal_seen))
+finally:
+    _ctrl._show_modal_box = _orig_show_modal
+    _ctrl.active = False
+
+# 迁移主日志摘要（start + done）
+_mig_logs = []
+_orig_log = M.log
+_orig_exec_mig = M.model_migrator.execute_migration
+try:
+    M.log = lambda *parts: _mig_logs.append(" ".join(str(p) for p in parts))
+    M.model_migrator.execute_migration = lambda plan, **_kw: {
+        "ok": True,
+        "cancelled": False,
+        "committed": True,
+        "error_code": "",
+        "error": "",
+        "migrated": [{"kind": "asr", "src": "a", "dst": "b", "files": 3, "bytes": 1234}],
+        "cleanup_warnings": [],
+        "elapsed_s": 0.42,
+    }
+    _ctrl._run_migration_worker(
+        {"items": [{"kind": "asr", "src": "a", "dst": "b"}], "total_files": 3, "total_bytes": 1234}
+    )
+    if _ctrl._migrator_thread is not None:
+        _ctrl._migrator_thread.join(timeout=5.0)
+    # 排空 ui_q 里的 migration_done 防干扰
+    while True:
+        try:
+            _ctrl.ui_q.get_nowait()
+        except queue.Empty:
+            break
+    check("migration worker emits structured start & done summary logs",
+          any("model migration start:" in x and "files=3" in x and "bytes=1234" in x for x in _mig_logs)
+          and any("model migration done:" in x and "status=ok" in x and "committed=True" in x for x in _mig_logs),
+          repr(_mig_logs))
+finally:
+    M.log = _orig_log
+    M.model_migrator.execute_migration = _orig_exec_mig
+
+# 内置语音标准单测必须强制 hotwords=[]（即使 hotwords.txt 非空且模型支持原生热词）
+_hw_test_dir = Path(_TMP) / "hw_bench_models"
+(_hw_test_dir / "zipformer-demo").mkdir(parents=True, exist_ok=True)
+(_hw_test_dir / "zipformer-demo" / "encoder-epoch-99-avg-1.int8.onnx").write_bytes(b"0")
+(_hw_test_dir / "zipformer-demo" / "decoder-epoch-99-avg-1.int8.onnx").write_bytes(b"0")
+(_hw_test_dir / "zipformer-demo" / "joiner-epoch-99-avg-1.int8.onnx").write_bytes(b"0")
+(_hw_test_dir / "zipformer-demo" / "tokens.txt").write_text("a 0\n", encoding="utf-8")
+_hw_file = P.hotwords_path()
+_hw_file.parent.mkdir(parents=True, exist_ok=True)
+_hw_file.write_text("SecretBenchCheatWord\n", encoding="utf-8")
+
+_hw_eng_calls = []
+_orig_iter = P.iter_model_dirs
+_orig_bench_mod_ensure = None
+_orig_engine_cls2 = P.AsrEngine
+try:
+    import bench_suite as _bs_mod  # noqa: E402
+    _orig_bench_mod_ensure = _bs_mod.ensure_bench_suite
+    _dummy_wav = Path(_TMP) / "hw_dummy.wav"
+    import wave as _wave  # noqa: E402
+    with _wave.open(str(_dummy_wav), "wb") as _wf:
+        _wf.setnchannels(1)
+        _wf.setsampwidth(2)
+        _wf.setframerate(16000)
+        _wf.writeframes(b"\x00\x00" * 16000)
+
+    _bs_mod.ensure_bench_suite = lambda **_kw: {
+        "suite_version": "2.1.0",
+        "cases": [{
+            "id": "c1", "category": "field", "is_field": True, "is_long": False,
+            "label_zh": "测试", "label_en": "Test", "ref_text": "你好", "wav_path": str(_dummy_wav),
+        }],
+    }
+    P.iter_model_dirs = lambda _d: [("zipformer-demo", str(_hw_test_dir / "zipformer-demo"), "zipformer")]
+
+    class _SpyHwEngine:
+        def __init__(self, model_dir=None, hotwords=None, **_kw):
+            _hw_eng_calls.append(list(hotwords) if hotwords is not None else None)
+            self.model_type = "zipformer"
+
+        def recognize(self, _samples):
+            return "你好"
+
+    P.AsrEngine = _SpyHwEngine
+    _r_bi = P.run_benchmark(str(_hw_test_dir), use_suite=True, mode="builtin_only")
+    check("builtin_only ASR benchmark enforces hotwords=[] even with active hotwords.txt",
+          _r_bi.get("results") and _hw_eng_calls == [[]],
+          f"calls={_hw_eng_calls!r}")
+finally:
+    P.AsrEngine = _orig_engine_cls2
+    P.iter_model_dirs = _orig_iter
+    if _orig_bench_mod_ensure is not None:
+        _bs_mod.ensure_bench_suite = _orig_bench_mod_ensure
+
 _ctrl.stop_worker()
 _c5.stop_worker()
 

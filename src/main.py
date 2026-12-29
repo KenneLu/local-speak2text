@@ -863,19 +863,28 @@ class Tray:
         self.refresh()
 
     def _check_update(self, icon, item):
-        """统一消息模式（模板 update_ui 1.1.0）：先提示，1 秒后真查，再发结果消息。"""
+        """统一检查更新流程（模板 update_ui 1.3.0）：防重入、去双气泡、错误与勿扰必达提示、写主日志。"""
+        cur_lang = i18n.current_lang()
+
         def check():
             repo = update_repo()
             if not repo:
                 return {"newer": False, "latest": "",
                         "error": i18n.t("update_no_repo")}
-            return check_update(VERSION, force=True, repo=repo)
+            return check_update(VERSION, force=True, repo=repo, lang=cur_lang, log=log)
 
         update_ui.run_check_flow(
             check,
             lambda message: self.controller.ui_q.put(("update_message", message)),
-            VERSION, lang=i18n.current_lang(),
-            on_result=lambda _result: self.controller.ui_q.put(("update_checked",)))
+            VERSION,
+            lang=cur_lang,
+            app_name=APP_NAME,
+            on_dialog=lambda title, msg, kind: self.controller.ui_q.put(
+                ("update_check_dialog", title, msg, kind)
+            ),
+            on_result=lambda _result: self.controller.ui_q.put(("update_checked",)),
+            log=log,
+        )
     def _apply_update(self, icon, item):
         if not getattr(sys, "frozen", False):
             return
@@ -1218,7 +1227,9 @@ _HOLD_ARMING = "ARMING"
 _HOLD_RECORDING = "RECORDING"
 _HOLD_RELEASE_GRACE = "RELEASE_GRACE"
 _HOLD_FINISHING = "FINISHING"
-_MODAL_EVENTS = frozenset({"quit_confirm", "choose_model", "choose_llm_model", "update_dialog"})
+_MODAL_EVENTS = frozenset({
+    "quit_confirm", "choose_model", "choose_llm_model", "update_dialog", "update_check_dialog"
+})
 
 
 class Controller:
@@ -2714,6 +2725,8 @@ class Controller:
             self._run_update_dialog(ev[1])
         elif kind == "update_message":
             self.notify(ev[1])
+        elif kind == "update_check_dialog":
+            self._show_update_check_dialog(ev[1], ev[2], ev[3])
         elif kind == "update_checked":
             if self.tray is not None and hasattr(self.tray, "refresh"):
                 self.tray.refresh()
@@ -2740,6 +2753,23 @@ class Controller:
         elif kind == "exit":
             self.exit_requested = True
             self.overlay.root.quit()
+
+    def _show_update_check_dialog(self, title, message, kind, _retries=0):
+        """在唯一 Tk 主线程展示检查更新结果/限频兜底窗；听写或收尾忙态时延后 300ms 防抢焦点。"""
+        if getattr(self, "exit_requested", False):
+            return
+        if self._is_dictation_busy():
+            if _retries < 100 and getattr(self, "overlay", None) is not None:
+                try:
+                    self.overlay.root.after(
+                        300,
+                        lambda: self._show_update_check_dialog(title, message, kind, _retries + 1),
+                    )
+                except Exception:
+                    pass
+            return
+        box_fn = messagebox.showwarning if kind == "error" else messagebox.showinfo
+        self._show_modal_box(box_fn, title, message)
 
     def _run_update_dialog(self, latest):
         """统一更新弹窗（模板 update_ui）：进度 → 已完成 → 立即更新/稍后更新。"""
@@ -3980,6 +4010,19 @@ class Controller:
             _reload_asr()
 
         def _worker():
+            plan_items = list((plan or {}).get("items") or ())
+            plan_summary = ", ".join(
+                f"{it.get('kind', '?')}:{it.get('src', '')}->{it.get('dst', '')}"
+                for it in plan_items
+            )
+            log(
+                "model migration start:",
+                f"items={len(plan_items)}",
+                f"files={int((plan or {}).get('total_files', 0) or 0)}",
+                f"bytes={int((plan or {}).get('total_bytes', 0) or 0)}",
+                f"delete_source={bool(delete_source)}",
+                plan_summary,
+            )
             try:
                 result = model_migrator.execute_migration(
                     plan,
@@ -4004,6 +4047,21 @@ class Controller:
                     "cleanup_warnings": [],
                     "elapsed_s": 0.0,
                 }
+            mig_list = list(result.get("migrated") or ())
+            mig_files = sum(int(m.get("files", 0) or 0) for m in mig_list)
+            mig_bytes = sum(int(m.get("bytes", 0) or 0) for m in mig_list)
+            status_str = "ok" if result.get("ok") else ("cancelled" if result.get("cancelled") else (result.get("error_code") or "failed"))
+            log(
+                "model migration done:",
+                f"status={status_str}",
+                f"committed={bool(result.get('committed'))}",
+                f"items={len(mig_list)}",
+                f"files={mig_files}",
+                f"bytes={mig_bytes}",
+                f"elapsed={float(result.get('elapsed_s', 0.0) or 0.0):.2f}s",
+                f"cleanup_warnings={len(result.get('cleanup_warnings') or ())}",
+                (f"error={result.get('error')}" if result.get("error") else ""),
+            )
             self.ui_q.put((
                 "migration_done",
                 result,
@@ -4373,6 +4431,7 @@ class Controller:
         asr_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh")
         num_threads = int(getattr(pipeline, "NUM_THREADS_CFG", 8))
         hw_sig = bench_cache.hotwords_fingerprint(pipeline.load_hotwords())
+        builtin_hw_sig = bench_cache.hotwords_fingerprint([])
         vad_sig = bench_cache.vad_settings_fingerprint(pipeline.current_vad_settings())
         try:
             if mode in ("all", "builtin_only") and result.get("suite_version"):
@@ -4391,7 +4450,7 @@ class Controller:
                         suite_version=result.get("suite_version", ""),
                         asr_language=asr_lang,
                         num_threads=num_threads,
-                        hotwords_sig=hw_sig,
+                        hotwords_sig=builtin_hw_sig,
                         cache_path=cache_path,
                     )
             if mode in ("all", "custom_only") and int(result.get("custom_count", 0)) > 0:
@@ -4440,7 +4499,7 @@ class Controller:
         models_dir = self._active_models_dir()
         asr_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh")
         num_threads = int(getattr(pipeline, "NUM_THREADS_CFG", 8))
-        hw_sig = bench_cache.hotwords_fingerprint(pipeline.load_hotwords())
+        builtin_hw_sig = bench_cache.hotwords_fingerprint([])
         cur_ui_lang = i18n.current_lang()
         # 在测速启动瞬间快照真声库指纹，杜绝测速完成时读到新内容而毒化缓存
         snap_v_sig = ""
@@ -4468,7 +4527,7 @@ class Controller:
                             suite_version=mver,
                             asr_language=asr_lang,
                             num_threads=num_threads,
-                            hotwords_sig=hw_sig,
+                            hotwords_sig=builtin_hw_sig,
                             cache_path=cache_path,
                         )
                     except Exception:

@@ -181,6 +181,7 @@ rem whole test section (scripts/build.bat:22); do the same here so this class of
 rem accident cannot recur. Cleared right after GATE 2f.
 rem ---------------------------------------------------------------------------
 set "LOCAL_SPEAK2TEXT_DATA_DIR=%CD%\build\test-data"
+set "DIY_TOOL_NO_DIALOG=1"
 
 rem ---------------------------------------------------------------------------
 rem Test suite: run all tests\test_*.py under an isolated data root, wrapped

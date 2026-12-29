@@ -2056,6 +2056,7 @@ class BenchCenterWindow:
         asr_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh")
         num_threads = int(getattr(pipeline, "NUM_THREADS_CFG", 8))
         hw_sig = bench_cache.hotwords_fingerprint(pipeline.load_hotwords())
+        builtin_hw_sig = bench_cache.hotwords_fingerprint([])
         vad_sig = bench_cache.vad_settings_fingerprint(pipeline.current_vad_settings())
         both_cases = bench_cache.load_voice_library(
             custom_dir=self._custom_dir, lang=i18n.current_lang(), cache_path=self._cache_path
@@ -2080,10 +2081,11 @@ class BenchCenterWindow:
 
             lang_key = asr_lang if mtype in ("sense_voice", "whisper") else "*"
             hw_key = hw_sig if mtype in ("qwen3_asr", "funasr_nano", "zipformer") else "*"
+            builtin_hw_key = builtin_hw_sig if mtype in ("qwen3_asr", "funasr_nano", "zipformer") else "*"
             if b_ent:
                 if b_ent.get("asr_language") != lang_key:
                     stale_reasons.append("lang")
-                elif b_ent.get("hotwords_sig", "*") != hw_key:
+                elif b_ent.get("hotwords_sig", "*") != builtin_hw_key:
                     stale_reasons.append("hotwords")
                 elif manifest_ver and b_ent.get("suite_version") != manifest_ver:
                     stale_reasons.append("suite")
@@ -2095,6 +2097,8 @@ class BenchCenterWindow:
                     stale_reasons.append("voice")
                 elif c_ent.get("asr_language") != lang_key or c_ent.get("vad_sig") != vad_sig:
                     stale_reasons.append("voice")
+                elif c_ent.get("hotwords_sig", "*") != hw_key:
+                    stale_reasons.append("hotwords")
                 latest_updated = max(latest_updated, str(c_ent.get("updated_at") or ""))
 
             base = dict(b_row or c_row)
