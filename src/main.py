@@ -2148,8 +2148,8 @@ class Controller:
                 pass
 
     def _show_modal_box(self, box_fn, title, message):
-        """安全弹出同步 messagebox：防重入堆叠、显式传 parent、并在阻塞前续约 poll 事件泵。"""
-        if getattr(self, "_modal_msg_open", False):
+        """安全弹出同步 messagebox：防重入堆叠、显式传 parent、退出守卫并在阻塞前续约 poll 事件泵。"""
+        if getattr(self, "exit_requested", False) or getattr(self, "_modal_msg_open", False):
             return
         self._modal_msg_open = True
         try:
@@ -2159,6 +2159,8 @@ class Controller:
                 box_fn(title, message, parent=self.overlay.root)
             except TypeError:
                 box_fn(title, message)
+            except tk.TclError:
+                pass
         finally:
             self._modal_msg_open = False
 
@@ -2755,18 +2757,25 @@ class Controller:
             self.overlay.root.quit()
 
     def _show_update_check_dialog(self, title, message, kind, _retries=0):
-        """在唯一 Tk 主线程展示检查更新结果/限频兜底窗；听写或收尾忙态时延后 300ms 防抢焦点。"""
+        """在唯一 Tk 主线程展示检查更新结果/限频兜底窗；听写或收尾忙态时单句柄去重延后 300ms 防抢焦点。"""
         if getattr(self, "exit_requested", False):
             return
+        prev_after = getattr(self, "_update_check_dialog_after", None)
+        if prev_after is not None and getattr(self, "overlay", None) is not None:
+            try:
+                self.overlay.root.after_cancel(prev_after)
+            except Exception:
+                pass
+            self._update_check_dialog_after = None
         if self._is_dictation_busy():
             if _retries < 100 and getattr(self, "overlay", None) is not None:
                 try:
-                    self.overlay.root.after(
+                    self._update_check_dialog_after = self.overlay.root.after(
                         300,
                         lambda: self._show_update_check_dialog(title, message, kind, _retries + 1),
                     )
                 except Exception:
-                    pass
+                    self._update_check_dialog_after = None
             return
         box_fn = messagebox.showwarning if kind == "error" else messagebox.showinfo
         self._show_modal_box(box_fn, title, message)
@@ -4010,19 +4019,28 @@ class Controller:
             _reload_asr()
 
         def _worker():
-            plan_items = list((plan or {}).get("items") or ())
+            plan_dict = plan if isinstance(plan, dict) else {}
+            plan_items = [it for it in (plan_dict.get("items") or ()) if isinstance(it, dict)]
+            plan_files = sum(int(it.get("file_count") or 0) for it in plan_items)
+            if not plan_files:
+                plan_files = int(plan_dict.get("total_files", 0) or 0)
+            plan_bytes = int(plan_dict.get("total_bytes", 0) or 0) or sum(
+                int(it.get("total_bytes") or 0) for it in plan_items
+            )
             plan_summary = ", ".join(
                 f"{it.get('kind', '?')}:{it.get('src', '')}->{it.get('dst', '')}"
                 for it in plan_items
             )
-            log(
+            start_parts = [
                 "model migration start:",
                 f"items={len(plan_items)}",
-                f"files={int((plan or {}).get('total_files', 0) or 0)}",
-                f"bytes={int((plan or {}).get('total_bytes', 0) or 0)}",
+                f"files={plan_files}",
+                f"bytes={plan_bytes}",
                 f"delete_source={bool(delete_source)}",
-                plan_summary,
-            )
+            ]
+            if plan_summary:
+                start_parts.append(plan_summary)
+            log(*start_parts)
             try:
                 result = model_migrator.execute_migration(
                     plan,
@@ -4047,21 +4065,28 @@ class Controller:
                     "cleanup_warnings": [],
                     "elapsed_s": 0.0,
                 }
-            mig_list = list(result.get("migrated") or ())
+            res_dict = result if isinstance(result, dict) else {}
+            mig_list = [m for m in (res_dict.get("migrated") or ()) if isinstance(m, dict)]
             mig_files = sum(int(m.get("files", 0) or 0) for m in mig_list)
             mig_bytes = sum(int(m.get("bytes", 0) or 0) for m in mig_list)
-            status_str = "ok" if result.get("ok") else ("cancelled" if result.get("cancelled") else (result.get("error_code") or "failed"))
-            log(
+            status_str = (
+                "ok"
+                if res_dict.get("ok")
+                else ("cancelled" if res_dict.get("cancelled") else (res_dict.get("error_code") or "failed"))
+            )
+            done_parts = [
                 "model migration done:",
                 f"status={status_str}",
-                f"committed={bool(result.get('committed'))}",
+                f"committed={bool(res_dict.get('committed'))}",
                 f"items={len(mig_list)}",
                 f"files={mig_files}",
                 f"bytes={mig_bytes}",
-                f"elapsed={float(result.get('elapsed_s', 0.0) or 0.0):.2f}s",
-                f"cleanup_warnings={len(result.get('cleanup_warnings') or ())}",
-                (f"error={result.get('error')}" if result.get("error") else ""),
-            )
+                f"elapsed={float(res_dict.get('elapsed_s', 0.0) or 0.0):.2f}s",
+                f"cleanup_warnings={len(res_dict.get('cleanup_warnings') or ())}",
+            ]
+            if res_dict.get("error"):
+                done_parts.append(f"error={res_dict.get('error')}")
+            log(*done_parts)
             self.ui_q.put((
                 "migration_done",
                 result,

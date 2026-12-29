@@ -109,6 +109,7 @@ jobs:
             --layout flat `
             --forbid-glob "*.gguf" `
             --forbid-glob "llama-server.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem release | Format-Table Name, Length
 
       - name: Tier-1 local loopback OTA rehearsal against packaged zip
@@ -121,7 +122,10 @@ jobs:
             --zip "release/$pkg-windows-x64.zip" `
             --version "$version" `
             --smoke-arg=--smoke `
-            --smoke-config "release/$pkg/config.json"
+            --smoke-config "release/$pkg/config.json" `
+            --smoke-env "LOCAL_SPEAK2TEXT_ASR_MODELS_DIR=$PWD/asr-modules"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -142,3 +146,4 @@ jobs:
           $notes = "Windows package: unpack and run ``local-speak2text.exe``. See README.md for usage."
           gh release create $tag "release/$pkg-windows-x64.zip" "release/$pkg-windows-x64.zip.sha256" `
             --title "$pkg" --notes $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

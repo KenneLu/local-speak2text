@@ -109,10 +109,10 @@ if defined REMOTE_TAG (
 rem Unified local preflight + remote CI green gate (flat goto avoids cmd paren-block expansion)
 if defined SKIP_PREFLIGHT goto :skip_preflight
 if not exist "src\template\build_release\preflight.py" goto :missing_preflight
-set "PF_EXTRA=--check-remote-ci --layout %RELEASE_LAYOUT% --forbid-glob *.gguf --forbid-glob llama-server.exe --smoke-config release\local-speak2text-%VERSION%\config.json"
-if defined SKIP_CI_CHECK set "PF_EXTRA=--check-remote-ci --skip-ci-check --layout %RELEASE_LAYOUT% --forbid-glob *.gguf --forbid-glob llama-server.exe --smoke-config release\local-speak2text-%VERSION%\config.json"
+set "PF_EXTRA=--check-remote-ci --layout %RELEASE_LAYOUT%"
+if defined SKIP_CI_CHECK set "PF_EXTRA=--check-remote-ci --skip-ci-check --layout %RELEASE_LAYOUT%"
 echo [GATE] Running preflight.py %PF_EXTRA% ...
-"%PY%" src\template\build_release\preflight.py --tool-dir . %PF_EXTRA%
+"%PY%" src\template\build_release\preflight.py --tool-dir . %PF_EXTRA% --forbid-glob "*.gguf" --forbid-glob "llama-server.exe" --smoke-config "%CD%\release\local-speak2text-%VERSION%\config.json" --smoke-env "LOCAL_SPEAK2TEXT_ASR_MODELS_DIR=%CD%\asr-modules"
 if errorlevel 1 (
   echo [ERROR] Preflight gate failed. Fix issues before tagging.
   exit /b 1

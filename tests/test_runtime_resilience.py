@@ -41,10 +41,16 @@ def check(name, ok, detail=""):
 class _StubRoot:
     def __init__(self):
         self.after_calls = []
+        self.cancelled_ids = []
         self.quit_calls = 0
 
     def after(self, delay, fn, *args):
+        tid = f"t{len(self.after_calls) + 1}"
         self.after_calls.append((delay, fn, args))
+        return tid
+
+    def after_cancel(self, tid):
+        self.cancelled_ids.append(tid)
 
     def quit(self):
         self.quit_calls += 1
@@ -716,14 +722,17 @@ _modal_seen = []
 _orig_show_modal = _ctrl._show_modal_box
 try:
     _ctrl._show_modal_box = lambda fn, t, m: _modal_seen.append((fn, t, m))
-    # 听写忙态时必须延后 300ms 而不抢焦点弹窗
+    # 听写忙态时必须延后 300ms 且重复触发须取消前一次句柄防堆叠
     _ctrl.overlay.root.after_calls.clear()
+    _ctrl.overlay.root.cancelled_ids.clear()
     _ctrl.active = True
-    _ctrl._show_update_check_dialog("T", "M", "error")
-    check("update_check_dialog defers 300ms while dictation busy",
-          _modal_seen == [] and len(_ctrl.overlay.root.after_calls) == 1
-          and _ctrl.overlay.root.after_calls[0][0] == 300,
-          f"modal={_modal_seen!r} after={_ctrl.overlay.root.after_calls!r}")
+    _ctrl._show_update_check_dialog("T1", "M1", "error")
+    _ctrl._show_update_check_dialog("T2", "M2", "error")
+    check("update_check_dialog defers 300ms while dictation busy and cancels previous retry handle",
+          _modal_seen == [] and len(_ctrl.overlay.root.after_calls) == 2
+          and _ctrl.overlay.root.after_calls[0][0] == 300
+          and _ctrl.overlay.root.cancelled_ids == ["t1"],
+          f"modal={_modal_seen!r} after={_ctrl.overlay.root.after_calls!r} cancelled={_ctrl.overlay.root.cancelled_ids!r}")
     # 空闲态立弹 warning / info
     _ctrl.active = False
     _ctrl._show_update_check_dialog("ErrTitle", "ErrBody", "error")
@@ -737,7 +746,7 @@ finally:
     _ctrl._show_modal_box = _orig_show_modal
     _ctrl.active = False
 
-# 迁移主日志摘要（start + done）
+# 迁移主日志摘要（start + done；使用不含顶层 total_files 的真实 plan 结构验证 file_count 汇总）
 _mig_logs = []
 _orig_log = M.log
 _orig_exec_mig = M.model_migrator.execute_migration
@@ -754,7 +763,7 @@ try:
         "elapsed_s": 0.42,
     }
     _ctrl._run_migration_worker(
-        {"items": [{"kind": "asr", "src": "a", "dst": "b"}], "total_files": 3, "total_bytes": 1234}
+        {"items": [{"kind": "asr", "src": "a", "dst": "b", "file_count": 3, "total_bytes": 1234}], "total_bytes": 1234}
     )
     if _ctrl._migrator_thread is not None:
         _ctrl._migrator_thread.join(timeout=5.0)
@@ -764,15 +773,33 @@ try:
             _ctrl.ui_q.get_nowait()
         except queue.Empty:
             break
-    check("migration worker emits structured start & done summary logs",
+    check("migration worker emits structured start & done summary logs from real items.file_count",
           any("model migration start:" in x and "files=3" in x and "bytes=1234" in x for x in _mig_logs)
-          and any("model migration done:" in x and "status=ok" in x and "committed=True" in x for x in _mig_logs),
+          and any("model migration done:" in x and "status=ok" in x and "committed=True" in x and not x.endswith(" ") for x in _mig_logs),
           repr(_mig_logs))
 finally:
     M.log = _orig_log
     M.model_migrator.execute_migration = _orig_exec_mig
 
-# 内置语音标准单测必须强制 hotwords=[]（即使 hotwords.txt 非空且模型支持原生热词）
+# LOCAL_SPEAK2TEXT_ASR_MODELS_DIR 只读隔离环境变量覆盖
+_env_asr_override = Path(_TMP) / "env_asr_root"
+(_env_asr_override / "sensevoice-small-int8").mkdir(parents=True, exist_ok=True)
+_orig_env_asr = os.environ.get("LOCAL_SPEAK2TEXT_ASR_MODELS_DIR")
+try:
+    os.environ["LOCAL_SPEAK2TEXT_ASR_MODELS_DIR"] = str(_env_asr_override)
+    P.load_config()
+    check("LOCAL_SPEAK2TEXT_ASR_MODELS_DIR overrides ASR_MODELS_DIR in load_config",
+          os.path.normcase(P.ASR_MODELS_DIR) == os.path.normcase(str(_env_asr_override))
+          and os.path.normcase(P.MODEL_DIR) == os.path.normcase(str(_env_asr_override / "sensevoice-small-int8")),
+          f"ASR_MODELS_DIR={P.ASR_MODELS_DIR!r} MODEL_DIR={P.MODEL_DIR!r}")
+finally:
+    if _orig_env_asr is None:
+        os.environ.pop("LOCAL_SPEAK2TEXT_ASR_MODELS_DIR", None)
+    else:
+        os.environ["LOCAL_SPEAK2TEXT_ASR_MODELS_DIR"] = _orig_env_asr
+    P.load_config()
+
+# 内置语音标准单测必须强制 hotwords=[]，且 mode=all 串行切引擎不双驻留并预热双引擎
 _hw_test_dir = Path(_TMP) / "hw_bench_models"
 (_hw_test_dir / "zipformer-demo").mkdir(parents=True, exist_ok=True)
 (_hw_test_dir / "zipformer-demo" / "encoder-epoch-99-avg-1.int8.onnx").write_bytes(b"0")
@@ -784,7 +811,11 @@ _hw_file.parent.mkdir(parents=True, exist_ok=True)
 _hw_file.write_text("SecretBenchCheatWord\n", encoding="utf-8")
 
 _hw_eng_calls = []
+_live_engines = [0]
+_max_live_engines = [0]
+_recog_counts = []
 _orig_iter = P.iter_model_dirs
+_orig_transcribe = P.transcribe_clip_realistic
 _orig_bench_mod_ensure = None
 _orig_engine_cls2 = P.AsrEngine
 try:
@@ -809,20 +840,50 @@ try:
 
     class _SpyHwEngine:
         def __init__(self, model_dir=None, hotwords=None, **_kw):
+            self._idx = len(_hw_eng_calls)
             _hw_eng_calls.append(list(hotwords) if hotwords is not None else None)
+            _recog_counts.append(0)
+            _live_engines[0] += 1
+            _max_live_engines[0] = max(_max_live_engines[0], _live_engines[0])
             self.model_type = "zipformer"
 
+        def __del__(self):
+            _live_engines[0] = max(0, _live_engines[0] - 1)
+
         def recognize(self, _samples):
+            _recog_counts[self._idx] += 1
             return "你好"
 
     P.AsrEngine = _SpyHwEngine
+    P.transcribe_clip_realistic = lambda eng, samples, **_kw: eng.recognize(samples)
     _r_bi = P.run_benchmark(str(_hw_test_dir), use_suite=True, mode="builtin_only")
     check("builtin_only ASR benchmark enforces hotwords=[] even with active hotwords.txt",
           _r_bi.get("results") and _hw_eng_calls == [[]],
           f"calls={_hw_eng_calls!r}")
+
+    _hw_eng_calls.clear()
+    _recog_counts.clear()
+    _max_live_engines[0] = 0
+    import numpy as _np  # noqa: E402
+    _custom_list = [{
+        "id": "u1", "label_zh": "真声1", "label_en": "Voice 1",
+        "ref_text": "你好", "wav_path": str(_dummy_wav),
+        "is_long": False, "dur": 1.0, "samples": _np.zeros(16000, dtype=_np.float32),
+    }]
+    _r_all = P.run_benchmark(
+        str(_hw_test_dir), use_suite=True, mode="all",
+        custom_cases=_custom_list, use_voice_cache=False,
+    )
+    check("mode=all runs builtin with hotwords=[] then frees before loading+warming custom hotwords engine",
+          _r_all.get("results")
+          and _hw_eng_calls == [[], ["SecretBenchCheatWord"]]
+          and _max_live_engines[0] == 1
+          and _recog_counts == [2, 2],
+          f"calls={_hw_eng_calls!r} max_live={_max_live_engines[0]} recog={_recog_counts!r}")
 finally:
     P.AsrEngine = _orig_engine_cls2
     P.iter_model_dirs = _orig_iter
+    P.transcribe_clip_realistic = _orig_transcribe
     if _orig_bench_mod_ensure is not None:
         _bs_mod.ensure_bench_suite = _orig_bench_mod_ensure
 

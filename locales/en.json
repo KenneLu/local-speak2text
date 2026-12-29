@@ -72,7 +72,7 @@
   "bc_tag_custom_plain": "My Voice",
   "bc_tag_field_plain": "Field",
   "bc_tip_asr_all": "Ignores all cached results and re-runs both the built-in suite and your personal voice clips from scratch.",
-  "bc_tip_asr_builtin": "Runs the built-in 8-case field-stress suite (quiet noise, vocal fry, CN/EN pauses, long speech), reusing valid cache.",
+  "bc_tip_asr_builtin": "Runs the built-in 8-case field-stress suite (quiet noise, vocal fry, CN/EN pauses, long speech) without hotwords for fair raw-model comparison; editing hotwords only affects My Voice and Combo tests.",
   "bc_tip_asr_custom": "Tests only your recorded 'Read verbatim' personal clips for a fast personal ranking (reuses cached decodes).",
   "bc_tip_force_redecode": "By default, previously decoded personal voice clips are reused instantly. Check this only if you want to re-run ASR from scratch.",
   "bc_tip_include_plain": "Also include plain ASR baselines (semantic polish off) so you can compare accuracy and latency against ASR + LLM combos.",

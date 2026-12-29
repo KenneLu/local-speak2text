@@ -475,6 +475,7 @@ def plan_migration(
         "error_detail": "",
         "error_extra": {},
         "target_root": _norm_abs(raw_target),
+        "total_files": sum(int(it.get("file_count") or 0) for it in planned),
         "total_bytes": total_all,
         "required_bytes": required_all,
         "free_bytes": int(min_free or 0),

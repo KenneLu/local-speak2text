@@ -511,6 +511,9 @@ def load_config(log=None):
         cfg, "max_segment_seconds", vad_mod.DEFAULT_MAX_SEGMENT_SECONDS, 5.0, 60.0, warn
     )
     ASR_MODELS_DIR = _cfg_str(cfg, "asr_models_dir", "", warn)
+    _env_asr_models_dir = os.environ.get("LOCAL_SPEAK2TEXT_ASR_MODELS_DIR", "").strip()
+    if _env_asr_models_dir:
+        ASR_MODELS_DIR = _env_asr_models_dir
     LLM_MODELS_DIR = _cfg_str(cfg, "llm_models_dir", "", warn)
     ASR_LANGUAGE = _cfg_choice(cfg, "asr_language", "zh", VALID_ASR_LANGUAGES, warn)
     PUNCT_MODEL_DIR = _cfg_str(cfg, "punct_model_dir", "", warn)
@@ -1762,7 +1765,6 @@ def decode_voice_clips_cached(
             a_err = str(exc)
             load_s = round(time.perf_counter() - t_load, 1)
         finally:
-            custom_eng = None
             eng = None
             gc.collect()
 
@@ -2201,6 +2203,8 @@ def run_benchmark(
 
         # 内置标准实战集强制禁热词（hotwords=[]）考模型纯裸识别能力，杜绝原生热词引擎的榜单偏置；
         # 仅对未命中缓存的个人真声样本按用户真实 hotwords.txt 还原日常听写配置。
+        # 利用 case_clips = builtin_clips + custom_clips 的天然顺序串行切换引擎，绝不双驻留翻倍内存，
+        # 且切到 custom_eng 时独立预热，避免冷启动 JIT 算进首条真声耗时。
         user_hotwords = load_hotwords()
         need_builtin_eng = any(not c.get("is_custom") for c in clips_to_run)
         need_custom_decode = any(c.get("is_custom") and c["id"] not in cached_vclips for c in clips_to_run)
@@ -2218,9 +2222,7 @@ def run_benchmark(
             if need_builtin_eng:
                 eng = AsrEngine(model_dir=d, hotwords=[])
                 load_s = time.perf_counter() - t0
-                if need_separate_custom_eng:
-                    custom_eng = AsrEngine(model_dir=d, hotwords=user_hotwords)
-                else:
+                if not need_separate_custom_eng:
                     custom_eng = eng
             else:
                 custom_eng = AsrEngine(model_dir=d, hotwords=user_hotwords)
@@ -2230,7 +2232,7 @@ def run_benchmark(
                 return {"cancelled": True, "results": results}
 
             progress("decode", name)
-            # 用最短片段预热 ONNX 会话（截取 ≤2s 避免 60s 长真声预热过慢）
+            # 用最短片段预热当前首个 ONNX 会话（截取 ≤2s 避免 60s 长真声预热过慢）
             warm_arr = clips_to_run[0]["samples"]
             (eng if need_builtin_eng else custom_eng).recognize(
                 warm_arr[: min(len(warm_arr), SAMPLE_RATE * 2)]
@@ -2291,6 +2293,19 @@ def run_benchmark(
                     hyp = vrec.get("raw_asr", "")
                     dt = float(vrec.get("asr_s") or 0.0)
                 else:
+                    if clip.get("is_custom") and custom_eng is None:
+                        # 串行释放内置无热词引擎后再加载并预热用户热词引擎，避免双驻留内存翻倍与冷启动失真
+                        eng = None
+                        gc.collect()
+                        if _cancelled():
+                            return {"cancelled": True, "results": results}
+                        custom_eng = AsrEngine(model_dir=d, hotwords=user_hotwords)
+                        if _cancelled():
+                            return {"cancelled": True, "results": results}
+                        w_custom = clip["samples"]
+                        custom_eng.recognize(w_custom[: min(len(w_custom), SAMPLE_RATE * 2)])
+                        if _cancelled():
+                            return {"cancelled": True, "results": results}
                     tc0 = time.perf_counter()
                     if clip.get("is_custom"):
                         hyp = transcribe_clip_realistic(
@@ -2433,7 +2448,7 @@ def run_benchmark(
                         asr_language=str(ASR_LANGUAGE or "zh"),
                         num_threads=int(NUM_THREADS_CFG or NUM_THREADS),
                         vad_sig=_bc.vad_settings_fingerprint(current_vad_settings()),
-                        hotwords_sig=_bc.hotwords_fingerprint(load_hotwords()),
+                        hotwords_sig=_bc.hotwords_fingerprint(user_hotwords),
                         cache_path=cache_path,
                         extra_fp_fn=_punct_extra_fp,
                     )
