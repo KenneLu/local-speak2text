@@ -55,9 +55,45 @@ def resolve_manifest_path():
     return candidates[-1]
 
 
+def resolve_hotword_manifest_path():
+    """定位内置 `resources/bench/hotword_manifest.json`（兼容冻结 _MEIPASS 与源码开发态）。"""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "resources" / "bench" / "hotword_manifest.json")
+    candidates.append(Path(APP_DIR) / "_internal" / "resources" / "bench" / "hotword_manifest.json")
+    candidates.append(Path(APP_DIR) / "resources" / "bench" / "hotword_manifest.json")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return candidates[-1]
+
+
 def default_suite_dir():
     """默认评测素材缓存目录（落于 USER_DATA_DIR 下，随隔离环境变量自动重定向）。"""
     return Path(USER_DATA_DIR) / "bench-suite"
+
+
+def default_hotword_suite_dir():
+    """默认模拟热词专项评测素材缓存目录（与常规实战集物理隔离）。"""
+    return Path(USER_DATA_DIR) / "bench-suite-hotwords"
+
+
+def load_hotword_manifest(manifest_path=None):
+    path = Path(manifest_path) if manifest_path is not None else resolve_hotword_manifest_path()
+    return load_manifest(path)
+
+
+def ensure_hotword_suite(suite_dir=None, manifest_path=None, synthesizer=None, cancel_event=None):
+    """按版本差异同步离线模拟热词专项评测音频集（4 条跨行业 16 词，零外网、自动复用）。"""
+    sdir = Path(suite_dir) if suite_dir is not None else default_hotword_suite_dir()
+    mpath = Path(manifest_path) if manifest_path is not None else resolve_hotword_manifest_path()
+    return ensure_bench_suite(
+        suite_dir=sdir,
+        manifest_path=mpath,
+        synthesizer=synthesizer,
+        cancel_event=cancel_event,
+    )
 
 
 def default_custom_bench_dir():
@@ -226,6 +262,8 @@ def _case_spec_hash(case):
             "profile": case.get("profile") or {"kind": "clean"},
             "speak_text": case["speak_text"],
             "ref_text": case["ref_text"],
+            "hotwords": case.get("hotwords") or None,
+            "targets": case.get("targets") or None,
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -886,6 +924,52 @@ def levenshtein_distance(seq_a, seq_b):
             cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
         prev = cur
     return prev[lb]
+
+
+def score_hotword_hits(targets, hypothesis):
+    """评估单条识别文本中目标热词的命中率（大小写/全半角/空格与连字符容错，英文词严守字母边界）。"""
+    clean_targets = [str(t).strip() for t in (targets or ()) if str(t).strip()]
+    if not clean_targets:
+        return {"hits": 0, "total": 0, "recall_pct": 0.0, "matched": [], "missed": []}
+    hyp_norm = unicodedata.normalize("NFKC", hypothesis or "").lower()
+    hyp_compact = re.sub(r"[\s\-_]+", "", hyp_norm)
+
+    matched = []
+    missed = []
+    for tgt in clean_targets:
+        t_norm = unicodedata.normalize("NFKC", tgt).lower().strip()
+        t_compact = re.sub(r"[\s\-_]+", "", t_norm)
+        is_ascii_word = bool(re.fullmatch(r"[a-z0-9]+", t_compact))
+        hit = False
+        if is_ascii_word:
+            # 允许连字符或空格变体（如 sherpa onnx / sherpa-onnx / Fast API），但避免短词误命中其他英文词子串
+            pat_exact = r"(?<![a-z0-9])" + re.escape(t_norm) + r"(?![a-z0-9])"
+            if re.search(pat_exact, hyp_norm):
+                hit = True
+            else:
+                # 将多段词（如 FastAPI / sherpa-onnx）拆为允许空格/连字符连接的匹配
+                parts = [p for p in re.split(r"[\s\-_]+", t_norm) if p]
+                pat_flex = r"(?<![a-z0-9])" + r"[\s\-_]*".join(re.escape(p) for p in parts) + r"(?![a-z0-9])"
+                if re.search(pat_flex, hyp_norm):
+                    hit = True
+                elif len(t_compact) >= 5 and t_compact in hyp_compact:
+                    hit = True
+        else:
+            if t_compact and t_compact in hyp_compact:
+                hit = True
+        if hit:
+            matched.append(tgt)
+        else:
+            missed.append(tgt)
+    total = len(clean_targets)
+    hits = len(matched)
+    return {
+        "hits": hits,
+        "total": total,
+        "recall_pct": round(hits * 100.0 / total, 1),
+        "matched": matched,
+        "missed": missed,
+    }
 
 
 def score_transcript(reference, hypothesis):

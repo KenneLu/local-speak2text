@@ -174,23 +174,19 @@ class _HoverTooltip:
         if _HoverTooltip._active_tip is self:
             _HoverTooltip.hide_all()
 
-    def show_now(self):
-        self._after_id = None
-        if _HoverTooltip._pending_tip is self:
-            _HoverTooltip._pending_tip = None
+    @classmethod
+    def show_text_near_pointer(cls, widget, text, owner=None):
+        text = (text or "").strip()
+        if not text:
+            return None
         try:
-            if not self.widget.winfo_exists() or not self.widget.winfo_ismapped():
-                return None
-            text = self._text_or_fn() if callable(self._text_or_fn) else self._text_or_fn
-            text = (text or "").strip()
-            if not text:
+            if not widget.winfo_exists() or not widget.winfo_ismapped():
                 return None
         except Exception:
             return None
-
-        _HoverTooltip.hide_all()
+        cls.hide_all()
         try:
-            parent = self.widget.winfo_toplevel()
+            parent = widget.winfo_toplevel()
             pop = tk.Toplevel(parent)
             pop.wm_overrideredirect(True)
             pop.wm_attributes("-topmost", True)
@@ -201,7 +197,7 @@ class _HoverTooltip:
                 bg="#FFFBEB",
                 fg="#1F2937",
                 justify="left",
-                wraplength=320,
+                wraplength=340,
                 padx=8,
                 pady=5,
                 bd=1,
@@ -211,10 +207,10 @@ class _HoverTooltip:
             pop.update_idletasks()
             tw = pop.winfo_reqwidth()
             th = pop.winfo_reqheight()
-            px = self.widget.winfo_pointerx()
-            py = self.widget.winfo_pointery()
+            px = widget.winfo_pointerx()
+            py = widget.winfo_pointery()
             wl, wt, wr, wb = _monitor_work_rect_for_point(
-                px, py, self.widget.winfo_screenwidth(), self.widget.winfo_screenheight()
+                px, py, widget.winfo_screenwidth(), widget.winfo_screenheight()
             )
             x = px + 14
             y = py + 18
@@ -225,12 +221,102 @@ class _HoverTooltip:
             x = max(wl + 4, x)
             y = max(wt + 4, y)
             pop.wm_geometry(f"+{x}+{y}")
-            _HoverTooltip._active_tip = self
-            _HoverTooltip._active_popup = pop
+            cls._active_tip = owner
+            cls._active_popup = pop
             return pop
         except Exception:
-            _HoverTooltip.hide_all()
+            cls.hide_all()
             return None
+
+    def show_now(self):
+        self._after_id = None
+        if _HoverTooltip._pending_tip is self:
+            _HoverTooltip._pending_tip = None
+        try:
+            if not self.widget.winfo_exists() or not self.widget.winfo_ismapped():
+                return None
+            text = self._text_or_fn() if callable(self._text_or_fn) else self._text_or_fn
+        except Exception:
+            return None
+        return _HoverTooltip.show_text_near_pointer(self.widget, text, owner=self)
+
+
+class _TreeHoverTooltip:
+    """ttk.Treeview 行/列单元格与表头悬浮提示（共用 _HoverTooltip 单例防越界弹窗）。"""
+
+    def __init__(self, tree, text_fn, delay_ms=320):
+        self.tree = tree
+        self._text_fn = text_fn
+        self._delay_ms = max(0, int(delay_ms))
+        self._after_id = None
+        self._last_cell = None
+        tree.bind("<Motion>", self._on_motion, add="+")
+        tree.bind("<Leave>", self._on_leave, add="+")
+        tree.bind("<ButtonPress>", self._on_leave, add="+")
+        tree.bind("<FocusOut>", self._on_leave, add="+")
+        tree.bind("<Unmap>", self._on_leave, add="+")
+        tree.bind("<Destroy>", self._on_leave, add="+")
+
+    @classmethod
+    def attach(cls, tree, text_fn, delay_ms=320):
+        tip = cls(tree, text_fn, delay_ms=delay_ms)
+        tree._tree_hover_tooltip = tip
+        return tip
+
+    def _cancel_timer(self):
+        aid = self._after_id
+        self._after_id = None
+        if _HoverTooltip._pending_tip is self:
+            _HoverTooltip._pending_tip = None
+        if aid is not None:
+            try:
+                self.tree.after_cancel(aid)
+            except Exception:
+                pass
+
+    def _on_leave(self, _ev=None):
+        self._last_cell = None
+        self._cancel_timer()
+        if _HoverTooltip._active_tip is self:
+            _HoverTooltip.hide_all()
+
+    def _on_motion(self, ev):
+        try:
+            if not self.tree.winfo_exists() or not self.tree.winfo_ismapped():
+                return
+            region = self.tree.identify_region(ev.x, ev.y)
+            row_id = self.tree.identify_row(ev.y) if region in ("cell", "tree") else ""
+            col_id = self.tree.identify_column(ev.x)
+        except Exception:
+            return
+        cell = (region, row_id, col_id)
+        if cell == self._last_cell:
+            return
+        self._last_cell = cell
+        self._cancel_timer()
+        if _HoverTooltip._active_tip is self:
+            _HoverTooltip.hide_all()
+        try:
+            txt = (self._text_fn(region, row_id, col_id) or "").strip()
+        except Exception:
+            txt = ""
+        if not txt:
+            return
+        if _HoverTooltip._pending_tip is not None and _HoverTooltip._pending_tip is not self:
+            _HoverTooltip._pending_tip._cancel_timer()
+        try:
+            _HoverTooltip._pending_tip = self
+            self._after_id = self.tree.after(self._delay_ms, lambda t=txt: self._show(t))
+        except Exception:
+            if _HoverTooltip._pending_tip is self:
+                _HoverTooltip._pending_tip = None
+            self._after_id = None
+
+    def _show(self, text):
+        self._after_id = None
+        if _HoverTooltip._pending_tip is self:
+            _HoverTooltip._pending_tip = None
+        _HoverTooltip.show_text_near_pointer(self.tree, text, owner=self)
 
 
 class BenchCenterWindow:
@@ -253,6 +339,7 @@ class BenchCenterWindow:
 
         # Tab 2 组合勾选与数据
         self._combo_asr_vars = {}  # name -> (BooleanVar, (name, path, mtype))
+        self._combo_asr_cbs = {}   # name -> tk.Checkbutton
         self._combo_llm_vars = {}  # stem -> (BooleanVar, (stem, path, mb))
         self._combo_llm_cbs = {}   # stem -> tk.Checkbutton
         self._combo_include_plain = tk.BooleanVar(value=True)
@@ -413,6 +500,7 @@ class BenchCenterWindow:
                 "run_btn": self._c_run_btn,
                 "apply_btn": self._c_apply_btn,
                 "asr_vars": self._combo_asr_vars,
+                "asr_cbs": self._combo_asr_cbs,
                 "llm_vars": self._combo_llm_vars,
                 "llm_cbs": self._combo_llm_cbs,
                 "include_plain_var": self._combo_include_plain,
@@ -431,6 +519,7 @@ class BenchCenterWindow:
                 "stale_var": self._a_stale_var,
                 "custom_btn": self._a_custom_btn,
                 "builtin_btn": self._a_builtin_btn,
+                "hw_btn": self._a_hw_btn,
                 "all_btn": self._a_all_btn,
                 "switch_btn": self._a_switch_btn,
                 "row_map": self._asr_row_map,
@@ -595,7 +684,7 @@ class BenchCenterWindow:
 
         btn_state = "disabled" if running else "normal"
         for b in (
-            self._a_custom_btn, self._a_builtin_btn, self._a_all_btn,
+            self._a_custom_btn, self._a_builtin_btn, self._a_hw_btn, self._a_all_btn,
             self._l_missing_btn, self._l_all_btn, self._c_run_btn,
             self._c_force_redecode_cb, self._c_include_plain_cb,
             self._v_add_btn, self._v_clear_btn, self._v_save_btn,
@@ -1653,12 +1742,14 @@ class BenchCenterWindow:
         for w in self._c_llm_checks_frame.winfo_children():
             w.destroy()
         self._combo_asr_vars.clear()
+        self._combo_asr_cbs.clear()
         self._combo_llm_vars.clear()
         self._combo_llm_cbs.clear()
 
         models = pipeline.list_models_cached(self.ctrl._active_models_dir())
         cache = bench_cache.load_bench_cache(self._cache_path)
         builtin_sec = cache.get("asr_builtin") or {}
+        hw_sec = cache.get("asr_hotword") or {}
 
         def _asr_rank_key(item):
             name = item[0]
@@ -1675,21 +1766,43 @@ class BenchCenterWindow:
         if not ranked_asr:
             tk.Label(self._c_asr_checks_frame, text=i18n.t("menu_models_empty"), fg="#6B7682", font=("Microsoft YaHei", 8)).pack(anchor="w")
         else:
+            asr_single_col = len(ranked_asr) <= 5
             for idx, m in enumerate(ranked_asr):
-                name = m[0]
+                name, _mdir, mtype = m
                 checked = prev_asr.get(name, name in default_top3)
                 var = tk.BooleanVar(value=checked)
                 self._combo_asr_vars[name] = (var, m)
+                has_hw = pipeline.model_supports_native_hotwords(mtype)
+                hw_tag = i18n.t("bc_combo_asr_hw_ok") if has_hw else i18n.t("bc_combo_asr_hw_none")
+                cb_lbl = "%s %s" % (name, hw_tag)
+                if has_hw:
+                    hw_row = (hw_sec.get(name) or {}).get("row") or {}
+                    if hw_row.get("ok") and hw_row.get("hotword_recall_pct") is not None:
+                        tip_asr = i18n.t("bc_tip_asr_hw_native_tested") % (
+                            float(hw_row.get("hotword_base_recall_pct") or 0.0),
+                            float(hw_row.get("hotword_recall_pct") or 0.0),
+                            float(hw_row.get("hotword_gain_pct") or 0.0),
+                        )
+                    else:
+                        tip_asr = i18n.t("bc_tip_asr_hw_native_untested")
+                else:
+                    tip_asr = i18n.t("bc_tip_asr_hw_unsupported")
                 cb = tk.Checkbutton(
-                    self._c_asr_checks_frame, text=name, variable=var,
+                    self._c_asr_checks_frame, text=cb_lbl, variable=var,
                     command=self._c_update_voice_summary, font=("Microsoft YaHei", 8), anchor="w",
                 )
-                cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 8))
+                if asr_single_col:
+                    cb.grid(row=idx, column=0, sticky="w", padx=(0, 4))
+                else:
+                    cb.grid(row=idx // 2, column=idx % 2, sticky="w", padx=(0, 8))
+                _HoverTooltip.attach(cb, tip_asr)
+                self._combo_asr_cbs[name] = cb
 
         base_dir = str(getattr(pipeline, "BASE_DIR", ""))
         llm_dir = self.ctrl._llm_models_dir() if hasattr(self.ctrl, "_llm_models_dir") else pipeline.resolve_llm_models_dir()
         llms = semantic_mod.list_llm_models_cached(base_dir, llm_dir=llm_dir)
         cur_psig = semantic_bench.current_prompt_sig()
+        llm_sec = cache.get("llm_builtin") or {}
         if not llms:
             tk.Label(self._c_llm_checks_frame, text=i18n.t("menu_llm_models_empty"), fg="#6B7682", font=("Microsoft YaHei", 8)).pack(anchor="w")
         else:
@@ -1715,6 +1828,21 @@ class BenchCenterWindow:
                 else:
                     cb_lbl = stem
                     tip_txt = i18n.t("bc_tip_llm_aa_untested")
+                l_ent = llm_sec.get(stem) if isinstance(llm_sec.get(stem), dict) else None
+                l_row = (l_ent or {}).get("row") or {}
+                if (
+                    state in ("ok", "warn")
+                    and l_row.get("ok")
+                    and l_row.get("hotword_pct") is not None
+                ):
+                    tip_txt += "\n" + (
+                        i18n.t("bc_tip_llm_hw_tested")
+                        % (
+                            int(l_row.get("hotword_passed") or 0),
+                            int(l_row.get("hotword_total") or len(semantic_bench.HOTWORD_BENCH_CASES)),
+                            float(l_row.get("hotword_pct") or 0.0),
+                        )
+                    )
                 cb = tk.Checkbutton(
                     self._c_llm_checks_frame, text=cb_lbl, variable=var,
                     command=self._c_update_voice_summary, font=("Microsoft YaHei", 8), anchor="w",
@@ -1954,6 +2082,13 @@ class BenchCenterWindow:
         )
         self._a_builtin_btn.pack(side="left", padx=(8, 0))
         _HoverTooltip.attach(self._a_builtin_btn, i18n.t("bc_tip_asr_builtin"))
+        self._a_hw_btn = tk.Button(
+            bar, text=i18n.t("bc_asr_btn_hotwords"),
+            command=self._a_start_hotwords,
+            padx=10, pady=3,
+        )
+        self._a_hw_btn.pack(side="left", padx=(8, 0))
+        _HoverTooltip.attach(self._a_hw_btn, i18n.t("bc_tip_asr_hotwords"))
         self._a_all_btn = tk.Button(
             bar, text=i18n.t("bc_asr_btn_retest_all"),
             command=lambda: self._a_start("all", force=True),
@@ -1964,11 +2099,11 @@ class BenchCenterWindow:
         self._a_cache_info_var = tk.StringVar(value="")
         tk.Label(bar, textvariable=self._a_cache_info_var, font=("Microsoft YaHei", 8), fg="#5F6B76").pack(side="right")
 
-        # 8 列结果表（含独立「本人真声」列、类型列 120px 杜绝 FireRedASR2-AED 裁切）
+        # 9 列结果表（含独立「本人真声」与「模拟热词」列，不支持原生热词明确标「不支持」非 0%，支持 Hover 提示）
         tframe = tk.Frame(parent)
         tframe.pack(fill="x", padx=10, pady=(2, 4))
         asb = ttk.Scrollbar(tframe, orient="vertical")
-        cols = ("model", "type", "custom_acc", "field_acc", "accuracy", "punct", "speed", "load")
+        cols = ("model", "type", "custom_acc", "field_acc", "accuracy", "punct", "hotwords", "speed", "load")
         heads = (
             i18n.t("bench_col_model"),
             i18n.t("bench_col_type"),
@@ -1976,20 +2111,22 @@ class BenchCenterWindow:
             i18n.t("bench_col_field_acc"),
             i18n.t("bench_col_accuracy"),
             i18n.t("bench_col_punct"),
+            i18n.t("bc_acol_hotwords"),
             i18n.t("bench_col_speed"),
             i18n.t("bench_col_load"),
         )
-        widths = (220, 120, 82, 85, 76, 62, 180, 62)
+        widths = (196, 120, 74, 78, 70, 54, 88, 160, 56)
         self._a_tree = ttk.Treeview(
             tframe, columns=cols, show="headings", height=6, selectmode="browse", yscrollcommand=asb.set
         )
         asb.config(command=self._a_tree.yview)
         for cid, head, w in zip(cols, heads, widths):
             self._a_tree.heading(cid, text=head, command=lambda c=cid: self._sort_asr_tree(c))
-            self._a_tree.column(cid, width=w, minwidth=52, anchor="w" if cid in ("model", "type", "speed") else "center")
+            self._a_tree.column(cid, width=w, minwidth=48, anchor="w" if cid in ("model", "type", "speed") else "center")
         asb.pack(side="right", fill="y")
         self._a_tree.pack(side="left", fill="x", expand=True)
         self._a_tree.bind("<<TreeviewSelect>>", self._a_on_select)
+        _TreeHoverTooltip.attach(self._a_tree, self._a_tree_tooltip)
 
         # 清爽 2 行推荐摘要（彻底消除末尾悬挂的 |）
         self._a_reco_var = tk.StringVar(value="")
@@ -2016,6 +2153,9 @@ class BenchCenterWindow:
         self._a_detail_txt.pack(side="left", fill="both", expand=True)
         self._a_detail_txt.tag_configure("case_hdr", foreground="#1F3A5F", font=("Microsoft YaHei", 9, "bold"))
         self._a_detail_txt.tag_configure("custom_hdr", foreground="#0F766E", font=("Microsoft YaHei", 9, "bold"))
+        self._a_detail_txt.tag_configure("hw_ok", foreground="#0F766E", font=("Microsoft YaHei", 9, "bold"))
+        self._a_detail_txt.tag_configure("hw_warn", foreground="#B45309", font=("Microsoft YaHei", 9, "bold"))
+        self._a_detail_txt.tag_configure("hw_hdr", foreground="#6D28D9", font=("Microsoft YaHei", 9, "bold"))
         self._a_detail_txt.tag_configure("diff", foreground="#C0392B", background="#FDECEC")
         self._a_detail_txt.tag_configure("muted", foreground="#5F6B76")
         self._a_detail_txt.tag_configure("play_link", foreground="#1D4ED8", underline=True, font=("Microsoft YaHei", 9, "bold"))
@@ -2048,11 +2188,35 @@ class BenchCenterWindow:
             mode=mode, force_retest=force, custom_dir=self._custom_dir, cache_path=self._cache_path
         )
 
+    def _a_start_hotwords(self):
+        bench_cache.stop_wav_playback()
+        self.ctrl._start_asr_hotword_benchmark(force_retest=True, cache_path=self._cache_path)
+
+    def _a_tree_tooltip(self, region, row_id, col_id):
+        if region == "heading":
+            if col_id == "#7":
+                return i18n.t("bc_tip_tree_hw_col")
+            return ""
+        if region not in ("cell", "tree") or not row_id or row_id not in self._asr_row_map:
+            return ""
+        row = self._asr_row_map[row_id]
+        has_hw = pipeline.model_supports_native_hotwords(row.get("type", ""))
+        if not has_hw:
+            return i18n.t("bc_tip_asr_hw_unsupported")
+        if row.get("hotword_recall_pct") is not None:
+            return i18n.t("bc_tip_asr_hw_native_tested") % (
+                float(row.get("hotword_base_recall_pct") or 0.0),
+                float(row.get("hotword_recall_pct") or 0.0),
+                float(row.get("hotword_gain_pct") or 0.0),
+            )
+        return i18n.t("bc_tip_asr_hw_native_untested")
+
     def _build_merged_asr_rows_from_cache(self):
         models = pipeline.list_models_cached(self.ctrl._active_models_dir())
         cache = bench_cache.load_bench_cache(self._cache_path)
         b_sec = cache.get("asr_builtin") or {}
         c_sec = cache.get("asr_custom") or {}
+        h_sec = cache.get("asr_hotword") or {}
         asr_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh")
         num_threads = int(getattr(pipeline, "NUM_THREADS_CFG", 8))
         hw_sig = bench_cache.hotwords_fingerprint(pipeline.load_hotwords())
@@ -2074,9 +2238,11 @@ class BenchCenterWindow:
         for name, mdir, mtype in models:
             b_ent = b_sec.get(name) if isinstance(b_sec.get(name), dict) else None
             c_ent = c_sec.get(name) if isinstance(c_sec.get(name), dict) else None
+            h_ent = h_sec.get(name) if isinstance(h_sec.get(name), dict) else None
             b_row = dict(b_ent["row"]) if (b_ent and isinstance(b_ent.get("row"), dict)) else None
             c_row = dict(c_ent["row"]) if (c_ent and isinstance(c_ent.get("row"), dict)) else None
-            if b_row is None and c_row is None:
+            h_row = dict(h_ent["row"]) if (h_ent and isinstance(h_ent.get("row"), dict)) else None
+            if b_row is None and c_row is None and h_row is None:
                 continue
 
             lang_key = asr_lang if mtype in ("sense_voice", "whisper") else "*"
@@ -2100,8 +2266,14 @@ class BenchCenterWindow:
                 elif c_ent.get("hotwords_sig", "*") != hw_key:
                     stale_reasons.append("hotwords")
                 latest_updated = max(latest_updated, str(c_ent.get("updated_at") or ""))
+            if h_ent:
+                latest_updated = max(latest_updated, str(h_ent.get("updated_at") or ""))
 
-            base = dict(b_row or c_row)
+            base = dict(b_row or c_row or {
+                "name": name, "path": mdir, "type": mtype, "ok": bool((h_row or {}).get("ok", True)),
+                "load_s": 0.0, "rtf_short": 0.0, "rtf_long": 0.0, "est_wait_10s": 0.0,
+                "accuracy_pct": None, "field_accuracy_pct": None, "punct_pct": None, "cases": [],
+            })
             base["path"] = mdir
             base["type"] = mtype
             if c_row is not None and c_row.get("custom_accuracy_pct") is not None:
@@ -2110,6 +2282,25 @@ class BenchCenterWindow:
             elif b_row is not None:
                 base["custom_accuracy_pct"] = None
                 base["custom_count"] = 0
+            # 融合独立模拟热词评测缓存（不支持原生热词恒标 hotword_supported=False, recall=None）
+            has_native_hw = pipeline.model_supports_native_hotwords(mtype)
+            base["hotword_supported"] = has_native_hw
+            if has_native_hw and h_row and h_row.get("ok") and h_row.get("hotword_recall_pct") is not None:
+                base["hotword_recall_pct"] = h_row.get("hotword_recall_pct")
+                base["hotword_base_recall_pct"] = h_row.get("hotword_base_recall_pct")
+                base["hotword_gain_pct"] = h_row.get("hotword_gain_pct")
+                base["hotword_hits"] = h_row.get("hotword_hits", 0)
+                base["hotword_base_hits"] = h_row.get("hotword_base_hits", 0)
+                base["hotword_total"] = h_row.get("hotword_total", 0)
+                base["hotword_cases"] = list(h_row.get("cases") or [])
+            else:
+                base["hotword_recall_pct"] = None
+                base["hotword_base_recall_pct"] = None
+                base["hotword_gain_pct"] = None
+                base["hotword_hits"] = 0
+                base["hotword_base_hits"] = 0
+                base["hotword_total"] = 0
+                base["hotword_cases"] = []
             # 合并明细（个人真声明细 + 内置明细）
             c_cases = [x for x in ((c_row or {}).get("cases") or []) if x.get("is_custom")]
             b_cases = [x for x in ((b_row or {}).get("cases") or []) if not x.get("is_custom")]
@@ -2159,9 +2350,10 @@ class BenchCenterWindow:
         for idx, r in enumerate(rows):
             iid = "a%d" % idx
             self._asr_row_map[iid] = r
+            has_speed = bool(r.get("ok") and (float(r.get("rtf_long", 0.0) or 0.0) > 0.0 or r.get("accuracy_pct") is not None))
             tier_key = r.get("speed_tier") or bench_suite.speed_tier_key(r.get("rtf_long", 0), r.get("ok", False))
             tier_txt = i18n.t(tier_key)
-            speed_cell = ("%s (RTF %.2f)" % (tier_txt, float(r.get("rtf_long", 0.0)))) if r.get("ok") else tier_txt
+            speed_cell = ("%s (RTF %.2f)" % (tier_txt, float(r.get("rtf_long", 0.0)))) if has_speed else ("—" if r.get("ok") else tier_txt)
             c_val = r.get("custom_accuracy_pct")
             c_cell = ("%.1f%%" % float(c_val)) if (r.get("ok") and c_val is not None) else "—"
             f_val = r.get("field_accuracy_pct")
@@ -2170,6 +2362,19 @@ class BenchCenterWindow:
             a_cell = ("%.1f%%" % float(a_val)) if (r.get("ok") and a_val is not None) else "—"
             p_val = r.get("punct_pct")
             p_cell = ("%.1f%%" % float(p_val)) if (r.get("ok") and p_val is not None) else "—"
+            has_hw = pipeline.model_supports_native_hotwords(r.get("type", ""))
+            if not has_hw:
+                hw_cell = i18n.t("bc_hw_not_supported")
+            elif r.get("hotword_recall_pct") is not None:
+                hw_v = float(r["hotword_recall_pct"])
+                hw_g = float(r.get("hotword_gain_pct") or 0.0)
+                if abs(hw_g) >= 0.5:
+                    hw_cell = "%.0f%% (%+.0f%%)" % (hw_v, hw_g)
+                else:
+                    hw_cell = "%.1f%%" % hw_v
+            else:
+                hw_cell = i18n.t("bc_hw_pending")
+            load_cell = r.get("load_s", 0.0) if has_speed else "—"
             vals = (
                 r["name"],
                 pipeline.format_model_type(r.get("type", "")),
@@ -2177,8 +2382,9 @@ class BenchCenterWindow:
                 f_cell,
                 a_cell,
                 p_cell,
+                hw_cell,
                 speed_cell,
-                r.get("load_s", 0.0),
+                load_cell,
             )
             self._a_tree.insert("", "end", iid=iid, values=vals)
 
@@ -2238,7 +2444,7 @@ class BenchCenterWindow:
         rows = list((self._asr_last_result or {}).get("results") or [])
         if not rows:
             return
-        desc_default = col in ("custom_acc", "field_acc", "accuracy", "punct")
+        desc_default = col in ("custom_acc", "field_acc", "accuracy", "punct", "hotwords")
         rev = (not self._asr_sort["rev"]) if self._asr_sort["col"] == col else desc_default
         self._asr_sort = {"col": col, "rev": rev}
 
@@ -2255,6 +2461,10 @@ class BenchCenterWindow:
                 return float(r["accuracy_pct"]) if r.get("accuracy_pct") is not None else -1.0
             if col == "punct":
                 return float(r["punct_pct"]) if r.get("punct_pct") is not None else -1.0
+            if col == "hotwords":
+                if not pipeline.model_supports_native_hotwords(r.get("type", "")):
+                    return -2.0
+                return float(r["hotword_recall_pct"]) if r.get("hotword_recall_pct") is not None else -1.0
             if col == "speed":
                 return float(r.get("rtf_long") or 99.0)
             return float(r.get("load_s") or 99.0)
@@ -2289,8 +2499,35 @@ class BenchCenterWindow:
         if w10 is None:
             w10 = round(10.0 * float(row.get("rtf_long", 0.0) or 0.0), 1)
         self._a_detail_hdr_var.set(i18n.t("bench_detail_header") % (row["name"], float(w10)))
+
+        # 顶部明确展示当前模型的热词原生能力（区分「不支持」与「0%」）
+        has_hw = pipeline.model_supports_native_hotwords(row.get("type", ""))
+        if not has_hw:
+            txt.insert("end", i18n.t("bc_asr_detail_hw_unsupported") + "\n\n", "hw_warn")
+        elif row.get("hotword_recall_pct") is not None:
+            txt.insert(
+                "end",
+                (
+                    i18n.t("bc_asr_detail_hw_tested")
+                    % (
+                        int(row.get("hotword_base_hits") or 0),
+                        int(row.get("hotword_total") or 0),
+                        float(row.get("hotword_base_recall_pct") or 0.0),
+                        int(row.get("hotword_hits") or 0),
+                        int(row.get("hotword_total") or 0),
+                        float(row.get("hotword_recall_pct") or 0.0),
+                        float(row.get("hotword_gain_pct") or 0.0),
+                    )
+                )
+                + "\n\n",
+                "hw_ok",
+            )
+        else:
+            txt.insert("end", i18n.t("bc_asr_detail_hw_pending") + "\n\n", "muted")
+
         cases = list(row.get("cases") or [])
-        if not cases:
+        hw_cases = list(row.get("hotword_cases") or [])
+        if not cases and not hw_cases:
             txt.insert("end", str(row.get("error") or i18n.t("bench_verdict_fail")) + "\n", "diff")
             txt.config(state="disabled")
             return
@@ -2299,6 +2536,26 @@ class BenchCenterWindow:
         acc_lbl = i18n.t("bench_col_accuracy").rstrip("% ").strip()
         pnc_lbl = i18n.t("bench_col_punct").rstrip("% ").strip()
         tag_ctr = [0]
+        for hc in hw_cases:
+            hname = (hc.get("label_zh") if lang == "zh" else hc.get("label_en")) or hc.get("id", "")
+            hdr_h = "[%s] %d/%d (%.0f%%) -> %d/%d (%.0f%%)" % (
+                hname,
+                int(hc.get("base_hits") or 0),
+                int(hc.get("target_count") or 0),
+                float(hc.get("base_recall_pct") or 0.0),
+                int(hc.get("hw_hits") or 0),
+                int(hc.get("target_count") or 0),
+                float(hc.get("hw_recall_pct") or 0.0),
+            )
+            txt.insert("end", hdr_h, "hw_hdr")
+            self._insert_play_tag(txt, hc.get("wav_path", ""), tag_ctr)
+            txt.insert("end", "\n")
+            txt.insert("end", "  " + i18n.t("bc_asr_detail_hw_targets"), "muted")
+            txt.insert("end", ", ".join(hc.get("targets") or []) + "\n")
+            txt.insert("end", "  " + i18n.t("bc_asr_detail_hw_base"), "muted")
+            txt.insert("end", (hc.get("base_hyp") or "-") + "\n")
+            txt.insert("end", "  " + i18n.t("bc_asr_detail_hw_boost"), "muted")
+            txt.insert("end", (hc.get("hw_hyp") or "-") + "\n\n")
         for c in ordered:
             cname = (c.get("label_zh") if lang == "zh" else c.get("label_en")) or c.get("id", "")
             acc_s = ("%.1f%%" % c["accuracy_pct"]) if c.get("accuracy_pct") is not None else "-"
@@ -2389,7 +2646,7 @@ class BenchCenterWindow:
         tframe = tk.Frame(parent)
         tframe.pack(fill="x", padx=10, pady=(2, 4))
         lsb = ttk.Scrollbar(tframe, orient="vertical")
-        cols = ("model", "size", "boot", "speed", "pass_rate", "anti_answer")
+        cols = ("model", "size", "boot", "speed", "pass_rate", "anti_answer", "hotwords")
         heads = (
             i18n.t("bench_col_model"),
             i18n.t("sem_bench_col_size"),
@@ -2397,18 +2654,20 @@ class BenchCenterWindow:
             i18n.t("sem_bench_col_speed"),
             i18n.t("sem_bench_col_pass"),
             i18n.t("sem_bench_col_anti_answer"),
+            i18n.t("sem_bench_col_hotwords"),
         )
-        widths = (247, 80, 70, 195, 115, 108)
+        widths = (220, 74, 62, 174, 108, 96, 102)
         self._l_tree = ttk.Treeview(
             tframe, columns=cols, show="headings", height=6, selectmode="browse", yscrollcommand=lsb.set
         )
         lsb.config(command=self._l_tree.yview)
         for cid, head, w in zip(cols, heads, widths):
             self._l_tree.heading(cid, text=head, command=lambda c=cid: self._sort_llm_tree(c))
-            self._l_tree.column(cid, width=w, minwidth=55, anchor="w" if cid in ("model", "speed") else "center")
+            self._l_tree.column(cid, width=w, minwidth=50, anchor="w" if cid in ("model", "speed") else "center")
         lsb.pack(side="right", fill="y")
         self._l_tree.pack(side="left", fill="x", expand=True)
         self._l_tree.bind("<<TreeviewSelect>>", self._l_on_select)
+        _TreeHoverTooltip.attach(self._l_tree, self._l_tree_tooltip)
 
         self._l_reco_var = tk.StringVar(value="")
         tk.Label(
@@ -2449,6 +2708,22 @@ class BenchCenterWindow:
     def _l_start(self, force=False):
         bench_cache.stop_wav_playback()
         self.ctrl._start_llm_benchmark_center(force_retest=force, cache_path=self._cache_path)
+
+    def _l_tree_tooltip(self, region, row_id, col_id):
+        if region == "heading":
+            if col_id == "#7":
+                return i18n.t("bc_tip_llm_hw_untested")
+            return ""
+        if region not in ("cell", "tree") or not row_id or row_id not in self._llm_row_map:
+            return ""
+        row = self._llm_row_map[row_id]
+        if row.get("ok") and row.get("hotword_pct") is not None:
+            return i18n.t("bc_tip_llm_hw_tested") % (
+                int(row.get("hotword_passed") or 0),
+                int(row.get("hotword_total") or len(semantic_bench.HOTWORD_BENCH_CASES)),
+                float(row.get("hotword_pct") or 0.0),
+            )
+        return i18n.t("bc_tip_llm_hw_untested")
 
     def refresh_llm_view(self):
         if not self.exists():
@@ -2528,7 +2803,20 @@ class BenchCenterWindow:
                 if r.get("ok")
                 else "—"
             )
-            self._l_tree.insert("", "end", iid=iid, values=(r["name"], size_cell, "%.1fs" % float(r.get("boot_s", 0.0)), speed_cell, pass_cell, aa_cell))
+            hw_cell = (
+                "%d/%d (%.0f%%)"
+                % (
+                    int(r.get("hotword_passed", 0)),
+                    int(r.get("hotword_total", len(semantic_bench.HOTWORD_BENCH_CASES))),
+                    float(r.get("hotword_pct", 0.0)),
+                )
+                if (r.get("ok") and r.get("hotword_pct") is not None)
+                else "—"
+            )
+            self._l_tree.insert(
+                "", "end", iid=iid,
+                values=(r["name"], size_cell, "%.1fs" % float(r.get("boot_s", 0.0)), speed_cell, pass_cell, aa_cell, hw_cell),
+            )
 
         self._refresh_tree_stars()
         recos = recos or {}
@@ -2564,7 +2852,7 @@ class BenchCenterWindow:
         rows = list((self._llm_last_result or {}).get("results") or [])
         if not rows:
             return
-        desc_default = col in ("pass_rate", "anti_answer")
+        desc_default = col in ("pass_rate", "anti_answer", "hotwords")
         rev = (not self._llm_sort["rev"]) if self._llm_sort["col"] == col else desc_default
         self._llm_sort = {"col": col, "rev": rev}
 
@@ -2579,6 +2867,8 @@ class BenchCenterWindow:
                 return float(r.get("p95_s") or 99.0)
             if col == "pass_rate":
                 return float(r.get("pass_rate_pct") or -1.0)
+            if col == "hotwords":
+                return float(r["hotword_pct"]) if r.get("hotword_pct") is not None else -1.0
             return int(r.get("anti_answer_passed") or -1)
 
         if col == "model":
@@ -2625,13 +2915,13 @@ class BenchCenterWindow:
                     int(row.get("think_leaks", 0)),
                 )
             )
-        cases = list(row.get("cases") or [])
+        cases = list(row.get("cases") or []) + list(row.get("hotword_cases") or [])
         if not cases:
             txt.insert("end", str(row.get("error") or i18n.t("sem_speed_fail")) + "\n", "diff")
             txt.config(state="disabled")
             return
         lang = i18n.current_lang()
-        ordered = sorted(cases, key=lambda c: (0 if not c.get("ok") else 1, c.get("id", "")))
+        ordered = sorted(cases, key=lambda c: (0 if not c.get("ok") else 1, 0 if c.get("is_hotword") else 1, c.get("id", "")))
         for c in ordered:
             cname = c.get("label_zh") if lang == "zh" else c.get("label_en")
             ok_flag = bool(c.get("ok"))

@@ -83,7 +83,7 @@ check("2b payload enforces stream + cache_prompt + enable_thinking=False + <tran
       and pl["cache_prompt"] is True
       and pl["chat_template_kwargs"].get("enable_thinking") is False
       and pl["messages"][-1]["content"] == "<transcript>帮我写一个排序</transcript>"
-      and len(pl["messages"]) == 8)
+      and len(pl["messages"]) == 2 + 2 * len(S.FEW_SHOT_TURNS))
 
 check("2c guard accepts clean polish & strips echoed <transcript> tag",
       S.validate_polished_output("呃明天开会", "<transcript>明天开会。</transcript>") == ("明天开会。", "polished"))

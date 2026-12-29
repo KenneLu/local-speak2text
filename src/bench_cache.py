@@ -145,7 +145,7 @@ def _atomic_write_json(path, data):
                 pass
 
 
-_CACHE_SECTIONS = ("asr_builtin", "asr_custom", "asr_voice_decodes", "llm_builtin", "combo")
+_CACHE_SECTIONS = ("asr_builtin", "asr_custom", "asr_hotword", "asr_voice_decodes", "llm_builtin", "combo")
 
 
 def _empty_cache():
@@ -153,6 +153,7 @@ def _empty_cache():
         "version": CACHE_SCHEMA_VERSION,
         "asr_builtin": {},
         "asr_custom": {},
+        "asr_hotword": {},
         "asr_voice_decodes": {},
         "llm_builtin": {},
         "combo": {},
@@ -213,8 +214,17 @@ def file_fingerprint(path):
 
 
 def hotwords_fingerprint(hotwords):
-    cleaned = sorted({str(w).strip() for w in (hotwords or ()) if str(w).strip()})
-    return _sha12("\n".join(cleaned))
+    cleaned = []
+    for w in (hotwords or ()):
+        if isinstance(w, dict):
+            term = str(w.get("term") or "").strip()
+            if term:
+                cleaned.append(term)
+        else:
+            s = str(w).strip()
+            if s:
+                cleaned.append(s)
+    return _sha12("\n".join(sorted(set(cleaned))))
 
 
 def vad_settings_fingerprint(vad_settings):
@@ -406,6 +416,67 @@ def update_asr_custom_cache(
                 "row": r,
             }
         save_bench_cache(data, cache_path)
+
+
+def update_asr_hotword_cache(
+    results,
+    suite_version,
+    asr_language,
+    num_threads,
+    cache_path=None,
+):
+    """持久化 ASR 专项模拟热词评测缓存（与常规实战集、用户个人 hotwords.txt 严格隔离）。"""
+    now_str = time.strftime("%Y-%m-%d %H:%M")
+    with _CACHE_LOCK:
+        data = load_bench_cache(cache_path)
+        sec = data["asr_hotword"]
+        for r in (results or ()):
+            name = r.get("name")
+            if not name:
+                continue
+            mtype = r.get("type", "")
+            lang_key = asr_language if mtype in ("sense_voice", "whisper") else "*"
+            sec[name] = {
+                "fingerprint": model_dir_fingerprint(r.get("path", "")),
+                "suite_version": str(suite_version or ""),
+                "asr_language": lang_key,
+                "num_threads": int(num_threads or 8),
+                "updated_at": now_str,
+                "row": r,
+            }
+        save_bench_cache(data, cache_path)
+
+
+def get_valid_asr_hotword_map(
+    models,
+    suite_version,
+    asr_language,
+    num_threads,
+    cache_path=None,
+):
+    """返回命中有效缓存的 ASR 模拟热词成绩 `{model_name: row}`。"""
+    data = load_bench_cache(cache_path)
+    sec = data.get("asr_hotword") or {}
+    out = {}
+    for name, mdir, mtype in (models or ()):
+        ent = sec.get(name)
+        if not isinstance(ent, dict) or not isinstance(ent.get("row"), dict):
+            continue
+        fp = model_dir_fingerprint(mdir)
+        lang_key = asr_language if mtype in ("sense_voice", "whisper") else "*"
+        if (
+            ent.get("fingerprint") == fp
+            and ent.get("suite_version") == str(suite_version or "")
+            and ent.get("asr_language") == lang_key
+            and int(ent.get("num_threads", 0)) == int(num_threads or 8)
+            and ent["row"].get("ok")
+        ):
+            row = dict(ent["row"])
+            row["path"] = mdir
+            row["type"] = mtype
+            row["updated_at"] = ent.get("updated_at", "")
+            out[name] = row
+    return out
 
 
 def update_llm_builtin_cache(

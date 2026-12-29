@@ -30,6 +30,7 @@ import sherpa_onnx
 from template.appconfig import APP_ID
 from template.paths import APP_DIR, CONFIG_PATH as _USER_CONFIG_PATH, USER_DATA_DIR, seed_config
 import bench_suite as bench_mod
+import hotwords as hw_mod
 import vad as vad_mod
 
 SAMPLE_RATE = 16000
@@ -1001,27 +1002,8 @@ def read_onnx_metadata(path):
 
 # ---------- 热词公共轻量契约（%LOCALAPPDATA%\local-speak2text\hotwords.txt） ----------
 
-_HOTWORDS_TEMPLATE_ZH = """# local-speak2text 热词表（UTF-8，每行一个词条，# 开头为注释）
-# 说明：
-#   - Qwen3-ASR、Fun-ASR-Nano、x-asr-zipformer 原生支持本词表；
-#   - SenseVoice、FireRedASR2-CTC 不支持原生解码热词，后续将由离线语义整理统一消费本文件。
-# 示例（按需取消注释或直接追加）：
-# VS Code
-# PyInstaller
-# SenseVoice
-# sherpa-onnx
-"""
-
-_HOTWORDS_TEMPLATE_EN = """# local-speak2text hotwords (UTF-8, one phrase per line, lines starting with # are comments)
-# Notes:
-#   - Qwen3-ASR, Fun-ASR-Nano, and x-asr-zipformer consume this list natively during decoding;
-#   - SenseVoice and FireRedASR2-CTC do not support native hotwords (consumed later by offline semantic polish).
-# Examples (uncomment or add your own):
-# VS Code
-# PyInstaller
-# SenseVoice
-# sherpa-onnx
-"""
+_HOTWORDS_TEMPLATE_ZH = hw_mod.hotwords_template_text("zh")
+_HOTWORDS_TEMPLATE_EN = hw_mod.hotwords_template_text("en")
 
 
 def hotwords_path():
@@ -1029,35 +1011,22 @@ def hotwords_path():
     return Path(CONFIG_PATH).parent / "hotwords.txt"
 
 
+def load_hotword_entries(path=None):
+    """读取结构化热词词典（含 `[场景分组]`、`= 常见误识/读音`、`| 说明`）；兼容纯词条。"""
+    p = Path(path) if path is not None else hotwords_path()
+    return hw_mod.load_hotword_entries_from_file(p)
+
+
 def load_hotwords(path=None):
-    """读取去重保序的纯文本热词列表；文件缺失返回空列表。"""
+    """读取去重保序的纯标准词列表（自动剥离别名与说明，供原生 ASR 消费）；文件缺失返回空列表。"""
     p = Path(path) if path is not None else hotwords_path()
-    if not p.is_file():
-        return []
-    try:
-        lines = p.read_text(encoding="utf-8-sig").splitlines()
-    except OSError:
-        return []
-    seen = set()
-    out = []
-    for raw in lines:
-        item = raw.strip()
-        if not item or item.startswith("#"):
-            continue
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+    return hw_mod.load_hotwords_from_file(p)
 
 
-def ensure_hotwords_template(path=None, lang="zh"):
-    """首次点击「编辑热词表…」时若文件不存在则生成带示例的模板文件。"""
+def ensure_hotwords_template(path=None, lang="zh", ensure_guide=False):
+    """首次点击「编辑热词表…」时若文件不存在则生成带完整示例的模板；`ensure_guide=True` 时对旧文件无损前置写法示例。"""
     p = Path(path) if path is not None else hotwords_path()
-    if not p.is_file():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        body = _HOTWORDS_TEMPLATE_ZH if lang == "zh" else _HOTWORDS_TEMPLATE_EN
-        p.write_text(body, encoding="utf-8")
-    return p
+    return hw_mod.ensure_hotwords_file(p, lang=lang, ensure_guide=ensure_guide)
 
 
 def model_supports_native_hotwords(model_type):
@@ -2532,6 +2501,285 @@ def run_benchmark(
     }
 
 
+def run_asr_hotword_benchmark(
+    models_dir,
+    cancel_event=None,
+    on_detail_progress=None,
+    cached_map=None,
+    suite_dir=None,
+    manifest_path=None,
+):
+    """专项模拟热词识别匹配度评测（完全独立于常规实战准确度，防作弊且严格区分「不支持」与「0%」）。
+
+    - 无原生热词能力的模型（SenseVoice / FireRedASR2-AED/CTC / Paraformer / Whisper）：
+      零加载秒标 `hotword_supported=False, hotword_recall_pct=None`（绝不记为 0%）；
+    - 支持原生热词能力的模型（Qwen3-ASR / Fun-ASR-Nano / Zipformer）：
+      使用固定跨行业 4 场景 16 词模拟热词集（与用户个人 hotwords.txt 隔离），串行对比
+      「无热词基线 vs 启用模拟热词」命中率与增益，双引擎绝不双驻留。
+    """
+    def _cancelled():
+        return cancel_event is not None and cancel_event.is_set()
+
+    def _emit_detail(payload):
+        if on_detail_progress is not None:
+            try:
+                on_detail_progress(payload)
+            except Exception:
+                pass
+
+    models = iter_model_dirs(models_dir)
+    if not models:
+        return {"error": "no_models", "results": []}
+    if _cancelled():
+        return {"cancelled": True, "results": []}
+
+    t0_all = time.perf_counter()
+    _emit_detail({
+        "phase": "suite", "model_idx": 0, "model_total": len(models),
+        "model_name": "", "model_type": "", "case_idx": 0, "case_total": 0,
+        "case_label": "", "fraction": 0.02, "elapsed_s": 0.0, "eta_s": None,
+    })
+    try:
+        suite = bench_mod.ensure_hotword_suite(
+            suite_dir=suite_dir,
+            manifest_path=manifest_path,
+            cancel_event=cancel_event,
+        )
+    except Exception as exc:
+        perf_log("ensure_hotword_suite failed: %s" % exc)
+        return {"error": str(exc), "results": []}
+
+    if suite.get("cancelled") or _cancelled():
+        return {"cancelled": True, "results": []}
+
+    suite_version = str(suite.get("suite_version") or "1.0.0")
+    clips = []
+    suite_hotwords = []
+    seen_hw = set()
+    total_targets = 0
+    for c in suite.get("cases") or []:
+        arr = _load_wav_mono16k(c["wav_path"])
+        targets = [str(t).strip() for t in (c.get("targets") or c.get("hotwords") or []) if str(t).strip()]
+        total_targets += len(targets)
+        for hw in (c.get("hotwords") or targets):
+            h = str(hw).strip()
+            if h and h not in seen_hw:
+                seen_hw.add(h)
+                suite_hotwords.append(h)
+        clips.append({
+            "id": c["id"],
+            "category": c.get("category", "hotword"),
+            "label_zh": c.get("label_zh") or c["id"],
+            "label_en": c.get("label_en") or c["id"],
+            "ref_text": c.get("ref_text", ""),
+            "wav_path": c["wav_path"],
+            "targets": targets,
+            "samples": arr,
+            "dur": len(arr) / float(SAMPLE_RATE),
+        })
+
+    if not clips or total_targets <= 0:
+        return {"error": "empty_hotword_suite", "results": []}
+
+    cmap = cached_map if isinstance(cached_map, dict) else {}
+    total_models = len(models)
+    total_audio_sec = sum(c["dur"] for c in clips)
+    est_per_model = []
+    for name, _d, mtype in models:
+        if not model_supports_native_hotwords(mtype):
+            est_per_model.append(0.05)
+        elif name in cmap and cmap[name].get("ok") and cmap[name].get("hotword_supported"):
+            est_per_model.append(0.05)
+        else:
+            est_per_model.append(bench_mod.estimate_model_seconds(mtype, total_audio_sec * 2.0) * 1.4)
+    est_total = max(1.0, sum(est_per_model))
+    done_w = 0.0
+
+    results = []
+    n_clips = len(clips)
+    for m_idx, (name, d, mtype) in enumerate(models, 1):
+        if _cancelled():
+            return {"cancelled": True, "results": results}
+        cur_w = est_per_model[m_idx - 1]
+        fut_w = sum(est_per_model[m_idx:])
+
+        if not model_supports_native_hotwords(mtype):
+            results.append({
+                "name": name,
+                "path": d,
+                "type": mtype,
+                "ok": True,
+                "hotword_supported": False,
+                "hotword_recall_pct": None,
+                "hotword_base_recall_pct": None,
+                "hotword_gain_pct": None,
+                "hotword_hits": 0,
+                "hotword_base_hits": 0,
+                "hotword_total": total_targets,
+                "from_cache": False,
+                "cases": [],
+            })
+            done_w += cur_w
+            continue
+
+        if name in cmap and cmap[name].get("ok") and cmap[name].get("hotword_supported"):
+            reused = dict(cmap[name])
+            reused["path"] = d
+            reused["type"] = mtype
+            reused["from_cache"] = True
+            results.append(reused)
+            done_w += cur_w
+            continue
+
+        _emit_detail({
+            "phase": "load", "model_idx": m_idx, "model_total": total_models,
+            "model_name": name, "model_type": mtype,
+            "case_idx": 0, "case_total": n_clips * 2, "case_label": "",
+            "fraction": min(0.98, done_w / est_total),
+            "elapsed_s": time.perf_counter() - t0_all,
+            "eta_s": max(1.0, cur_w + fut_w),
+        })
+
+        base_eng = None
+        hw_eng = None
+        try:
+            # 阶段 A：无热词基线（hotwords=[]）
+            base_eng = AsrEngine(model_dir=d, hotwords=[])
+            if _cancelled():
+                return {"cancelled": True, "results": results}
+            warm0 = clips[0]["samples"]
+            base_eng.recognize(warm0[: min(len(warm0), SAMPLE_RATE * 2)])
+            base_hyps = []
+            for c_idx, clip in enumerate(clips, 1):
+                if _cancelled():
+                    return {"cancelled": True, "results": results}
+                _emit_detail({
+                    "phase": "case", "model_idx": m_idx, "model_total": total_models,
+                    "model_name": name, "model_type": mtype,
+                    "case_idx": c_idx, "case_total": n_clips * 2,
+                    "case_label": "基线 · " + clip["label_zh"],
+                    "case_label_zh": "基线 · " + clip["label_zh"],
+                    "case_label_en": "Baseline · " + clip["label_en"],
+                    "fraction": min(0.98, (done_w + cur_w * ((c_idx - 0.5) / (n_clips * 2.0))) / est_total),
+                    "elapsed_s": time.perf_counter() - t0_all,
+                    "eta_s": max(0.5, cur_w * (1.0 - c_idx / (n_clips * 2.0)) + fut_w),
+                })
+                base_hyps.append(base_eng.recognize(clip["samples"]))
+            # 立即释放基线引擎再加载热词引擎，绝不双驻留内存
+            base_eng = None
+            gc.collect()
+            if _cancelled():
+                return {"cancelled": True, "results": results}
+
+            # 阶段 B：注入标准化模拟热词集
+            hw_eng = AsrEngine(model_dir=d, hotwords=suite_hotwords)
+            if _cancelled():
+                return {"cancelled": True, "results": results}
+            hw_eng.recognize(warm0[: min(len(warm0), SAMPLE_RATE * 2)])
+            hw_hyps = []
+            for c_idx, clip in enumerate(clips, 1):
+                if _cancelled():
+                    return {"cancelled": True, "results": results}
+                step_i = n_clips + c_idx
+                _emit_detail({
+                    "phase": "case", "model_idx": m_idx, "model_total": total_models,
+                    "model_name": name, "model_type": mtype,
+                    "case_idx": step_i, "case_total": n_clips * 2,
+                    "case_label": "热词 · " + clip["label_zh"],
+                    "case_label_zh": "热词 · " + clip["label_zh"],
+                    "case_label_en": "Hotwords · " + clip["label_en"],
+                    "fraction": min(0.98, (done_w + cur_w * ((step_i - 0.5) / (n_clips * 2.0))) / est_total),
+                    "elapsed_s": time.perf_counter() - t0_all,
+                    "eta_s": max(0.2, cur_w * (1.0 - step_i / (n_clips * 2.0)) + fut_w),
+                })
+                hw_hyps.append(hw_eng.recognize(clip["samples"]))
+
+            base_hits = 0
+            hw_hits = 0
+            case_rows = []
+            for clip, b_hyp, h_hyp in zip(clips, base_hyps, hw_hyps):
+                sc_b = bench_mod.score_hotword_hits(clip["targets"], b_hyp)
+                sc_h = bench_mod.score_hotword_hits(clip["targets"], h_hyp)
+                base_hits += sc_b["hits"]
+                hw_hits += sc_h["hits"]
+                case_rows.append({
+                    "id": clip["id"],
+                    "category": clip["category"],
+                    "is_hotword": True,
+                    "label_zh": clip["label_zh"],
+                    "label_en": clip["label_en"],
+                    "wav_path": clip["wav_path"],
+                    "ref": clip["ref_text"],
+                    "targets": clip["targets"],
+                    "base_hyp": b_hyp,
+                    "hw_hyp": h_hyp,
+                    "base_hits": sc_b["hits"],
+                    "hw_hits": sc_h["hits"],
+                    "target_count": sc_h["total"],
+                    "matched": sc_h["matched"],
+                    "missed": sc_h["missed"],
+                    "base_recall_pct": sc_b["recall_pct"],
+                    "hw_recall_pct": sc_h["recall_pct"],
+                })
+
+            base_pct = round(base_hits * 100.0 / total_targets, 1)
+            hw_pct = round(hw_hits * 100.0 / total_targets, 1)
+            results.append({
+                "name": name,
+                "path": d,
+                "type": mtype,
+                "ok": True,
+                "hotword_supported": True,
+                "hotword_recall_pct": hw_pct,
+                "hotword_base_recall_pct": base_pct,
+                "hotword_gain_pct": round(hw_pct - base_pct, 1),
+                "hotword_hits": hw_hits,
+                "hotword_base_hits": base_hits,
+                "hotword_total": total_targets,
+                "from_cache": False,
+                "cases": case_rows,
+            })
+        except Exception as exc:
+            perf_log("hotword benchmark model %s failed: %s" % (name, exc))
+            results.append({
+                "name": name,
+                "path": d,
+                "type": mtype,
+                "ok": False,
+                "error": str(exc),
+                "hotword_supported": True,
+                "hotword_recall_pct": None,
+                "hotword_base_recall_pct": None,
+                "hotword_gain_pct": None,
+                "hotword_hits": 0,
+                "hotword_base_hits": 0,
+                "hotword_total": total_targets,
+                "from_cache": False,
+                "cases": [],
+            })
+        finally:
+            base_eng = None
+            hw_eng = None
+            gc.collect()
+        done_w += cur_w
+
+    if _cancelled():
+        return {"cancelled": True, "results": results}
+
+    _emit_detail({
+        "phase": "done", "model_idx": total_models, "model_total": total_models,
+        "model_name": "", "model_type": "", "case_idx": n_clips * 2, "case_total": n_clips * 2,
+        "case_label": "", "fraction": 1.0,
+        "elapsed_s": time.perf_counter() - t0_all, "eta_s": 0.0,
+    })
+    return {
+        "suite_version": suite_version,
+        "case_count": n_clips,
+        "total_targets": total_targets,
+        "results": results,
+    }
+
+
 def _encode_piece_greedy(text, tok_set):
     res = []
     i = 0
@@ -2628,7 +2876,9 @@ class AsrEngine:
         self.model_dir = model_dir
         self.model_type = model_type or _detect_model_type(model_dir)
         self.asr_language = asr_language
-        self.hotwords = list(hotwords) if hotwords is not None else load_hotwords()
+        self.hotwords = (
+            hw_mod.extract_hotword_terms(hotwords) if hotwords is not None else load_hotwords()
+        )
         self.hotwords_active = bool(self.hotwords) and model_supports_native_hotwords(self.model_type)
         self.punct = None
         self.last_decode_seconds = 0.0

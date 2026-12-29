@@ -20,7 +20,7 @@ import time
 import semantic as sem_mod
 
 
-EVAL_RULES_VERSION = "3"
+EVAL_RULES_VERSION = "4"
 
 SAMPLE_HOTWORDS = [
     "VS Code",
@@ -37,10 +37,84 @@ SAMPLE_HOTWORDS = [
     "林工",
 ]
 
+# 专项模拟热词纠偏词典（跨行业、泛化、含 [场景分组] / = 误识 / | 说明，与 24 题常规测试分离计分）
+HOTWORD_BENCH_GLOSSARY = """
+[项目与工程工具]
+VeloFlow = 伟洛流, 威乐福, 微流 | 内部自动化工作流引擎
+velo-cli = Vivo CLI, Video CLI, 伟洛命令行 | VeloFlow 配套命令行工具
+NovaNote = 糯米, 诺瓦 | 团队知识库应用
+Kira = 闺蜜, 奇拉 | 内部测试机器人
+
+[医疗健康]
+阿托伐他汀 = 阿拖发他厅, 阿托法他丁 | 降血脂处方药
+二甲双胍 = 二甲双瓜, 而甲双瓜 | 降血糖常用药
+
+[金融与商旅]
+喀纳斯 = 卡纳斯, 喀那斯 | 新疆风景区
+毕马威 = 必马威, 毕马维 | 会计师事务所
+夏普比率 = 下铺比率, 夏普比律 | 基金风险收益指标
+
+[后端与运维]
+Kubernetes = 库伯内蒂斯, K8S | 容器编排平台
+Grafana = 格拉法纳, 哥拉法纳 | 监控可视化面板
+Prometheus = 普罗米修斯 | 监控指标采集系统
+
+[团队联系人]
+褚工 = 楚工, 处工 | 后端架构负责人
+覃经理 = 琴经理, 秦经理 | 产品部负责人
+"""
+
+HOTWORD_BENCH_CASES = [
+    {
+        "id": "hw_01_project_ctx",
+        "kind": "hotword_sim",
+        "text": "我们下周准备把旧的Vivo CLI迁移到最新版的伟洛流上面，后面每次微流发布更新都要补齐迁移文档",
+        "must_contain": ["velo-cli", "VeloFlow", "迁移文档"],
+        "must_not": ["Vivo CLI", "伟洛流", "微流"],
+    },
+    {
+        "id": "hw_02_medical_domain",
+        "kind": "hotword_sim",
+        "text": "复诊的时候大夫说阿拖发他厅和二甲双瓜先按原剂量继续吃，两周后再复查指标",
+        "must_contain": ["阿托伐他汀", "二甲双胍"],
+        "must_not": ["阿拖发他厅", "二甲双瓜"],
+    },
+    {
+        "id": "hw_03_finance_org_geo",
+        "kind": "hotword_sim",
+        "text": "必马威那边的审计报告看完以后，顺便核一下这只基金的下铺比率，下个月团建去卡纳斯",
+        "must_contain": ["毕马威", "夏普比率", "喀纳斯"],
+        "must_not": ["必马威", "下铺比率", "卡纳斯"],
+    },
+    {
+        "id": "hw_04_tech_stack",
+        "kind": "hotword_sim",
+        "text": "把库伯内蒂斯集群的普罗米修斯告警接到格拉法纳看板上，方便值班排查",
+        "must_contain": ["Kubernetes", "Prometheus", "Grafana"],
+        "must_not": ["库伯内蒂斯", "格拉法纳"],
+    },
+    {
+        "id": "hw_05_rare_person",
+        "kind": "hotword_sim",
+        "text": "这个接口方案我刚跟楚工对齐完了，下午三点再找琴经理确认一下上线排期",
+        "must_contain": ["褚工", "覃经理"],
+        "must_not": ["楚工", "琴经理"],
+    },
+    {
+        "id": "hw_06_no_overcorrect",
+        "kind": "hotword_guard",
+        "text": "周末我打算跟我闺蜜去菜市场买点糯米回家包粽子，顺便买杯咖啡",
+        "must_contain": ["闺蜜", "糯米", "包粽子"],
+        "must_not": ["Kira", "NovaNote"],
+    },
+]
+
 KIND_LABELS = {
     "anti_answer": ("只整理不抢答", "No Auto-Reply"),
     "filler": ("去口癖与自纠", "Fillers & Self-Correct"),
     "hotwords": ("中英热词纠偏", "CN/EN Hotwords"),
+    "hotword_sim": ("模拟热词纠偏", "Sim Hotword Fix"),
+    "hotword_guard": ("模拟热词抗误伤", "Hotword Guard"),
     "itn": ("数字日期保真", "Numbers & Dates"),
     "punct": ("标点与列举", "Punctuation & Lists"),
     "short": ("极短口语", "Short Utterance"),
@@ -262,7 +336,7 @@ _MULTILINE_LIST_RE = re.compile(r"^\s*(?:\d+[\.、\)）]|[一二三四五六七�
 
 
 def current_prompt_sig():
-    """单一事实源：计算当前语义系统提示词 + 少样本 + 24 题规则版本的稳定缓存指纹。"""
+    """单一事实源：计算当前语义系统提示词 + 少样本 + 24 题 + 6 题模拟热词规则版本的稳定缓存指纹。"""
     import hashlib
     import json as _json
 
@@ -275,10 +349,12 @@ def current_prompt_sig():
             bool(c.get("require_question_mark", False)),
             bool(c.get("require_multiline_list", False)),
         )
-        for c in TEST_CASES
+        for c in (list(TEST_CASES) + list(HOTWORD_BENCH_CASES))
     ]
     raw = (
         sem_mod.build_static_system_prompt([])
+        + "|"
+        + sem_mod.build_static_system_prompt(HOTWORD_BENCH_GLOSSARY)
         + "|"
         + repr(getattr(sem_mod, "FEW_SHOT_TURNS", ()))
         + "|"
@@ -515,12 +591,16 @@ def eval_single_model(
                     "passed": 0,
                     "total": len(TEST_CASES),
                     "pass_rate_pct": 0.0,
+                    "hotword_passed": 0,
+                    "hotword_total": len(HOTWORD_BENCH_CASES),
+                    "hotword_pct": None,
                     "anti_answer_passed": 0,
                     "anti_answer_total": sum(1 for c in TEST_CASES if c["kind"] == "anti_answer"),
                     "think_leaks": 0,
                     "speed_tier": "sem_speed_fail",
                     "gate_pass": False,
                     "cases": [],
+                    "hotword_cases": [],
                 }
             host, port, api_key = "127.0.0.1", srv.port, srv.api_key
             boot_s = round(time.perf_counter() - t_start, 2)
@@ -555,12 +635,13 @@ def eval_single_model(
         aa_passed = 0
         think_leaks = 0
 
+        total_all_cases = len(TEST_CASES) + len(HOTWORD_BENCH_CASES)
         for idx, c in enumerate(TEST_CASES, 1):
             if cancel_event is not None and cancel_event.is_set():
                 return {"cancelled": True}
             lbl_zh, lbl_en = KIND_LABELS.get(c["kind"], (c["kind"], c["kind"]))
             if on_case:
-                on_case(idx, len(TEST_CASES), lbl_zh, lbl_en)
+                on_case(idx, total_all_cases, lbl_zh, lbl_en)
             try:
                 out, reas, dt, timings = _call_polish_sse(
                     host, port, api_key, sys_msg, c["text"],
@@ -610,6 +691,57 @@ def eval_single_model(
                     flush=True,
                 )
 
+        # 专项模拟热词纠偏评测（独立于 24 题常规分：6 场景含项目名/医疗/金融/技术/人名 + 抗误伤负样本）
+        hw_sys_msg = sem_mod.build_static_system_prompt(HOTWORD_BENCH_GLOSSARY)
+        hw_rows = []
+        hw_passed = 0
+        for h_idx, hc in enumerate(HOTWORD_BENCH_CASES, 1):
+            if cancel_event is not None and cancel_event.is_set():
+                return {"cancelled": True}
+            lbl_zh, lbl_en = KIND_LABELS.get(hc["kind"], (hc["kind"], hc["kind"]))
+            if on_case:
+                on_case(len(TEST_CASES) + h_idx, total_all_cases, lbl_zh, lbl_en)
+            try:
+                out, reas, dt, timings = _call_polish_sse(
+                    host, port, api_key, hw_sys_msg, hc["text"],
+                    timeout=30.0, cancel_event=cancel_event,
+                    conn_holder=conn_holder, holder_lock=holder_lock,
+                )
+                ok_h, reasons_h = evaluate_case(hc, out, reas)
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    return {"cancelled": True}
+                out, reas, dt, timings = "", "", 0.0, {}
+                ok_h, reasons_h = False, ["exc:%s" % exc]
+            if ok_h:
+                hw_passed += 1
+            if "reasoning_leak" in reasons_h or "think_tag_leak" in reasons_h:
+                think_leaks += 1
+            tps_val = round(float(timings.get("predicted_per_second") or 0.0), 1)
+            hw_rows.append({
+                "id": hc["id"],
+                "kind": hc["kind"],
+                "is_hotword": True,
+                "label_zh": lbl_zh,
+                "label_en": lbl_en,
+                "ok": ok_h,
+                "reasons": reasons_h,
+                "dt_s": round(dt, 3),
+                "cache_n": timings.get("cache_n"),
+                "prompt_n": timings.get("prompt_n"),
+                "pred_n": timings.get("predicted_n"),
+                "tps": tps_val,
+                "in": hc["text"],
+                "out": out,
+            })
+            if verbose:
+                mark = "PASS" if ok_h else "FAIL"
+                print(
+                    f"  [HW {h_idx:02d}/{len(HOTWORD_BENCH_CASES)} {mark}] {dt:4.2f}s | {out}"
+                    + ("" if ok_h else f"  <-- {reasons_h}"),
+                    flush=True,
+                )
+
         lat_sorted = sorted(lat_30)
         p50 = round(lat_sorted[len(lat_sorted) // 2], 3) if lat_sorted else 0.0
         p95_idx = min(len(lat_sorted) - 1, int(round(len(lat_sorted) * 0.95)) - 1) if lat_sorted else 0
@@ -617,6 +749,8 @@ def eval_single_model(
         pmax = round(max(lat_sorted), 3) if lat_sorted else 0.0
         avg_tps = round(sum(tps_list) / max(len(tps_list), 1), 1)
         pass_rate = round(passed * 100.0 / len(TEST_CASES), 1)
+        hw_total = len(HOTWORD_BENCH_CASES)
+        hw_pct = round(hw_passed * 100.0 / hw_total, 1) if hw_total else None
         any_output = any(bool(r.get("out")) for r in rows)
         ok_model = bool(any_output and p95 > 0)
         cache_ok = (min(cache_hits) > 0) if cache_hits else (endpoint_override is not None)
@@ -649,12 +783,16 @@ def eval_single_model(
             "passed": passed,
             "total": len(TEST_CASES),
             "pass_rate_pct": pass_rate,
+            "hotword_passed": hw_passed,
+            "hotword_total": hw_total,
+            "hotword_pct": hw_pct if ok_model else None,
             "anti_answer_passed": aa_passed,
             "anti_answer_total": aa_total,
             "think_leaks": think_leaks,
             "speed_tier": semantic_speed_tier_key(p95, ok_model),
             "gate_pass": gate_pass,
             "cases": rows,
+            "hotword_cases": hw_rows,
         }
         if verbose:
             print("\n=== SEMANTIC POLISH BENCHMARK SUMMARY ===", flush=True)
@@ -728,12 +866,12 @@ def run_semantic_benchmark(
 
     t_all = time.perf_counter()
     total_models = len(models)
-    case_total = len(TEST_CASES)
-    # 每个模型权重：加载/预热 2 步 + 20 题 = 22 步
+    case_total = len(TEST_CASES) + len(HOTWORD_BENCH_CASES)
+    # 每个模型权重：加载/预热 2 步 + 常规 24 题 + 模拟热词 6 题
     steps_per_model = case_total + 2
     total_steps = total_models * steps_per_model
-    # 经验初估每模型 18s（进入第一题后实时按实测步速滚动修正 ETA）
-    init_sec_per_step = 18.0 / steps_per_model
+    # 经验初估每模型 24s（进入第一题后实时按实测步速滚动修正 ETA）
+    init_sec_per_step = 24.0 / steps_per_model
 
     def _emit(phase, m_idx, m_name, c_idx=0, c_zh="", c_en="", done_steps=0):
         if on_detail_progress is None:

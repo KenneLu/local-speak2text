@@ -246,7 +246,7 @@ def run_combo_benchmark(
             )
 
     # ---------- 阶段二：N 次 LLM（每个 LLM 仅冷启 1 次，批处理全部 M 款 ASR 原稿） ----------
-    hw_list = list(hotwords) if hotwords is not None else pipeline.load_hotwords()
+    hw_list = list(hotwords) if hotwords is not None else pipeline.load_hotword_entries()
     sys_msg = sem_mod.build_static_system_prompt(hw_list)
 
     for l_idx, (l_name, l_path, _l_mb) in enumerate(llm_models, 1):

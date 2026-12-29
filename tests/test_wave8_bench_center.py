@@ -512,8 +512,8 @@ try:
     try:
         st["asr"]["switch_selected"]()
         overlay.root.update()
-        check("4d Tab 3 has 8 columns (incl. custom_acc, type width >=120) & keeps window OPEN after model switch",
-              len(cols_asr) == 8 and "custom_acc" in cols_asr and type_w >= 120
+        check("4d Tab 3 has 9 columns (incl. custom_acc & hotwords, type width >=120) & keeps window OPEN after model switch",
+              len(cols_asr) == 9 and "custom_acc" in cols_asr and "hotwords" in cols_asr and type_w >= 120
               and len(switched_asr) == 1 and bc.exists(),
               repr((cols_asr, type_w, switched_asr, bc.exists())))
     finally:

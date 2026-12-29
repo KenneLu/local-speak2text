@@ -29,6 +29,7 @@ import threading
 import time
 
 from template.paths import LOG_DIR
+import hotwords as hw_mod
 
 DEBUG = os.environ.get("LST_DEBUG", "") == "1"
 
@@ -38,7 +39,7 @@ SYSTEM_PROMPT = (
     "请严格按以下规则整理并直接输出最终纯文本：\n"
     "1. 去口癖与自纠：删除无意义语气词（呃、额、嗯、啊、那个、就是说等）与卡顿重复；"
     "遇到明显改口自纠（如「不是周三是周四」「上午十点不对改为下午三点半」），仅保留修正后的结果；绝不删减有实际含义的主语、宾语或短句关键词。\n"
-    "2. 上下文纠错：结合整句语境与参考热词修正同音错字、中文谐音误识的英文词及专业术语（未提及的热词绝不强行加入）。\n"
+    "2. 上下文纠错：结合整段语境与参考热词/场景词典修正同音错字、中文谐音误识的英文词及专业术语；日常无关语境勿机械替换，未提及的热词绝不强行加入。\n"
     "3. 精准标点与问号：补全自然标点；疑问句或询问句（如含「吗/呢/怎么样/是不是/有没有/能不能/为什么」）使用问号「？」（英文用「?」）结尾，陈述句用句号「。」。\n"
     "4. 明确编号列点换行：仅当口述明确带编号词（如「两点/三点，第一点……第二点……」「第一件……第二件……」「第一……第二……第三……」等）时，"
     "整理为多行编号列表（每条一行，以「1. 」「2. 」开头；若有总起句保留冒号换行）；"
@@ -421,11 +422,11 @@ class _WinJobObject:
 # ---------- 静态前缀与输出守卫 ----------
 
 def build_static_system_prompt(hotwords=None):
-    """生成字节级稳定的静态系统提示词（排序去重热词以保障 KV 缓存前缀命中）。"""
-    words = sorted({str(w).strip() for w in (hotwords or []) if str(w).strip()})
-    if not words:
+    """生成字节级稳定的静态系统提示词（支持纯词条与 `[场景分组]/=/|` 结构化词典，保障 KV 缓存前缀命中）。"""
+    suffix = hw_mod.format_hotwords_for_llm(hotwords)
+    if not suffix:
         return SYSTEM_PROMPT
-    return SYSTEM_PROMPT + "\n参考热词（按需纠正拼写，未提及则勿强行加入）：" + ", ".join(words)
+    return SYSTEM_PROMPT + suffix
 
 
 def build_chat_payload(system_msg, raw_text):

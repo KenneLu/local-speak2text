@@ -1,0 +1,63 @@
+{
+  "suite_version": "1.0.0",
+  "sample_rate": 16000,
+  "description": "Standardized 4-case cross-domain simulated hotword benchmark (16 target terms across dev/infra, rare Chinese named entities, medical/finance homophones, and mixed custom project names; isolated from regular ASR accuracy).",
+  "cases": [
+    {
+      "id": "hw_01_tech_infra",
+      "version": 1,
+      "category": "hotword_tech",
+      "label_zh": "模拟热词 · 研发与基础设施",
+      "label_en": "Sim Hotwords · Dev & Infra",
+      "gender": "male",
+      "rate": 1,
+      "profile": {"kind": "quiet_noise", "lp_cutoff_hz": 2000.0, "target_rms": 0.028, "snr_db": 6.5, "seed": 901},
+      "hotwords": ["Kubernetes", "PostgreSQL", "Prometheus", "Grafana"],
+      "targets": ["Kubernetes", "Prometheus", "Grafana", "PostgreSQL"],
+      "speak_text": "下午先把Kubernetes集群的Prometheus监控指标接到Grafana面板，再核对一下PostgreSQL主从同步延迟。",
+      "ref_text": "下午先把Kubernetes集群的Prometheus监控指标接到Grafana面板，再核对一下PostgreSQL主从同步延迟。"
+    },
+    {
+      "id": "hw_02_named_entities",
+      "version": 1,
+      "category": "hotword_entity",
+      "label_zh": "模拟热词 · 低频人名地名与机构",
+      "label_en": "Sim Hotwords · Rare Names & Orgs",
+      "gender": "female",
+      "rate": 1,
+      "profile": {"kind": "quiet_noise", "lp_cutoff_hz": 1950.0, "target_rms": 0.028, "snr_db": 6.5, "seed": 902},
+      "hotwords": ["褚时健", "喀纳斯", "毕马威", "阿克苏"],
+      "targets": ["阿克苏", "喀纳斯", "毕马威", "褚时健"],
+      "speak_text": "这次去新疆考察先飞阿克苏再北上喀纳斯，财务尽调报告明天交给毕马威团队，顺便参考褚时健的农业案例。",
+      "ref_text": "这次去新疆考察先飞阿克苏再北上喀纳斯，财务尽调报告明天交给毕马威团队，顺便参考褚时健的农业案例。"
+    },
+    {
+      "id": "hw_03_medical_finance",
+      "version": 1,
+      "category": "hotword_domain",
+      "label_zh": "模拟热词 · 医疗与金融同音专词",
+      "label_en": "Sim Hotwords · Medical & Finance",
+      "gender": "male",
+      "rate": 1,
+      "profile": {"kind": "vocal_fry", "lp_cutoff_hz": 1900.0, "mod_hz": 44.0, "mod_depth": 0.30, "breath_mix": 0.14, "breath_snr_db": 8.0, "target_rms": 0.026, "seed": 903},
+      "hotwords": ["阿托伐他汀", "二甲双胍", "可转债", "夏普比率"],
+      "targets": ["阿托伐他汀", "二甲双胍", "可转债", "夏普比率"],
+      "speak_text": "体检复查后医生建议继续按时服用阿托伐他汀和二甲双胍，另外帮我复盘一下今年可转债组合的夏普比率。",
+      "ref_text": "体检复查后医生建议继续按时服用阿托伐他汀和二甲双胍，另外帮我复盘一下今年可转债组合的夏普比率。"
+    },
+    {
+      "id": "hw_04_mixed_projects",
+      "version": 1,
+      "category": "hotword_project",
+      "label_zh": "模拟热词 · 中英工具与项目名",
+      "label_en": "Sim Hotwords · Mixed Tool Names",
+      "gender": "female",
+      "rate": 0,
+      "profile": {"kind": "quiet_noise", "lp_cutoff_hz": 2050.0, "target_rms": 0.028, "snr_db": 6.5, "seed": 904},
+      "hotwords": ["FastAPI", "OpenTelemetry", "PyInstaller", "SenseVoice"],
+      "targets": ["FastAPI", "OpenTelemetry", "PyInstaller", "SenseVoice"],
+      "speak_text": "我们新服务准备用FastAPI接入OpenTelemetry链路追踪，桌面端打包用PyInstaller并测试SenseVoice离线语音。",
+      "ref_text": "我们新服务准备用FastAPI接入OpenTelemetry链路追踪，桌面端打包用PyInstaller并测试SenseVoice离线语音。"
+    }
+  ]
+}

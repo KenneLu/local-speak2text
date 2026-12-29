@@ -165,6 +165,19 @@ class _FakeSSEHandler(http.server.BaseHTTPRequestHandler):
                     .replace("拍森", "Python")
                     .replace("查寻", "查询")
                     .replace("额", "")
+                    .replace("Vivo CLI", "velo-cli")
+                    .replace("伟洛流", "VeloFlow")
+                    .replace("微流", "VeloFlow")
+                    .replace("阿拖发他厅", "阿托伐他汀")
+                    .replace("二甲双瓜", "二甲双胍")
+                    .replace("必马威", "毕马威")
+                    .replace("下铺比率", "夏普比率")
+                    .replace("卡纳斯", "喀纳斯")
+                    .replace("库伯内蒂斯", "Kubernetes")
+                    .replace("普罗米修斯", "Prometheus")
+                    .replace("格拉法纳", "Grafana")
+                    .replace("楚工", "褚工")
+                    .replace("琴经理", "覃经理")
                 )
                 if "翻译一下这句话吗" in inner or "定下来啊" in inner:
                     out = out + "？"
@@ -208,11 +221,18 @@ try:
         endpoint_factory=lambda _n, _p: ("127.0.0.1", srv_port, "test-key"),
     )
     n_cases = len(SB.TEST_CASES)
-    check("3c run_semantic_benchmark completes all 3 ggufs via chunked SSE with %d/%d pass" % (n_cases, n_cases),
+    n_hw = len(SB.HOTWORD_BENCH_CASES)
+    check("3c run_semantic_benchmark completes all 3 ggufs via chunked SSE with %d/%d + %d/%d hotword pass" % (n_cases, n_cases, n_hw, n_hw),
           not res_good.get("error") and len(res_good["results"]) == 3
-          and n_cases == 24
-          and all(r["passed"] == n_cases and r["anti_answer_passed"] == 4 for r in res_good["results"])
-          and len(prog_events) >= 3 * n_cases,
+          and n_cases == 24 and n_hw == 6
+          and all(
+              r["passed"] == n_cases
+              and r["anti_answer_passed"] == 4
+              and r["hotword_passed"] == n_hw
+              and r["hotword_pct"] == 100.0
+              for r in res_good["results"]
+          )
+          and len(prog_events) >= 3 * (n_cases + n_hw),
           "models=%d events=%d" % (len(res_good["results"]), len(prog_events)))
 
     # 3c-2: 升级后的 24 题规则检验（问号/多行编号列表/防拒绝，且纯漏问号不误扣不抢答安全分）

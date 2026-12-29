@@ -462,7 +462,12 @@ class Tray:
                 norm_p = os.path.normcase(os.path.abspath(full_path))
                 listed_norms.add(norm_p)
                 badge = bench_cache.get_tray_asr_badge(name, mtype, asr_language=cur_asr_lang, lang=cur_ui_lang)
-                label = "%s [%s]" % (name, pipeline.format_model_type(mtype))
+                hw_tag = (
+                    i18n.t("tray_hw_native_tag")
+                    if pipeline.model_supports_native_hotwords(mtype)
+                    else i18n.t("tray_hw_none_tag")
+                )
+                label = "%s [%s] · %s" % (name, pipeline.format_model_type(mtype), hw_tag)
                 if badge:
                     label = "%s · %s" % (label, badge)
                 items.append(
@@ -479,7 +484,12 @@ class Tray:
             if ext_type in pipeline.MODEL_REQUIREMENTS:
                 ext_name = os.path.basename(os.path.normpath(cur_dir))
                 ext_badge = bench_cache.get_tray_asr_badge(ext_name, ext_type, asr_language=cur_asr_lang, lang=cur_ui_lang)
-                ext_label = "%s [%s]" % (ext_name, pipeline.format_model_type(ext_type))
+                ext_hw = (
+                    i18n.t("tray_hw_native_tag")
+                    if pipeline.model_supports_native_hotwords(ext_type)
+                    else i18n.t("tray_hw_none_tag")
+                )
+                ext_label = "%s [%s] · %s" % (ext_name, pipeline.format_model_type(ext_type), ext_hw)
                 if ext_badge:
                     ext_label = "%s · %s" % (ext_label, ext_badge)
                 items.insert(
@@ -1255,6 +1265,8 @@ class Controller:
         self._cancelled_sid = 0
         self._semantic_gen = 0
         self._hotwords_stamp = None
+        self._asr_hw_stamp = self._hotwords_file_stamp()
+        self._last_hw_poll_t = 0.0
         self._start_hwnd = 0
         self.polisher = None
         self.ui_q = queue.Queue()
@@ -2017,7 +2029,45 @@ class Controller:
         except queue.Empty:
             pass
         finally:
+            self._maybe_auto_reload_asr_hotwords()
             self._schedule_poll()
+
+    def _maybe_auto_reload_asr_hotwords(self):
+        """当活跃 ASR 模型原生支持热词且 hotwords.txt 发生改动时，在完全空闲期自动后台重载生效。"""
+        now = time.monotonic()
+        if now - getattr(self, "_last_hw_poll_t", 0.0) < 2.0:
+            return
+        self._last_hw_poll_t = now
+        if self.exit_requested:
+            return
+        eng = getattr(self, "engine", None)
+        if eng is None or not pipeline.model_supports_native_hotwords(getattr(eng, "model_type", "")):
+            return
+        stamp = self._hotwords_file_stamp()
+        if stamp == getattr(self, "_asr_hw_stamp", None):
+            return
+        if (
+            self._is_dictation_busy()
+            or self._is_mic_dialog_busy()
+            or getattr(self, "_model_switching", False)
+            or getattr(self, "_bench_running", False)
+            or getattr(self, "_migrating_models", False)
+        ):
+            return
+        self._asr_hw_stamp = stamp
+        new_terms = tuple(pipeline.load_hotwords())
+        old_terms = tuple(getattr(eng, "hotwords", ()) or ())
+        if new_terms == old_terms:
+            return
+        mdir = getattr(eng, "model_dir", "") or ""
+        if not mdir or not os.path.isdir(mdir):
+            return
+        log("hotwords file updated for native ASR (%s): %d -> %d term(s); reloading in background" % (
+            eng.model_type, len(old_terms), len(new_terms),
+        ))
+        if self.notify:
+            self.notify(i18n.t("notify_hotwords_asr_reloading"))
+        self._switch_model_dir(mdir)
 
     def _listening_status_text(self, mode, speech_detected=False):
         hold_lbl, toggle_lbl = self.hotkey_labels()
@@ -2079,7 +2129,11 @@ class Controller:
         if not force and stamp == self._hotwords_stamp:
             return
         self._hotwords_stamp = stamp
-        pol.update_hotwords(pipeline.load_hotwords())
+        entries = pipeline.load_hotword_entries()
+        pol.update_hotwords(entries)
+        eng = getattr(self, "engine", None)
+        asr_native = bool(eng is not None and pipeline.model_supports_native_hotwords(getattr(eng, "model_type", "")))
+        log("hotwords synced to LLM: %d entry(s) (asr_native=%s, llm_active=True)" % (len(entries), asr_native))
 
     def _build_polisher(self, gen):
         def _on_polish_result(sid, seg_id, text, status):
@@ -2089,6 +2143,10 @@ class Controller:
             self.ui_q.put(("semantic_degraded", gen, reason))
 
         self._hotwords_stamp = self._hotwords_file_stamp()
+        entries = pipeline.load_hotword_entries()
+        eng = getattr(self, "engine", None)
+        asr_native = bool(eng is not None and pipeline.model_supports_native_hotwords(getattr(eng, "model_type", "")))
+        log("hotwords loaded for LLM polisher: %d entry(s) (asr_native=%s)" % (len(entries), asr_native))
         return semantic_mod.SemanticPolisher(
             base_dir=pipeline.BASE_DIR,
             llm_dir=self._llm_models_dir(),
@@ -2098,7 +2156,7 @@ class Controller:
             n_gpu_layers=getattr(pipeline, "SEMANTIC_N_GPU_LAYERS", 0),
             seg_timeout=pipeline.SEMANTIC_SEG_TIMEOUT,
             finish_timeout=pipeline.SEMANTIC_FINISH_TIMEOUT,
-            hotwords=pipeline.load_hotwords(),
+            hotwords=entries,
             on_result=_on_polish_result,
             on_degrade=_on_degrade,
             log=log,
@@ -2746,6 +2804,8 @@ class Controller:
             self._bench_detail_progress(ev[1])
         elif kind == "benchmark_done":
             self._bench_done(ev[1])
+        elif kind == "asr_hotword_benchmark_done":
+            self._asr_hotword_bench_done(ev[1])
         elif kind == "semantic_benchmark_done":
             self._semantic_bench_done(ev[1])
         elif kind == "combo_benchmark_done":
@@ -4575,6 +4635,22 @@ class Controller:
                     use_voice_cache=True,
                     force_voice_retest=force_retest,
                 )
+                if (
+                    isinstance(result, dict)
+                    and mode == "all"
+                    and force_retest
+                    and not result.get("error")
+                    and not result.get("cancelled")
+                    and not cancel_ev.is_set()
+                ):
+                    hw_res = pipeline.run_asr_hotword_benchmark(
+                        models_dir,
+                        cancel_event=cancel_ev,
+                        on_detail_progress=detail_cb,
+                        cached_map=None,
+                    )
+                    if isinstance(hw_res, dict) and not hw_res.get("error") and not hw_res.get("cancelled"):
+                        result["_hotword_result"] = hw_res
             except Exception as exc:
                 result = {"error": str(exc)}
             if isinstance(result, dict):
@@ -4586,6 +4662,110 @@ class Controller:
             self.ui_q.put(("benchmark_done", result))
 
         threading.Thread(target=worker, name="asr-benchmark-center", daemon=True).start()
+
+    def _start_asr_hotword_benchmark(self, force_retest=True, cache_path=None):
+        """由评测中心 Tab 3 发起的独立模拟热词专项评测（与常规实战集零交叉，无原生热词标「不支持」）。"""
+        if not self._bench_precheck("asr"):
+            return
+        bench_cache.stop_wav_playback()
+        self._bench_running = True
+        self._bench_kind = "asr_hotword"
+        self._bench_in_center = True
+        self._bench_bg = False
+        cancel_ev = threading.Event()
+        self._bench_cancel_ev = cancel_ev
+
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.set_running_state(True, i18n.t("bc_asr_hw_running"))
+        models_dir = self._active_models_dir()
+        asr_lang = str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh")
+        num_threads = int(getattr(pipeline, "NUM_THREADS_CFG", 8))
+
+        def detail_cb(payload):
+            self.ui_q.put(("benchmark_detail", payload))
+
+        def worker():
+            try:
+                cached_map = None
+                if not force_retest:
+                    try:
+                        hw_ver = bench_suite.load_hotword_manifest().get("suite_version", "")
+                        mlist = pipeline.iter_model_dirs(models_dir)
+                        cached_map = bench_cache.get_valid_asr_hotword_map(
+                            mlist,
+                            suite_version=hw_ver,
+                            asr_language=asr_lang,
+                            num_threads=num_threads,
+                            cache_path=cache_path,
+                        )
+                    except Exception:
+                        cached_map = None
+                result = pipeline.run_asr_hotword_benchmark(
+                    models_dir,
+                    cancel_event=cancel_ev,
+                    on_detail_progress=detail_cb,
+                    cached_map=cached_map,
+                )
+            except Exception as exc:
+                result = {"error": str(exc), "results": []}
+            if isinstance(result, dict):
+                result["_cache_path"] = cache_path
+            self.ui_q.put(("asr_hotword_benchmark_done", result))
+
+        threading.Thread(target=worker, name="asr-hotword-benchmark", daemon=True).start()
+
+    def _finish_asr_hotword_bench_ui(self, result):
+        if self.exit_requested:
+            return
+        if self._is_dictation_busy():
+            try:
+                self.overlay.root.after(300, lambda r=result: self._finish_asr_hotword_bench_ui(r))
+            except Exception:
+                pass
+            return
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.set_running_state(False)
+        err = result.get("error")
+        if err:
+            self._bench_show_error(result)
+            return
+        if not result.get("results"):
+            self._show_modal_box(messagebox.showinfo, i18n.t("bench_title"), i18n.t("bench_no_models"))
+            return
+        try:
+            bench_cache.update_asr_hotword_cache(
+                result["results"],
+                suite_version=result.get("suite_version", "1.0.0"),
+                asr_language=str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh"),
+                num_threads=int(getattr(pipeline, "NUM_THREADS_CFG", 8)),
+                cache_path=result.get("_cache_path"),
+            )
+        except Exception as exc:
+            log("persist asr hotword bench cache failed: %s" % exc)
+        if self.tray is not None and hasattr(self.tray, "refresh"):
+            self.tray.refresh()
+        if bc is not None and bc.exists():
+            bc.bring_to_front("asr")
+            bc.refresh_asr_view()
+            bc.refresh_combo_selectors()
+
+    def _asr_hotword_bench_done(self, result):
+        self._bench_running = False
+        self._bench_kind = None
+        self._bench_in_center = False
+        self._bench_bg = False
+        cancel_ev = self._bench_cancel_ev
+        self._bench_cancel_ev = None
+        was_cancelled = bool(result.get("cancelled")) or (cancel_ev is not None and cancel_ev.is_set())
+        bc = getattr(self, "_bench_center", None)
+        if bc is not None and bc.exists():
+            bc.set_running_state(False)
+        if was_cancelled:
+            log("asr hotword benchmark cancelled by user")
+            return
+        self._finish_asr_hotword_bench_ui(result)
 
     def _start_llm_benchmark_center(self, force_retest=False, cache_path=None):
         """由评测中心 Tab 4 发起的 LLM 24 题单测（默认自动复用有效缓存，只补测新模型）。"""
@@ -4713,7 +4893,7 @@ class Controller:
 
         threads = int(getattr(pipeline, "SEMANTIC_THREADS", 8))
         ngl = int(getattr(pipeline, "SEMANTIC_N_GPU_LAYERS", 0))
-        hotwords = pipeline.load_hotwords()
+        hotwords = pipeline.load_hotword_entries()
 
         def detail_cb(payload):
             self.ui_q.put(("benchmark_detail", payload))
@@ -4990,6 +5170,18 @@ class Controller:
             cache_path=result.get("_cache_path"),
             custom_v_sig=result.get("_custom_v_sig"),
         )
+        hw_res = result.get("_hotword_result")
+        if isinstance(hw_res, dict) and hw_res.get("results"):
+            try:
+                bench_cache.update_asr_hotword_cache(
+                    hw_res["results"],
+                    suite_version=hw_res.get("suite_version", "1.0.0"),
+                    asr_language=str(getattr(pipeline, "ASR_LANGUAGE", "zh") or "zh"),
+                    num_threads=int(getattr(pipeline, "NUM_THREADS_CFG", 8)),
+                    cache_path=result.get("_cache_path"),
+                )
+            except Exception as exc:
+                log("persist asr hotword cache from all-mode failed: %s" % exc)
         if self.tray is not None and hasattr(self.tray, "refresh"):
             self.tray.refresh()
         if in_center:
@@ -5970,19 +6162,28 @@ class Controller:
 
     def _edit_hotwords(self):
         try:
-            hw_path = pipeline.ensure_hotwords_template(lang=i18n.current_lang())
+            hw_path = pipeline.ensure_hotwords_template(lang=i18n.current_lang(), ensure_guide=True)
             try:
                 os.startfile(str(hw_path))
             except Exception:
                 subprocess.Popen(["notepad.exe", str(hw_path)])
             if getattr(self, "notify", None):
-                if bool(getattr(pipeline, "SEMANTIC_POLISH", False)):
+                eng = getattr(self, "engine", None)
+                mtype = getattr(eng, "model_type", "") if eng is not None else ""
+                asr_native = bool(mtype and pipeline.model_supports_native_hotwords(mtype))
+                sem_on = bool(getattr(pipeline, "SEMANTIC_POLISH", False))
+                if sem_on and asr_native:
+                    msg = i18n.t("notify_hotwords_opened_both")
+                elif sem_on and mtype and not asr_native:
+                    msg = i18n.t("notify_hotwords_opened_semantic_fallback") % pipeline.format_model_type(mtype)
+                elif sem_on:
                     msg = i18n.t("notify_hotwords_opened_semantic")
+                elif asr_native:
+                    msg = i18n.t("notify_hotwords_opened_native_only")
                 else:
                     msg = i18n.t("notify_hotwords_opened")
-                    eng = getattr(self, "engine", None)
-                    if eng is not None and not pipeline.model_supports_native_hotwords(eng.model_type):
-                        msg += "\n" + i18n.t("notify_hotwords_no_native") % eng.model_type
+                    if mtype:
+                        msg += "\n" + i18n.t("notify_hotwords_no_native") % mtype
                 self.notify(msg)
         except Exception as exc:
             log("open hotwords failed: %s" % exc)
@@ -5996,7 +6197,14 @@ class Controller:
         load_config()
         pipeline.invalidate_models_cache()
         self.engine = new_engine
+        if hasattr(self, "_hotwords_file_stamp"):
+            self._asr_hw_stamp = self._hotwords_file_stamp()
         self._model_load_failed = False
+        hw_terms = pipeline.load_hotwords()
+        asr_native = pipeline.model_supports_native_hotwords(new_engine.model_type)
+        log("model switched: %s (hotwords=%d, asr_native=%s, llm_active=%s)" % (
+            new_engine.model_type, len(hw_terms), asr_native, bool(getattr(pipeline, "SEMANTIC_POLISH", False)),
+        ))
         if getattr(self, "polisher", None) is not None and hasattr(self, "_sync_polisher_hotwords"):
             self._sync_polisher_hotwords(force=True)
         vad_rt = pipeline.get_vad_runtime()
@@ -6499,7 +6707,14 @@ def main():
         ):
             ready_msg += "\n" + i18n.t("notify_hotwords_no_native") % engine.model_type
         tray.notify(ready_msg)
-        log("model ready: %s (vad=%s)" % (engine.model_type, vad_rt.active_engine))
+        hw_entries = pipeline.load_hotword_entries()
+        log("model ready: %s (vad=%s, hotwords=%d, asr_native=%s, llm_active=%s)" % (
+            engine.model_type,
+            vad_rt.active_engine,
+            len(hw_entries),
+            pipeline.model_supports_native_hotwords(engine.model_type),
+            bool(getattr(pipeline, "SEMANTIC_POLISH", False)),
+        ))
         ctrl.init_semantic_if_enabled()
 
     # 启动后后台节流检查更新（**有配置 update_repo 才生效**），有新版弹通知并点亮菜单。
